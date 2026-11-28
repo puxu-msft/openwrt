@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
 /*
  * 中兴微 ZX279131（双核 Cortex-A53）的 SoC 级设备树。
- * 寄存器地址、中断号与时钟引用的权威来源是本机原厂内核的设备树：FIT 里的 fdt@131G（设备的 build/vendor-kernel/fdt-131G.dts）
- * 与原厂运行期 /sys/firmware/fdt（captures/20261129-kexec-preflight/run-20261129-001552/fdt-runtime.dts）；两份的硬件节点逐行相同，
- * 只差 U-Boot 改过的 chosen 与 /memreserve/。行号引用 vendor-dts = fdt-131G.dts。
+ * 寄存器地址、中断号与时钟引用的权威来源是本机原厂内核的设备树：FIT 里的 fdt@131G（设备的 build/vendor-kernel/fdt-131G.dts）与原厂运行期 /sys/firmware/fdt（captures/20261129-kexec-preflight/run-20261129-001552/fdt-runtime.dts）；两份的硬件节点逐行相同，只差 U-Boot 改过的 chosen 与 /memreserve/。行号引用 vendor-dts = fdt-131G.dts。
  * 运行期中断面（/proc/interrupts，Linux IRQ = SPI + 32）与这里的 SPI 号逐个对上：UART 44 = SPI 12。
  * 与 ZX279133 同族不同代：GIC、UART0、GPIO、SPIFC、MDIO、看门狗的地址与 zx279133.dtsi 相同，中断号、时钟寄存器布局、eFuse 地址不同，不照搬。
  */
@@ -91,9 +89,8 @@
 		};
 
 		/*
-		 * vendor-dts:239–246：中兴寄存器布局的 PL011（补丁 220/620 的 vendor_zte），SPI 12（运行期 IRQ 44）。
-		 * 原厂只给 <&lsp0crpm 0x30>（uart0_wclk_sel）一个时钟；这里工作时钟用它下游的门控 uart0_wclk，总线时钟用 uart0_pclk（LSP0 0x34 的 bit1/bit0），
-		 * 工作时钟的频率由 0x34 的 bit9 在 lsp0_25m_wclk 与 lsp0_100m_wclk 之间选，驱动按寄存器现值算。原厂设备树里 i2c0 也写 SPI 12（同号争抢，i2c 这里不带）。
+		 * vendor-dts:239–246：中兴微 ZX 系列寄存器布局的 PL011（主线 Linux 5.4 的 vendor_zte，补丁 220/620），SPI 12（运行期 IRQ 44）。
+		 * 原厂只给 <&lsp0crpm 0x30>（uart0_wclk_sel）一个时钟；这里工作时钟用它下游的门控 uart0_wclk，总线时钟用 uart0_pclk（LSP0 0x34 的 bit1/bit0），工作时钟的频率由 0x34 的 bit9 在 lsp0_25m_wclk 与 lsp0_100m_wclk 之间选，驱动按寄存器现值算。原厂设备树里 i2c0 也写 SPI 12（同号争抢，i2c 这里不带）。
 		 */
 		uart0: serial@10d0d000 {
 			compatible = "zte,zx279131-uart", "arm,pl011", "arm,primecell";
