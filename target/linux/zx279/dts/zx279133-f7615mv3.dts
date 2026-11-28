@@ -90,6 +90,24 @@
 	/delete-property/ pinctrl-0;
 };
 
+/* 温度传感器（PVT）：原厂运行时设备树 pvt@10e70000（runtime-dts:1065–1075）okay；温度按 eFuse 0x44 的 ttrim 校准（dtsi 的 efuse 节点）。 */
+&pvt {
+	status = "okay";
+};
+
+/*
+ * 到 110 °C 被动 trip 时照原厂直接降到最低档、不逐档降：状态 6 是本板 7 档 OPP（含 1.3 GHz turbo，cpufreq 冷却按频率表从高到低数）里最低的 500 MHz，上下限都给 6，step_wise 一触发就到 6、降到 100 °C 以下解除。
+ * 原厂到这一级切的是 a53_mclk 的 400 MHz（clk400m，不动电压，cpufreq 表外）；这里取表里最低的 500 MHz/842 mV，按 f·V² 粗算动态功耗约是原厂那一档（400 MHz、电压留在原档，1.2 GHz 时 873 mV）的 1.16 倍，电压低于原厂那一档，漏电功耗更低。
+ */
+&soc_thermal {
+	cooling-maps {
+		map0 {
+			trip = <&soc_passive>;
+			cooling-device = <&cpu0 6 6>;
+		};
+	};
+};
+
 /* 原厂控制台：PL011 @0x10d0d000，115200 8n1 */
 &uart0 {
 	status = "okay";
