@@ -1,0 +1,98 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] net: ethernet: zte: zx279133: IDM 是 CCI 一致的主设备，更正驱动里“不一致”的注释
+
+设备树给 NPPT 节点标了 dma-coherent（同一提交的 zx279133.dtsi）。驱动里四处注释说 IDM 不与 CPU cache 一致、“不管设备树怎么写”都要做 cache 维护，并以此解释为什么直接调 __dma_sync_single_for_cpu/for_device()：这与原厂做法和 6.18 的 DMA 实现都不符，改成按实际机理写；顺带更正两处还在说已删的控制台命令 "rxu" 的注释（rx_dump_dma/len 现在只记录、没有读者）。代码不动。
+- 原厂：plat_132.ko 的 CPU 收发路径按 virt_to_phys() 把缓冲交给 IDM，整个模块没有 dma_map、dma_sync 与 dc 指令（导入表与反汇编，亲验字节）；nppt_idm_cci_enable()（0x31c）往 0x10e00078、0x10e0007c 各写 0x00200020，本驱动的 zx279133_idm_cci_enable() 写同样两处同样的值。
+- 6.18：__dma_sync_single_for_cpu/for_device() 只绕过 dma_dev_need_sync() 的快判，做不做 cache 维护仍由 dma-direct 按 dev_is_dma_coherent() 定（kernel/dma/direct.h 的 dma_direct_sync_single_for_cpu/for_device()），标了 dma-coherent 就是空操作；描述符环的 dma_alloc_coherent() 随之是可缓存内存，发包的 dma_map_single() 不再清 cache。
+
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -179,8 +179,8 @@ static void zx279133_idm_rx_sync_for_device(struct zx279133_eth *eth,
+ {
+ 	/* XDP can change both ends of a packet. Reposting always transfers the
+ 	 * entire hardware write window, not the last packet's adjusted length.
+-	 * Match the CPU-side workaround for this non-coherent IDM block.
+ 	 */
++	/* IDM 经 CCI 是 I/O 一致的主设备（设备树 NPPT 节点标 dma-coherent，见 zx279133.dtsi 的注释）：dma-direct 对一致设备不做 cache 维护，这里与下面几处同步都是空操作；调用照留，没标 dma-coherent 的设备树照样正确。 */
+ #if defined(CONFIG_HAS_DMA) && defined(CONFIG_DMA_NEED_SYNC)
+ 	__dma_sync_single_for_device(eth->dev, dma, ZX279133_IDM_RX_DMA_SIZE,
+ 				    DMA_BIDIRECTIONAL);
+@@ -718,10 +718,7 @@ static void zx279133_idm_find_broadcast(struct zx279133_eth *eth)
+  * PAYLOAD_OFFSET, so its additional offset is FRAME_OFFSET, not the full
+  * DATA_OFFSET.
+  *
+- * And the helper asks the device whether it has to be given back at all
+- * (dma_dev_need_sync()), which the platform decides from the device tree.
+- * This chip is not coherent with the CPU's cache whatever the tree says,
+- * so the call that does not consult that flag is the one to make.
++ * 不经 page_pool 的帮手而直接调 __dma_sync_single_for_cpu()，只是绕过 dma_dev_need_sync() 这一层快判；做不做 cache 维护仍由 dma-direct 按 dev_is_dma_coherent()（设备树 dma-coherent）决定。IDM 经 CCI 是一致的，NPPT 节点标了 dma-coherent，这里是空操作。
+  */
+ static void zx279133_idm_give_frame_back(struct zx279133_eth *eth,
+ 					 struct page *page, unsigned int len)
+@@ -989,11 +986,7 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
+ 					le32_to_cpu(READ_ONCE(((u32 *)desc)[i])));
+ 			pr_info("\n");
+ 			pr_info("rx frame: len %u\n", len);
+-			/*
+-			 * Where the frame is, so that the "rxu" command can
+-			 * read the same bytes without the CPU's cache in
+-			 * the way.
+-			 */
++			/* 记下帧的位置（原先给控制台的 "rxu" 命令绕开 CPU cache 重读用；该命令已删，现在只记录、没有读者）。 */
+ 			WRITE_ONCE(eth->rx_dump_dma, dma);
+ 			WRITE_ONCE(eth->rx_dump_len, len);
+ 			pr_info("rx frame: at %08x\n", (u32)dma);
+@@ -1009,35 +1002,13 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
+ 					ZX279133_RX_PAGE_SIZE -
+ 					ZX279133_IDM_RX_PAYLOAD_OFFSET),
+ 				ZX279133_IDM_RX_FRAME_OFFSET);
+-			/*
+-			 * Whether the CPU's cache has been given back at
+-			 * all.  If the device is marked coherent, or the
+-			 * kernel was built without CONFIG_DMA_NEED_SYNC,
+-			 * the invalidation below is a no-op and the CPU
+-			 * reads whatever it had cached - and the frame is
+-			 * lost in a way no counter shows.
+-			 */
++			/* 收包缓冲的 cache 是否做了失效：设备标了 dma-coherent（IDM 经 CCI 一致）或内核没开 CONFIG_DMA_NEED_SYNC 时下面的失效是空操作；IDM 若实际不一致，CPU 会读到 cache 里的旧数据、帧无声丢掉，这两项供核对。 */
+ 			pr_info("rx frame: need_sync %u skip_sync %u\n",
+ 				dma_dev_need_sync(eth->dev) ? 1U : 0U,
+ 				eth->dev->dma_skip_sync ? 1U : 0U);
+ 			/*
+-			 * The frame, twice.
+-			 *
+-			 * "frame" is what the data path read: the range the
+-			 * pool's helper gave back, and nothing else.
+-			 * "raw" is the same bytes after the whole page has
+-			 * been given back whatever the device's own flags
+-			 * say - the low-level call, not the one that checks
+-			 * them.  So the two together say which of the two
+-			 * possible faults this is: the frame is in memory
+-			 * and the CPU was looking at a stale copy of it, or
+-			 * the frame is not in that page at all.
+-			 *
+-			 * Both are printed here, inside the receive path,
+-			 * because the page is handed back to the pool as
+-			 * soon as the stack is done with it - a console
+-			 * command that read the same page afterwards would
+-			 * read whichever frame came next.
++			 * 帧打两遍：“frame”是数据路径读到的那段（pool 帮手交回的范围）；“raw”是整页再交回一次之后的同一段。下面的 __dma_sync_single_for_cpu() 只绕过 dma_dev_need_sync() 快判，做不做失效仍由 dma-direct 按 dev_is_dma_coherent() 定：NPPT 标了 dma-coherent 时它也是空操作，两遍读的是同一份；没标时两遍对照能分出两种故障——帧在内存里而 CPU 看的是旧副本，或帧根本不在这页。
++			 * 两遍都在收包路径里打：页一交回 pool 就会被下一帧用掉，事后从控制台读同一页读到的是别的帧。
+ 			 */
+ 			zx279133_idm_dump_frame("frame", data, len);
+ 			__dma_sync_single_for_cpu(eth->dev,
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1432,11 +1432,7 @@ struct zx279133_eth {
+ 	u16 rx_refill_pending;
+ 	/* Set by the debugfs "rxb" command: print the next frame's bytes. */
+ 	unsigned int rx_dump;
+-	/*
+-	 * Where the frame the "rxb" command printed is, so that the "rxu"
+-	 * command can read the same bytes without the CPU's cache in the
+-	 * way.
+-	 */
++	/* "rxb" 命令打印的那一帧的位置（原先给已删的 "rxu" 命令用，现在只记录、没有读者）。 */
+ 	dma_addr_t rx_dump_dma;
+ 	u32 rx_dump_len;
+ 	/* Serializes the shared DMA map, supply ring and refill credits. */
