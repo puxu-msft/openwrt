@@ -1,0 +1,150 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] econet-eth: PPE 入向口在 VLAN 感知网桥里时，按口的 PVID 补上 GDM 处的那层入向 VLAN
+
+现象：br-lan 开 vlan_filtering、lan1–3 为 VLAN 21 的 PVID 未打标成员（三层在 br-lan.21）后，有线 LAN 入向的流一条都绑不上：ppe_flows 里这些流 in_vlan=0，绑定请求（原因码 15）全部按“vlan”一档计数、同数计进 req_encap_mismatch（每轮 20 万–134 万），TCP4 从 930.9 掉到 103.2 Mbps（devices/openwrt/cmcc-gs2107/captures/vlan21-ppe-20261129/）。
+
+根因：交换机口按 VLAN 感知方式转发时，mt7530 给 CPU 口的出向方式是 STACK（mt7530_hw_vlan_add()），分类所得的 VLAN 作为独立的 802.1Q 头跟在 MediaTek 标签后面，GDM 与 PPE 看到的帧总带这一层。线上不带标签的帧分到口的 PVID，这一层在规则里没有，机理有两种：DSA 在软件里剥掉 PVID 那层（ds->untag_vlan_aware_bridge_pvid，OpenWrt backport 721-02），网桥仍对这种口报 DEV_PATH_BR_VLAN_UNTAG_HW，nf_flowtable 把它记进 in_vlan_ingress，下发规则时 nf_flow_rule_match() 不为它出 VLAN 键；打上 OpenWrt pending 714（组补丁 0121）之后，DSA 把那一跳改报 DEV_PATH_BR_VLAN_UNTAG，nft_dev_path_info()（nf_flow_table_path.c:162-167）直接 num_encaps--。两种情况下驱动看到的都是规则没有这一层。包补丁 006 绑定时按规则逐层核对入向 VLAN，于是触发帧比规则多一层，全部判为不符。
+
+做法：offload 时入向口是 DSA 用户口、交换机口开着 vlan_filtering、规则没有 802.1Q 入向键时，在取入向设备的同一段 RCU 里按该口在网桥里的 PVID 定下要补的那层（en75_flow_ingress_pvid()），建流时作为最外层入向 VLAN 记进流，绑定时的逐层核对不变。规则带 802.1Q 入向键时不补（它就是交换机分类用的外层：打标成员的网桥 VLAN、口上的 8021q 上层设备）；外层不是 802.1Q 的封装（外层 802.1ad 的 QinQ）规则里不出键，开过滤时 GDM 处会多出 PVID 这一层，超过两层解析不了，留在软件并计 req_unparsed；口没有 PVID 时不补；网桥 VLAN 协议不是 802.1Q 时拒绝卸载（交换机送 CPU 的帧格式没核对过）。关着 vlan_filtering 的口、独立口、conduit 自身行为不变。debugfs ppe_flows 每行加 in_pvid=0/1，标出这一层是补的。
+
+依据：FOE 表项没有入向封装字段，原厂 hw_nat.ko 在发包方向按出向帧填表项、不核对入向 VLAN（ppe_check_start_to_bind 0x2700c 与 PpeTxHandler 0x27ff0 只读 skb+0xb0..0xb4 的来源标记、表项号与原因码），mainline mtk_ppe_offload 对三层流也不看入向 VLAN 键；本驱动保留核对（同一元组按入向 VLAN 选流），只把规则里缺的那一层补准。
+
+验证：交叉编译（叠在主分支包补丁 001–017 上，W=1）编译器 0 告警；modpost 报一条“missing MODULE_DESCRIPTION() in econet-eth.o”，不打本补丁时同样出现，与本补丁无关。模块不新增模块依赖（网桥与 DSA 内置）。GS2107 上机（测试系统，根在内存里，模块热换，采集在 devices/openwrt/cmcc-gs2107/captures/）：2026-11-29 01:29（vlan21-ppe-fix-20261129-0129），旧内核 build-id f328a258、模块 8caabf5a：关过滤 suite plain 全部绑定、mismatch 0；开过滤 suite plain 与 suite vlan 下 LAN 入向流 in_pvid=1、口上 8021q 上层设备 3901/3902 的流 in_pvid=0，全部绑定、encap_mismatch 增量 0。05:21（vlan21-ppe-fix-20261129-0521），新内核 build-id 28fa385b（含组补丁 0120、0121）、模块 a551f405：关、开过滤交替三对，有线 TCP4 926.2–929.0、TCP6 913.4–915.8 Mbps，开/关成对比值中位 0.998–1.002，M2M10-tcp6-up 902.6–904.8 Mbps，全部绑定、encap_mismatch 增量 0。05:50（vlan21-ppe-fix-20261129-0550），同一内核与模块：开过滤 suite pppoe 8 个用例（PPPoE 与 PPPoE over VLAN 的 IPv4/IPv6 上下行）全部绑定、899.3–922.3 Mbps；撤过滤后 suite plain 12 个用例全部通过；Wi-Fi→pppoe（Wi-Fi 口不进 PPE）关、开过滤交替三对每轮两次，关、开中位 238.7 / 240.1 Mbps。本版相对上机的 a551f405 只是把 PVID 判定并进取入向设备的那段 RCU、直接传入向设备，判定与结果不变（只改注释的中间版本重编与 a551f405 逐字节相同），这一结构调整没有另外上机。lan4 入向（生产 WAN 在独立口）未验证：用户定暂不接 WAN。
+
+修法类别：长远可用方案；根因在我方（包补丁 006 的核对没把交换机 STACK 出来的 PVID 层算进去），已确定（A：修前 ppe_flows 里 in_vlan=0、绑定请求的 vlan 档计数与 req_encap_mismatch 逐轮相等，修后全部绑定、encap_mismatch 增量 0）；范围：芯片层，依赖 mt7530 一族 CPU 口的 STACK 出向方式；验证到真机。没到最佳方案：混合口与口无 PVID 两种配置下流留在软件，PVID 只在 offload 时取一次。要卸载混合口或无 PVID 口上的流、或口的 PVID 运行期会改时升级：绑定判不符时对 in_pvid 的流在 RCU 下重读一次 PVID；混合口另按口的未打标成员 VLAN 核对，或在 nf_flowtable 一侧把这一层的 VID 带进规则。
+
+范围：芯片层（PPE 只在 EN7528 上启用）；依赖 MediaTek 标签交换机（mt7530 一族）CPU 口的 STACK 出向方式。已验证设备：GS2107（EN7528 测试系统，模块热换）。
+
+边界：口是某 VLAN 的未打标成员、PVID 却是另一个 VLAN（混合口）时，线上带前者标签的流在规则里同样没有入向 VLAN，补上的 PVID 对不上；口没有 PVID 时不补，这类流同样对不上；两种都留在软件并计 req_encap_mismatch。PVID 只在 offload 时取一次：之后改了口的 PVID，已绑定的表项照样按元组转发到老化，未绑定的流一直计 req_encap_mismatch、留在软件；软件快路径同样不重新分类，所以不会转发错，后果只是性能与计数噪声，暂不加失效机制（升级办法见修法类别）。
+
+diff --git a/econet_ppe.c b/econet_ppe.c
+index 709d889..2aac8b5 100644
+--- a/econet_ppe.c
++++ b/econet_ppe.c
+@@ -8,12 +8,13 @@
+  *
+  * Scope: IPv4 TCP/UDP (NAPT or plain routing) and IPv6 TCP/UDP routing (5-tuple entries, no address translation) between ports behind the MediaTek-tagged switch on GDM1, leaving through GDM1 directly (no QDMA forwarding queue), with up to two encapsulation layers on either side as nf_flowtable describes them (NF_FLOW_TABLE_ENCAP_MAX): one or two 802.1Q tags, a PPPoE session, or 802.1Q then PPPoE. Everything else stays in software.
+  *
+- * 封装（原厂 hw_nat PpeSetVlan/PpeFillInL2Info/PpeSetEntryBind 与 mainline mtk_foe_entry_set_dsa/vlan/pppoe 同义）：表项只描述出向二层，入向的 VLAN/PPPoE 不进表项，由硬件解析后剥掉、按出向字段重建。出向经交换机时 802.1Q 头与 MediaTek 标签合并：etype = BIT(端口) | (TPID 类型 << 8)，vlan1 = 第一层 TCI，ib1 的 VLAN 层数（含标签这一层）为 1；第二层 802.1Q 时 vlan2 = 内层 TCI、层数 2。PPPoE 置 ib1 bit19、会话号写进 L2 块，etype 仍是标签。IPv6 表项没有新地址字段（原厂 NAT66 走软件），带地址或端口改写的 IPv6 规则拒绝。
++ * 封装（原厂 hw_nat PpeSetVlan/PpeFillInL2Info/PpeSetEntryBind 与 mainline mtk_foe_entry_set_dsa/vlan/pppoe 同义）：表项只描述出向二层，入向的 VLAN/PPPoE 不进表项，由硬件解析后剥掉、按出向字段重建；绑定时驱动按规则核对触发帧的入向 VLAN，入向口在 VLAN 感知网桥里时规则缺的那一层见 en75_flow_ingress_pvid()。出向经交换机时 802.1Q 头与 MediaTek 标签合并：etype = BIT(端口) | (TPID 类型 << 8)，vlan1 = 第一层 TCI，ib1 的 VLAN 层数（含标签这一层）为 1；第二层 802.1Q 时 vlan2 = 内层 TCI、层数 2。PPPoE 置 ib1 bit19、会话号写进 L2 块，etype 仍是标签。IPv6 表项没有新地址字段（原厂 NAT66 走软件），带地址或端口改写的 IPv6 规则拒绝。
+  */
+ #include <linux/bitfield.h>
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/etherdevice.h>
++#include <linux/if_bridge.h>
+ #include <linux/if_ether.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+@@ -249,10 +250,11 @@ struct en75_flow {
+ 	struct en75_flow_key key;
+ 	struct en75_foe_entry data;	/* the bound entry, without timestamp */
+ 	int index;			/* table index while bound, else -1 */
+-	/* 只给绑定时核对与 debugfs ppe_flows 用：入向口与规则里的入向 VLAN（外层在前），出向口；绑定次数与最近一次触发帧的封装。 */
++	/* 只给绑定时核对与 debugfs ppe_flows 用：入向口与 GDM 处应有的入向 VLAN（外层在前；in_pvid 表示这一层是按入向口的 PVID 补上的，规则里没有），出向口；绑定次数与最近一次触发帧的封装。 */
+ 	s8 in_port;
+ 	s8 out_port;
+ 	u8 in_nvlan;
++	bool in_pvid;
+ 	u16 in_vid[2];
+ 	u8 req_kind;
+ 	unsigned long binds;
+@@ -632,7 +634,7 @@ void en75_ppe_check_skb(struct en75_ppe *ppe, struct sk_buff *skb,
+ 	hlist_for_each_entry(flow, ppe_bucket(ppe, &key), list) {
+ 		if (memcmp(&key, &flow->key, sizeof(key)))
+ 			continue;
+-		/* 表项不含入向封装，硬件只按 IP 元组匹配；规则写明了入向 VLAN（层数与 VID），触发帧对不上的不绑，同一元组的下一条流照样核对（入向 PPPoE 规则里看不到，不核对） */
++		/* 表项不含入向封装，硬件只按 IP 元组匹配；流记着 GDM 处应有的入向 VLAN（层数与 VID，含 en75_flow_ingress_pvid() 补上的那层），触发帧对不上的不绑，同一元组的下一条流照样核对（入向 PPPoE 规则里看不到，不核对） */
+ 		if (!en75_flow_ingress_matches(flow, &enc)) {
+ 			mismatch = true;
+ 			continue;
+@@ -783,6 +785,32 @@ static int en75_flow_ingress_vlans(struct flow_rule *rule, struct en75_flow *flo
+ 	return 0;
+ }
+ 
++/*
++ * 入向口在 VLAN 感知网桥里（交换机口开着 vlan_filtering）时，交换机按 802.1Q 给帧分类，送 CPU 口时把分到的 VLAN 作为独立的 802.1Q 头放在 MediaTek 标签之后（mt7530_hw_vlan_add() 给 CPU 口的出向方式是 MT7530_VLAN_EGRESS_STACK），GDM 与 PPE 看到的帧最外层总有这一层。线上带 802.1Q 标签的帧按外层标签分类，规则里有这一层（打标成员的网桥 VLAN、口上的 8021q 上层设备）。线上不带标签的帧分到口的 PVID；口是 PVID 的未打标成员时（OpenWrt bridge-vlan 的 lanN:u*）规则里没有这一层：DSA 在软件里剥掉 PVID 那层（ds->untag_vlan_aware_bridge_pvid，dsa_software_untag_vlan_aware_bridge()）；网桥对这种口的转发路径报 DEV_PATH_BR_VLAN_UNTAG_HW 时，nf_flow_rule_match() 跳过 in_vlan_ingress、不为这一层出键，DSA 把那一跳改报 DEV_PATH_BR_VLAN_UNTAG 的内核上（OpenWrt pending 714），nft_dev_path_info() 直接去掉这一层；网桥自身以 PVID 承载三层时路径是 KEEP，同样没有这一层。这几种情况下驱动看到的都是规则没有这一层。
++ * 所以规则没有 802.1Q 入向键、入向口在 VLAN 感知网桥里时，按口的 PVID 补上这一层；规则带 802.1Q 入向键时不补（它就是交换机分类用的外层）。外层不是 802.1Q 的封装（外层 802.1ad 的 QinQ）规则里不出键，开过滤时 GDM 处它前面多出 PVID 这一层，超过两层解析不了，留在软件并计 req_unparsed。
++ * 边界：口是某 VLAN 的未打标成员、PVID 却是另一个 VLAN（混合口）时，线上带前者标签的流在规则里同样没有入向 VLAN，补上的 PVID 对不上；口没有 PVID 时不补，这类流同样对不上；两种都留在软件并计 req_encap_mismatch。PVID 只在 offload 时取一次：之后改了口的 PVID，已绑定的表项照样按元组转发到老化，未绑定的流一直计 req_encap_mismatch、留在软件，软件快路径同样不重新分类，所以不会转发错，后果只是性能与计数噪声；要跟上时的做法是绑定判不符时对 in_pvid 的流在 RCU 下重读一次 PVID。网桥 VLAN 协议不是 802.1Q 时交换机送 CPU 的帧格式没有核对过，拒绝卸载。
++ * 调用方持 RCU，@idev 是入向的 DSA 用户口；*@pvid 置为要补的那层 VID，0 表示不补。
++ */
++static int en75_flow_ingress_pvid(struct net_device *idev, u16 *pvid)
++{
++	struct dsa_port *dp = dsa_port_from_netdev(idev);
++	struct net_device *br;
++	u16 proto;
++
++	*pvid = 0;
++	if (IS_ERR(dp))
++		return PTR_ERR(dp);
++	/* 交换机这一侧的状态：口按 VLAN 感知方式转发时，CPU 口才给帧带上分到的 VLAN */
++	if (!dsa_port_is_vlan_filtering(dp))
++		return 0;
++	br = netdev_master_upper_dev_get_rcu(idev);
++	if (!br || !netif_is_bridge_master(br) ||
++	    br_vlan_get_proto(br, &proto) || proto != ETH_P_8021Q ||
++	    br_vlan_get_pvid_rcu(idev, pvid))
++		return -EOPNOTSUPP;
++	return 0;
++}
++
+ static int en75_flow_offload_replace(struct en75_ppe_block *blk,
+ 				     struct net_device *conduit,
+ 				     struct flow_cls_offload *f)
+@@ -799,7 +827,8 @@ static int en75_flow_offload_replace(struct en75_ppe_block *blk,
+ 	struct en75_foe_mac_info *l2;
+ 	struct en75_foe_entry *foe;
+ 	struct en75_flow *flow;
+-	int i, in_port, port, err;
++	int i, in_port, port, err = 0;
++	u16 in_pvid = 0;
+ 	u32 type, *ib2;
+ 	u8 l4proto;
+ 
+@@ -836,9 +865,14 @@ static int en75_flow_offload_replace(struct en75_ppe_block *blk,
+ 	rcu_read_lock();
+ 	idev = dev_get_by_index_rcu(dev_net(conduit), meta.key->ingress_ifindex);
+ 	in_port = en75_flow_port(conduit, idev);
++	/* nf_flowtable 只为 802.1Q 的入向封装出 VLAN 键，有键时第一层总在 FLOW_DISSECTOR_KEY_VLAN；没有键才可能要补 PVID */
++	if (in_port >= 0 && !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN))
++		err = en75_flow_ingress_pvid(idev, &in_pvid);
+ 	rcu_read_unlock();
+ 	if (in_port < -1)
+ 		return -EOPNOTSUPP;
++	if (err)
++		return err;
+ 
+ 	flow_action_for_each(i, act, &rule->action) {
+ 		switch (act->id) {
+@@ -896,6 +930,11 @@ static int en75_flow_offload_replace(struct en75_ppe_block *blk,
+ 	err = en75_flow_ingress_vlans(rule, flow);
+ 	if (err)
+ 		goto free;
++	if (in_pvid) {
++		flow->in_vid[0] = in_pvid;
++		flow->in_nvlan = 1;
++		flow->in_pvid = true;
++	}
+ 	foe = &flow->data;
+ 
+ 	if (type == FOE_TYPE_IPV4_HNAPT) {
+@@ -1470,7 +1509,7 @@ const struct seq_operations en75_ppe_entries_seq_ops = {
+ 	.show = en75_ppe_entries_show,
+ };
+ 
+-/* debugfs ppe_flows：驱动接受的每条流一行——cookie、入向口与规则里的入向 VLAN、出向口，期望的表项（类型、出向封装、元组），是否已绑定、表项号、空闲秒数、绑定次数与最近一次触发帧的封装。锁按桶取放，读这个文件不会长时间挡住 NAPI 里的绑定请求。 */
++/* debugfs ppe_flows：驱动接受的每条流一行——cookie、入向口与 GDM 处应有的入向 VLAN（in_pvid=1：最外层是按入向口的 PVID 补的）、出向口，期望的表项（类型、出向封装、元组），是否已绑定、表项号、空闲秒数、绑定次数与最近一次触发帧的封装。锁按桶取放，读这个文件不会长时间挡住 NAPI 里的绑定请求。 */
+ int en75_ppe_flows_show(struct seq_file *m, struct en75_ppe *ppe)
+ {
+ 	unsigned int b;
+@@ -1489,8 +1528,8 @@ int en75_ppe_flows_show(struct seq_file *m, struct en75_ppe *ppe)
+ 				seq_printf(m, ":%u", flow->in_vid[0]);
+ 			if (flow->in_nvlan > 1)
+ 				seq_printf(m, ",%u", flow->in_vid[1]);
+-			seq_printf(m, " out_port=%d bound=%d index=%d binds=%lu last_req=%s",
+-				   flow->out_port, bound, bound ? flow->index : -1,
++			seq_printf(m, " in_pvid=%d out_port=%d bound=%d index=%d binds=%lu last_req=%s",
++				   flow->in_pvid, flow->out_port, bound, bound ? flow->index : -1,
+ 				   flow->binds,
+ 				   flow->binds ? en75_encap_name[flow->req_kind] : "-");
+ 			if (bound)
