@@ -581,6 +581,8 @@
 			phy-names = "serdes", "lan-serdes";
 			zte,pon-route = <&pon_route>;
 			zte,idm-cci = <&idm_cci>;
+			/* 驱动写好 CCI 口（zte,idm-cci，与原厂 plat_132.ko 的 nppt_idm_cci_enable() 写的同为 0x00200020）之后 IDM 是 I/O 一致的主设备：原厂 CPU 收发路径按物理地址把缓冲交给 IDM，整个 plat_132.ko 没有一处 cache 维护。 */
+			dma-coherent;
 			phy-mode = "2500base-x";
 			status = "disabled";
 		};
