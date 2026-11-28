@@ -1,0 +1,234 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] net: ethernet: zte: zx279133: IDM 收包门限与发送队列数按板子给，IDM+0x0c 改写深度码
+
+IDM 的配置字原先照创维 SK-D840N 那份 np_133.ko 的 idm_init()。中兴 F7615MV3 本机的 IDM 驱动是原厂根文件系统里的 plat_132.ko，它的 idm_init()（0x119d4）写出的每个字都与本机原厂现场读数逐字相同（zte-f7615mv3 的 captures/20261127-usbroot/vendor-idm-regs.txt），与我们不同的几处在这里改成按板子给；字段含义取自原厂 np.ko 的调试打印 np_idm_test_config_print()（0xa8a4c，格式串带“字号,位宽”）。
+
+- IDM+0x0c：位 18:16 是 CPU 发送环每队列描述符数的深度码（np.ko 标签 "rx desc que depth(03,03)"，按 IDM 视角叫 rx；0 = 0x400 个）。驱动原先把深度 0x400 本身左移 16 位写进去，成了 0x04000000（码 0 加上字段外的位 26）；改为写深度码 0，与 ZX279133_IDM_TX_DEPTH（1024）成对、编译期核对。本机原厂 plat_132.ko 整字写 uIDM_TX_CFG_DEPTH << 16（0x125b4–0x125c4），现场 0。
+  - 类别：最佳方案。根因在我方（常量是深度不是码），已确定：字段位置与原厂写法、现场值亲验（反汇编、现场读数），码与描述符个数的对应（0 = 0x400）转录自 SK-D840N np_133 的映射；这一改只清掉字段外的位 26，位 18:16 前后都是 0。范围：范围内通用（ZX279133 的 IDM），对缺省板（SK-D840N）同样生效，没有在 SK-D840N 实机上验证。
+- IDM 收包侧门限与两个未名字由设备树 zte,idm-words 给，次序 +0x10（"recv bp free thrhold"，收包缓冲池回收门限）、+0x14..+0x34（"que sent thr"，每个收包队列 16 位，推断是攒够这么多个描述符才置中断，九个字写同一个值）、+0x38（"cpu 0-16 que time thr"，时间门限，单位未查明）、+0x90、+0x94（原厂写常量，原厂模块里没有读它们的代码，含义未查明）；缺省是驱动原有的值（0x40、0x00010001、0x1000、0、0）。F7615MV3 原厂 plat_132.ko idm_init() 写 0x80（0x11d50）、0x00800080（0x11cf8、0x11d18–0x11d38）、50000（0x11d40–0x11d4c）、0x14、1（0x11cf4–0x11d04）。
+  - 类别：长远可用方案。根因在我方（照搬 SK-D840N 一路的值），已确定（亲验反汇编与现场读数）；范围：板型（取值随原厂固件，放在板级设备树）。边界：+0x14..+0x34 是包数门限、+0x38 是时间门限都是按字段名与配套的 "send int state" 推断，+0x38 的单位与 +0x90、+0x94 的含义没查明；收包中断合并只能在设备树里定、运行期不能调。现在不做最佳方案：单位与含义未明，接 ethtool 的合并参数（get/set_coalesce）会把推断当成接口。升级做法：上机测出 +0x38 的单位（改值看收包线中断间隔）后，把两项门限接到 ethtool -C 的 rx-frames/rx-usecs，设备树给缺省。
+- CPU 发送队列数由 zte,cpu-tx-queues 给（1..2，缺省 2：按 skb 队列号放进 IDM 发送队列 1、2）；WAN netdev 与 LAN conduit 注册前都设成这个数。本机原厂各网口只有一个发送队列（plat_132.ko cpu_net_register() 的 alloc_etherdev_mqs(…, 1, 1)，0x9dec–0x9e0c；没有 ndo_select_queue），LAN 与 PON 发包都只敲 IDM 发送队列 1（cpu_net_tx() 0xc0a8/0xc220，门铃写死），队列 2 留给它的 WiFi 卸载 idm_wifi_tx()。
+  - 类别：长远可用方案。根因在我方（两个发送队列是驱动自己的设计，与本机原厂不同），已确定（亲验反汇编）；范围：板型。边界：队列数只能在设备树里定，没有 ethtool -L（set_channels）；txq1 在一个队列时空着（见下面的已知边界）。升级做法：接 set_channels，运行期在 1、2 之间切换，设备树给缺省。
+
+zte,idm-irq-route（403）的取值来源由“原厂现场读数”升为“原厂 plat_132.ko 代码里的常量规则”：唯一写 +0x44..+0x50 的 idm_cfg_int()（0x11774，只由 idm_init() 在 0x126d8 调）写 0xfdff、0xff0000、uIdm_Int_Rls、0x200，uIdm_Int_Rls 初值 0x03000000、g_pon_cputype == 1 时 idm_init() 改为 0x07000000（0x11a08–0x11a30），不读设备树、没有模块参数；只改板级设备树的说明，403 的类别随之由长远可用方案升为最佳方案。
+
+已知边界：zte,cpu-tx-queues = <1> 时第 2 个发送队列（txq1）一直空着，内核的发送看门狗仍按 num_tx_queues 遍历；驱动停掉全部队列而载波仍在时，可能多出一行 "transmit queue 1 timed out"，驱动的超时处理见没有积压只刷新 trans_start，不影响功能。
+
+没在这个补丁里对齐的 IDM 字（原因写在 zte-f7615mv3 的 docs/07 ⑤ 出处表）：+0x00（原厂 0x10ff3007：深度码 1 配 2048 个描述符的收包环、位 13 置、位 24 清；我们 0x01ff1007：深度码 0 配 1024 个，位 24 置、位 13 清；位 12/13、16..23 没有名字）、+0x70（原厂按“深度 − 1”、我们按 SK-D840N 的“深度 − 0x18”，含义未查明）、+0x74（原厂 0x210 把异常与丢弃描述符送到队列 16，那是原厂 WiFi 的收包队列，我们不处理队列 16，照搬会占住缓冲）、+0x124、+0x2c8、+0x490、+0xbc（原厂不写、我们照 SK-D840N 写）。
+
+验证层级：主机侧外部模块编译（-Werror）；真机（F7615MV3，2026-11-29）：先在组主分支版本上经调试控制台运行期把 IDM +0x10、+0x14..+0x34、+0x38、+0x90/+0x94、+0x0c 逐项改成本机原厂值，每项 iperf3 短测不退化（+0x38 = 50000 之后主机→设备 TCP 的收包线中断由每秒约 3000–5200 次降到约 2000 次，吞吐不降）；再以试验构建 np-idm 交接，读回各字与原厂值逐字相同，发包只用 IDM 发送队列 1，同一短测不退化（zte-f7615mv3 docs/07 ⑤“NP 余下的寄存器照本机原厂对齐”）。SK-D840N 未上机。
+
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -662,6 +662,19 @@
+ 	ZX279133_RED_WORDS
+ };
+ 
++/*
++ * zx279133_idm_tx_configure() 写的 IDM 收包侧门限与两个未名字在板级参数（设备树 zte,idm-words）里的下标；各字的偏移与缺省值在 zx279133-idm.c 的 zx279133_idm_board_words[]。
++ */
++enum {
++	ZX279133_IDM_W_BP_FREE_TH,	/* +0x10 */
++	ZX279133_IDM_W_QUE_SENT_TH,	/* +0x14..+0x34，九个字同值 */
++	ZX279133_IDM_W_TIME_TH,		/* +0x38 */
++	ZX279133_IDM_W_90,		/* +0x90 */
++	ZX279133_IDM_W_94,		/* +0x94 */
++	ZX279133_IDM_WORDS
++};
++
++
+ #define ZX279133_QMG_WORDS	4
+ /* SMCT：SEL_CFG0、COS_TH0..3、MC_TH、NP1_TH、IDM_SSCH_TH 与八个入口门限 INPORT_TH0..7 */
+ #define ZX279133_SMCT_WORDS	16
+@@ -999,7 +1012,11 @@
+ #define ZX279133_IDM_RX_QUEUE_DESC_DEPTH 1024
+ #define ZX279133_IDM_RX_CFG_DEPTH	0
+ #define ZX279133_IDM_DESC_MODE		0
+-#define ZX279133_IDM_TX_CFG_DEPTH	0x400
++/*
++ * IDM+0x0c 位 18:16 是 CPU 发送环每队列描述符数的深度码（原厂 np.ko np_idm_test_config_print() 的标签 "rx desc que depth(03,03)"，按 IDM 的视角叫 rx；0 = 0x400 个、1 = 0x800 个，转录自 SK-D840N np_133 的映射），与 ZX279133_IDM_TX_DEPTH 成对。原先这里放的是深度 0x400 本身、写进去成了 0x04000000（码 0 加上字段外的位 26）；本机原厂 plat_132.ko idm_init() 整字写 uIDM_TX_CFG_DEPTH << 16（0x125b4–0x125c4），现场读数 0。
++ */
++#define ZX279133_IDM_TX_CFG_DEPTH_CODE	0
++static_assert(ZX279133_IDM_TX_DEPTH == 0x400 << ZX279133_IDM_TX_CFG_DEPTH_CODE);
+ 
+ /*
+  * Per-queue doorbells and completion counters, recovered from
+@@ -1597,6 +1614,10 @@
+ 	/* RED NP1 六个 ISU 门限字与 QMG VR gap，板级（zx279133_board_params_read()） */
+ 	u32 red_np1_isu_th;
+ 	u32 qmg_vr_gap;
++	/* IDM 收包侧门限与 +0x90、+0x94，板级（zx279133_idm_board_words[] 上方的说明） */
++	u32 idm_words[ZX279133_IDM_WORDS];
++	/* 协议栈用的 CPU 发送队列数，板级（设备树 zte,cpu-tx-queues） */
++	u32 cpu_tx_queues;
+ 	/* RED 每队列的 IN、OUT 缓冲字，板级（zx279133_red_buffer_ranges() 上方的说明） */
+ 	u32 red_in_buf[ZX279133_RED_QUEUE_COUNT];
+ 	u32 red_out_buf[ZX279133_RED_QUEUE_COUNT];
+@@ -1701,6 +1722,7 @@
+ void zx279133_xdp_flush(struct zx279133_eth *eth);
+ void zx279133_xsk_tx(struct zx279133_eth *eth);
+ void zx279133_idm_rx_refill_work(struct work_struct *work);
++void zx279133_idm_board_words_default(u32 *words);
+ int zx279133_idm_rx_poll(struct napi_struct *napi, int budget);
+ int zx279133_idm_lan_rx_poll(struct napi_struct *napi, int budget);
+ irqreturn_t zx279133_idm_rx_irq(int irq, void *data);
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -1928,13 +1928,10 @@
+  *    where the depth code is 0 for the stock DT's 0x400 descriptors per queue.
+  *    From the hardware's reset value that is 0x01ff1007 - the value the
+  *    vendor's own board reads back.
+- *  - the per-queue routing words 0x014..0x034 are left alone; the hardware
+- *    keeps its reset default 0x00010001, which is also what the vendor's
+- *    board reads back, so the driver writes the same value explicitly.
+- *  - 0x010 = g_idm_rx_bp_retev_num_th (0x40), 0x038 = 0x1000,
++ *  - 0x010、0x014..0x034、0x038、0x090、0x094 按板子给（zx279133_idm_board_words[] 上方的说明：收包缓冲回收门限、每队列包数门限、时间门限与两个未名字；缺省 0x40、0x00010001、0x1000、0、0），
+  *    0x06c = 0x800, 0x070 = the RX descriptor count (depth - 0x18),
+- *    0x074 = 0, 0x090 = 0, 0x094 = 0, 0x0bc = 0,
+- *    0x0c0 = the descriptor mode, 0x00c = the TX config depth << 16,
++ *    0x074 = 0, 0x0bc = 0,
++ *    0x0c0 = the descriptor mode, 0x00c = 发送环的深度码 << 16（ZX279133_IDM_TX_CFG_DEPTH_CODE 上方的说明），
+  *    0x124 = 0x80, 0x3fc = 0x0f49, 0x5c0 = 7 and 0x490 = 0.
+  *  - the buffer pools: the RX normal pool base at 0x104, the RX jumbo pool
+  *    base at 0x108, the three free rings at 0x118, 0x11c and 0x408, and the
+@@ -1946,6 +1943,32 @@
+  * business writing.
+  */
+ 
++/*
++ * IDM 收包侧的门限与两个含义未查明的字跟着板子的原厂固件走，板级设备树 zte,idm-words 按下表次序给（zx279133_board_params_read()）；不写时用驱动原有的取值（创维 SK-D840N 那份 np_133.ko 一路的值）。字段划分取自原厂 np.ko 的调试打印 np_idm_test_config_print()（0xa8a4c，格式串带“字号,位宽”）：
++ *   +0x10 位 23:0 "recv bp free thrhold"：收包缓冲池的回收门限；
++ *   +0x14..+0x34 "que sent thr"：每个收包队列一个 16 位门限，+0x14 低半是 CPU 队列 0..6 共用、高半队列 7，往后两两一字到 CPU 队列 15，+0x28..+0x34 是 WiFi 队列 0..7；与 +0x3c 的 "send int state" 配套，推断是攒够这么多个描述符才置中断（收包中断合并的包数）；九个字写同一个值；
++ *   +0x38 "cpu 0-16 que time thr"：CPU 收包队列的时间门限，推断与包数门限搭配，单位未查明；
++ *   +0x90、+0x94：本机原厂 plat_132.ko idm_init() 写常量，原厂模块里没有读它们的代码、也没有格式串，含义未查明。
++ */
++static const struct {
++	u32 offset;
++	u32 value;
++} zx279133_idm_board_words[ZX279133_IDM_WORDS] = {
++	[ZX279133_IDM_W_BP_FREE_TH]	= { 0x0010, 0x00000040 },
++	[ZX279133_IDM_W_QUE_SENT_TH]	= { 0x0014, 0x00010001 },
++	[ZX279133_IDM_W_TIME_TH]	= { 0x0038, 0x00001000 },
++	[ZX279133_IDM_W_90]		= { 0x0090, 0 },
++	[ZX279133_IDM_W_94]		= { 0x0094, 0 },
++};
++
++void zx279133_idm_board_words_default(u32 *words)
++{
++	unsigned int i;
++
++	for (i = 0; i < ZX279133_IDM_WORDS; i++)
++		words[i] = zx279133_idm_board_words[i].value;
++}
++
+ static void zx279133_idm_tx_configure(struct zx279133_eth *eth)
+ {
+ 	void __iomem *idm = eth->base + ZX279133_IDM_BASE;
+@@ -1968,17 +1991,15 @@
+ 	writel(value, idm + 0x0000);
+ 
+ 	writel(lower_32_bits(eth->rx_descs_dma), idm + 0x0008);
+-	writel(ZX279133_IDM_TX_CFG_DEPTH << 16, idm + 0x000c);
+-	/* g_idm_rx_bp_retev_num_th, from the stock DT's bp_retev_num_th. */
+-	writel(0x00000040, idm + 0x0010);
+-	/*
+-	 * The reset default of the per-queue routing words, which is what
+-	 * this board's own vendor module leaves them at.  See the comment
+-	 * above zx279133_idm_cfg_offsets[].
+-	 */
+-	for (i = 0x14; i <= 0x34; i += 4)
+-		writel(0x00010001, idm + i);
+-	writel(0x00001000, idm + 0x0038);
++	writel(ZX279133_IDM_TX_CFG_DEPTH_CODE << 16, idm + 0x000c);
++	/* 收包侧门限，板级（zx279133_idm_board_words[] 上方的说明） */
++	writel(eth->idm_words[ZX279133_IDM_W_BP_FREE_TH],
++	       idm + zx279133_idm_board_words[ZX279133_IDM_W_BP_FREE_TH].offset);
++	for (i = 0; i < 9; i++)
++		writel(eth->idm_words[ZX279133_IDM_W_QUE_SENT_TH],
++		       idm + zx279133_idm_board_words[ZX279133_IDM_W_QUE_SENT_TH].offset + 4 * i);
++	writel(eth->idm_words[ZX279133_IDM_W_TIME_TH],
++	       idm + zx279133_idm_board_words[ZX279133_IDM_W_TIME_TH].offset);
+ 	writel(0x06060606, idm + 0x0054);
+ 	writel(0x00060606, idm + 0x0058);
+ 	writel(0x07070707, idm + 0x005c);
+@@ -1989,8 +2010,10 @@
+ 	 */
+ 	writel(ZX279133_IDM_RX_QUEUE_DESC_DEPTH - 0x18, idm + 0x0070);
+ 	writel(0, idm + 0x0074);
+-	writel(0, idm + 0x0090);
+-	writel(0, idm + 0x0094);
++	writel(eth->idm_words[ZX279133_IDM_W_90],
++	       idm + zx279133_idm_board_words[ZX279133_IDM_W_90].offset);
++	writel(eth->idm_words[ZX279133_IDM_W_94],
++	       idm + zx279133_idm_board_words[ZX279133_IDM_W_94].offset);
+ 	writel(ZX279133_IDM_DESC_MODE, idm + 0x00c0);
+ 	/*
+ 	 * QMG descriptor-read mode. A store-only scan of this board's own np_133.ko
+@@ -2015,7 +2038,7 @@
+ 	 * way docs/09 assumed, and docs/09's "do not build a kit for +0x2c8" was based
+ 	 * on U-Boot's intent rather than on the value hardware ends up holding. The
+ 	 * read itself is trustworthy: +0x10 came back 0x80 and +0x14 0x00800080, both
+-	 * exactly what this driver writes, and the neighbouring words of the two refuted
++	 * what the driver wrote on that board at the time (SK-D840N 2026-10-20 刷入的主线；现在这两组按板子给), and the neighbouring words of the two refuted
+ 	 * candidates (+0xbc = 0, +0x490 = 0 with +0x48c = 0x01030101 and +0x498 =
+ 	 * 0x02000000) show those two zeros are real register contents.
+ 	 */
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -1050,8 +1050,31 @@
+ 	if (ret)
+ 		return ret;
+ 	eth->qmg_vr_gap = ZX279133_QMG_VR_GAP_SK_D840N;
+-	return zx279133_of_u32_words(eth->dev, "zte,qmg-vr-gap",
+-				     &eth->qmg_vr_gap, 1);
++	ret = zx279133_of_u32_words(eth->dev, "zte,qmg-vr-gap",
++				    &eth->qmg_vr_gap, 1);
++	if (ret)
++		return ret;
++
++	/* IDM 收包侧门限与 +0x90、+0x94（zx279133-idm.c 的 zx279133_idm_board_words[] 上方的说明） */
++	zx279133_idm_board_words_default(eth->idm_words);
++	ret = zx279133_of_u32_words(eth->dev, "zte,idm-words", eth->idm_words,
++				    ZX279133_IDM_WORDS);
++	if (ret)
++		return ret;
++
++	/*
++	 * 协议栈用几个 CPU 发送队列：驱动按 skb 的队列号把帧放进 IDM 发送队列 1 起的同号环，缺省两个（IDM 队列 1、2）。本机原厂各网口只有一个发送队列、LAN 与 PON 发包都只敲 IDM 队列 1，队列 2 留给它的 WiFi 卸载（plat_132.ko cpu_net_register() 的 alloc_etherdev_mqs(…, 1, 1)，0x9dec–0x9e0c；cpu_net_tx() 0xc0a8/0xc220 取队列 1），板级设备树用 zte,cpu-tx-queues 给。
++	 */
++	eth->cpu_tx_queues = ZX279133_CPU_TX_QUEUES;
++	ret = zx279133_of_u32_words(eth->dev, "zte,cpu-tx-queues",
++				    &eth->cpu_tx_queues, 1);
++	if (ret)
++		return ret;
++	if (!eth->cpu_tx_queues || eth->cpu_tx_queues > ZX279133_CPU_TX_QUEUES)
++		return dev_err_probe(eth->dev, -EINVAL,
++				     "zte,cpu-tx-queues: want 1..%u, got %u\n",
++				     ZX279133_CPU_TX_QUEUES, eth->cpu_tx_queues);
++	return 0;
+ }
+ 
+ static int zx279133_eth_probe(struct platform_device *pdev)
+@@ -1555,6 +1578,9 @@
+ 	ret = devm_add_action_or_reset(dev, zx279133_tx_recovery_cancel, eth);
+ 	if (ret)
+ 		return ret;
++	ret = netif_set_real_num_tx_queues(ndev, eth->cpu_tx_queues);
++	if (ret)
++		return ret;
+ 	ret = devm_register_netdev(dev, ndev);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "failed to register netdev\n");
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -2169,6 +2169,10 @@
+ 		ret = -EBUSY;
+ 		goto out_unlock;
+ 	}
++	/* 与 WAN 共用 IDM 发送环，发送队列数同板级（zte,cpu-tx-queues） */
++	ret = netif_set_real_num_tx_queues(ndev, eth->cpu_tx_queues);
++	if (ret)
++		goto out_unlock;
+ 	eth->lan_ndev = ndev;
+ 	ndev->watchdog_timeo = eth->ndev->watchdog_timeo;
+ 	ndev->min_mtu = eth->ndev->min_mtu;
