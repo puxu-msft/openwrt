@@ -1,0 +1,235 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] spi: zx279133-sfc: 可只发读指令，不设 SPI 时钟
+
+叠在补丁 180 之上。180 是 cnjn 的 6.18 树（https://github.com/cnjn/linux-mainline-zte-zxslc-sr1010 e1efdeed1398）里 drivers/spi/spi-zx279133-sfc.c 与绑定文档的原样（与 coolsnowwolf/lede 的 target/linux/zte/patches-7.3/180-spi-zx279133-sfc.patch 里的驱动相同；中兴微 ZX279133 与 ZX279131 两个子目标共用这一份），这里只放在它之上的改动。180 的补丁头写于 F7610M（ZX279131）一侧：其中“ZX279133 子目标的内核配置不开它”“ZX279131 要的差异在 580 补丁”两句，自 F7615MV3 启用板载 SPI-NAND 起不再成立——ZX279133 的内核配置把这个驱动编进内核，它是 F7615MV3 唯一启动入口只读防线的一层；580 随 ZX279131 子目标进树。
+
+- 不设 SPI 时钟，沿用固件留下的频率。原驱动在 probe 里按 spi-max-frequency 调 clk_set_rate()；而 LSP0+0x2c 里 SPIFC 时钟的分频位在哪还没定：补丁 100 的时钟驱动按 bit6 起 6 位，F7615MV3 原厂运行时设备树的 spifc_clk 写 zx-clock,div-bits = <0x0b 0x06>（bit11 起 6 位），同一寄存器上还有片选（bit29）与控制器复位（bit4）。分频位没定之前写它可能改到别的位，所以这里不写：从原厂系统 kexec 过来时，控制器跑在原厂内核读闪存用的频率上。绑定文档里 spi-max-frequency 随之不再必填。
+  - 类别：绕行（关掉了“按设备树设 SPI 频率”这项能力，分频位的问题原样留着）。根因在我方（补丁 100 的分频位与原厂设备树矛盾），未确定，证据等级为转录（原厂运行时设备树）与读我方源码；适用范围：SoC 级（中兴微 ZX279133 的 SFC 与时钟驱动）；验证到真机（F7615MV3：读回与原厂归档相同）。临时规避登记在 zte-f7615mv3 的 docs/TASKS.md“临时规避：SPI 闪存控制器不设时钟（补丁 440）”。
+- 设备树属性 zte,read-only：控制器只发读 SPI-NAND 的指令（READ ID 9Fh、GET FEATURE 0Fh、PAGE READ 13h、READ FROM CACHE 的 03h/0Bh/3Bh/6Bh/BBh/EBh、RESET FFh），任何带数据输出段的操作、任何别的指令都在送上总线之前以 -EROFS 拒绝。这是 SPI-NAND 严格只读（补丁 441、442）在内核里的最后一道：WRITE ENABLE（06h）发不出去，PROGRAM EXECUTE 与 BLOCK ERASE 即便被构造出来芯片也不会执行，而它们本身同样发不出去。
+  - 类别：长远可用方案（只读是用户定的板载闪存红线下的工作方式，不是规避缺陷）；动机已确定（整片 NAND 是 F7615MV3 唯一的启动入口）；适用范围：SoC 级；验证到真机（F7615MV3：写类指令放行 0、被拒 0）。不标最佳方案：exec_op 里 TRIGGER、CFG（每次写 0x0001c440）、MODE、FORMAT 各寄存器的语义是 cnjn 按原厂二进制重建的，未与原厂核对；控制器层只读所依赖的只有“每个片选帧的首字节是 COMMAND 寄存器的值”，其余字段弄错只会读失败。升级做法：拿到原厂 SFC 驱动的寄存器读写（原厂内核解开，或别的 ZX279133 板的原厂源码）逐个核对这几个寄存器。
+- 不论是否只读都生效的两处：宽于一个字节的操作码一律不收（6.18 的 spi_mem_op 里操作码是 u16，命令段只发低 8 位，宽操作码会被截断成别的指令）；驱动交给控制器启动的每条指令按操作码计数、被拒的另计，debugfs 的 zx279133-sfc/opcodes 可读，这是驱动侧的记录（驱动放行过什么），不是总线上的实测。
+  - 类别：长远可用方案；适用范围：SoC 级。
+
+寄存器访问只到 0x38（FIFO），设备树 reg 长 0x1000 足够；原厂设备树的 0x40000 多出的部分本驱动不访问（zte-f7615mv3 的 docs/TASKS.md“待核项”① 前半）。
+
+验证层级：主机侧内核编译（W=1 无告警）；上机见 zte-f7615mv3 的 docs/07。180 加本补丁打出的驱动与绑定文档，和此前把两者合在一个补丁里的版本（试验 mac-paramtag 上机的那份）逐字节相同。
+
+--- a/Documentation/devicetree/bindings/spi/zte,zx279133-sfc.yaml
++++ b/Documentation/devicetree/bindings/spi/zte,zx279133-sfc.yaml
+@@ -53,9 +53,13 @@ properties:
+           - description: chip-select mask
+ 
+   spi-max-frequency:
+-    description: Maximum SPI clocking speed of the controller in Hz.
++    description: 控制器 SPI 时钟的上限（Hz）。驱动沿用固件设好的频率，不去设置。
+     $ref: /schemas/types.yaml#/definitions/uint32
+ 
++  zte,read-only:
++    type: boolean
++    description: 只发读 SPI-NAND 的指令（READ ID、GET FEATURE、PAGE READ、各种 READ FROM CACHE 与 RESET），从不带数据输出段；其余操作一律返回 -EROFS。与 spi-nand 子节点的 read-only 属性配合使用。
++
+ required:
+   - compatible
+   - reg
+@@ -64,7 +68,6 @@ required:
+   - clock-names
+   - resets
+   - zte,spi-chipselect
+-  - spi-max-frequency
+ 
+ unevaluatedProperties: false
+ 
+--- a/drivers/spi/spi-zx279133-sfc.c
++++ b/drivers/spi/spi-zx279133-sfc.c
+@@ -1,9 +1,18 @@
+ // SPDX-License-Identifier: GPL-2.0-only
++/*
++ * 中兴微 ZX279133 的 SPI 闪存控制器（SPI-MEM，经 64 字节 FIFO 走 PIO）。
++ *
++ * 驱动取自 cnjn 的 SR1010 主线树（linux-mainline-zte-zxslc-sr1010 的 drivers/spi/spi-zx279133-sfc.c，与 coolsnowwolf/lede target/linux/zte/patches-7.3/180-spi-zx279133-sfc.patch 同文），改了两处：
++ *
++ * - SPI 时钟保持固件设好的样子，不调 clk_set_rate()：LSP 的 SPIFC 时钟寄存器里分频位在哪还没定（时钟驱动按 bit6 起，ZXHN F7615MV3 原厂设备树写的是 bit11 起），写错位会改到别的位；不写就沿用原厂内核或 U-Boot 留下的、原厂自己读闪存用的频率。
++ * - 带 zte,read-only 属性时，控制器是 SPI-NAND 严格只读的最后一道：只放行读的指令（zx_sfc_read_only_opcode()），从不带数据输出段，所以不论上层要什么，WRITE ENABLE、PROGRAM LOAD/EXECUTE、BLOCK ERASE、SET FEATURE 都到不了芯片。驱动交给控制器启动的每条指令按操作码计数、被拒的另计，debugfs 的 zx279133-sfc/opcodes 可读：这是驱动侧的记录（驱动放行过什么），不是总线上的实测。
++ */
+ 
+ #include <linux/bitfield.h>
+ #include <linux/bitops.h>
+ #include <linux/clk.h>
+ #include <linux/completion.h>
++#include <linux/debugfs.h>
+ #include <linux/io.h>
+ #include <linux/interrupt.h>
+ #include <linux/iopoll.h>
+@@ -16,6 +25,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+ #include <linux/reset.h>
++#include <linux/seq_file.h>
+ #include <linux/spi/spi.h>
+ #include <linux/spi/spi-mem.h>
+ #include <linux/string.h>
+@@ -62,8 +72,35 @@ struct zx279133_sfc {
+ 	struct completion done;
+ 	struct mutex lock; /* Serialize commands and the shared FIFO. */
+ 	u32 irq_status;
++	bool read_only;
++	/* 交给控制器启动的与被拒的指令计数，受 @lock 保护 */
++	u64 issued[256];
++	u64 refused;
++	struct dentry *debugfs;
+ };
+ 
++/*
++ * 不会改动芯片的 SPI-NAND 指令：READ ID（9Fh）、GET FEATURE（0Fh）、PAGE READ 到缓存（13h）、READ FROM CACHE 的单线、单线快读、双线、四线、双线 I/O、四线 I/O 各形式（03h、0Bh、3Bh、6Bh、BBh、EBh），以及 RESET（FFh；严格只读的核心层只在状态寄存器表明没有在途的编程或擦除、写使能锁存位为 0 时才发）。
++ */
++static bool zx_sfc_read_only_opcode(u8 opcode)
++{
++	switch (opcode) {
++	case 0x03:
++	case 0x0b:
++	case 0x0f:
++	case 0x13:
++	case 0x3b:
++	case 0x6b:
++	case 0x9f:
++	case 0xbb:
++	case 0xeb:
++	case 0xff:
++		return true;
++	default:
++		return false;
++	}
++}
++
+ static inline u32 zx_sfc_read(struct zx279133_sfc *sfc, unsigned int reg)
+ {
+ 	return readl(sfc->base + reg);
+@@ -231,6 +268,9 @@ static bool zx_sfc_supports_op(struct spi_mem *mem,
+ 	/* The command phase is always one-bit on this controller. */
+ 	if (op->cmd.nbytes != 1 || op->cmd.buswidth != 1 || op->cmd.dtr)
+ 		return false;
++	/* 命令段一个字节；更宽的操作码送上总线时会被截成低 8 位，不收 */
++	if (op->cmd.opcode > 0xff)
++		return false;
+ 	if (op->addr.nbytes > 4 || op->addr.dtr || op->dummy.dtr || op->data.dtr)
+ 		return false;
+ 	if (op->addr.buswidth != 0 && op->addr.buswidth != 1 &&
+@@ -269,6 +309,16 @@ static int zx_sfc_exec_op(struct spi_mem *mem, const struct spi_mem_op *op)
+ 		return -EOPNOTSUPP;
+ 
+ 	mutex_lock(&sfc->lock);
++	if (sfc->read_only &&
++	    (!zx_sfc_read_only_opcode(op->cmd.opcode) ||
++	     op->data.dir == SPI_MEM_DATA_OUT)) {
++		sfc->refused++;
++		dev_err_ratelimited(sfc->dev,
++				    "read-only: refused opcode 0x%02x\n",
++				    op->cmd.opcode);
++		ret = -EROFS;
++		goto out_unlock;
++	}
+ 	ret = zx_sfc_wait_idle(sfc);
+ 	if (ret) {
+ 		int stop_ret = zx_sfc_stop(sfc);
+@@ -311,6 +361,7 @@ static int zx_sfc_exec_op(struct spi_mem *mem, const struct spi_mem_op *op)
+ 
+ 	reinit_completion(&sfc->done);
+ 	sfc->irq_status = 0;
++	sfc->issued[op->cmd.opcode]++;
+ 	zx_sfc_write(sfc, ZX_SFC_TRIGGER, 1);
+ 	zx_sfc_write(sfc, ZX_SFC_COMMAND, op->cmd.opcode);
+ 	zx_sfc_write(sfc, ZX_SFC_CFG, ZX_SFC_CFG_DEFAULT);
+@@ -355,6 +406,29 @@ static const struct spi_controller_mem_ops zx_sfc_mem_ops = {
+ 	.exec_op = zx_sfc_exec_op,
+ };
+ 
++static int zx_sfc_opcodes_show(struct seq_file *s, void *data)
++{
++	struct zx279133_sfc *sfc = s->private;
++	unsigned int i;
++
++	mutex_lock(&sfc->lock);
++	seq_printf(s, "read-only %d\nrefused %llu\n", sfc->read_only,
++		   sfc->refused);
++	for (i = 0; i < ARRAY_SIZE(sfc->issued); i++)
++		if (sfc->issued[i])
++			seq_printf(s, "0x%02x %llu\n", i, sfc->issued[i]);
++	mutex_unlock(&sfc->lock);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(zx_sfc_opcodes);
++
++static void zx_sfc_debugfs_remove(void *data)
++{
++	struct zx279133_sfc *sfc = data;
++
++	debugfs_remove_recursive(sfc->debugfs);
++}
++
+ static irqreturn_t zx_sfc_irq(int irq, void *data)
+ {
+ 	struct zx279133_sfc *sfc = data;
+@@ -375,8 +449,7 @@ static int zx_sfc_probe(struct platform_device *pdev)
+ 	struct spi_controller *ctlr;
+ 	struct zx279133_sfc *sfc;
+ 	unsigned int chipselect_args[2];
+-	unsigned long actual_rate;
+-	u32 max_freq;
++	unsigned long rate;
+ 	int irq;
+ 	int ret;
+ 
+@@ -427,22 +500,9 @@ static int zx_sfc_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "failed to reset controller\n");
+ 
+-	ret = device_property_read_u32(dev, "spi-max-frequency", &max_freq);
+-	if (ret)
+-		return dev_err_probe(dev, ret,
+-				     "missing spi-max-frequency\n");
+-	if (!max_freq)
+-		return dev_err_probe(dev, -EINVAL,
+-				     "invalid spi-max-frequency\n");
+-	ret = clk_set_rate(sfc->clk, max_freq);
+-	if (ret)
+-		return dev_err_probe(dev, ret,
+-				     "failed to set clock to %u Hz\n", max_freq);
+-	actual_rate = clk_get_rate(sfc->clk);
+-	if (!actual_rate || actual_rate > max_freq)
+-		return dev_err_probe(dev, actual_rate ? -ERANGE : -EINVAL,
+-				     "clock rate %lu exceeds requested %u Hz\n",
+-				     actual_rate, max_freq);
++	/* 沿用固件设好的频率，见文件头 */
++	rate = clk_get_rate(sfc->clk);
++	sfc->read_only = device_property_read_bool(dev, "zte,read-only");
+ 
+ 	irq = platform_get_irq(pdev, 0);
+ 	if (irq < 0)
+@@ -454,7 +514,7 @@ static int zx_sfc_probe(struct platform_device *pdev)
+ 
+ 	ctlr->mem_ops = &zx_sfc_mem_ops;
+ 	ctlr->num_chipselect = 1;
+-	ctlr->max_speed_hz = actual_rate;
++	ctlr->max_speed_hz = rate;
+ 	ctlr->mode_bits = SPI_RX_DUAL | SPI_TX_DUAL |
+ 			  SPI_RX_QUAD | SPI_TX_QUAD;
+ 	ctlr->bits_per_word_mask = SPI_BPW_MASK(8);
+@@ -466,8 +526,16 @@ static int zx_sfc_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, ret,
+ 				     "failed to register controller\n");
+ 
+-	dev_info(dev, "SPI flash controller at %lu Hz (PIO)\n",
+-		 clk_get_rate(sfc->clk));
++	/* 这颗 SoC 只有一个控制器；若有第二个，它不建 debugfs 文件 */
++	sfc->debugfs = debugfs_create_dir("zx279133-sfc", NULL);
++	debugfs_create_file("opcodes", 0400, sfc->debugfs, sfc,
++			    &zx_sfc_opcodes_fops);
++	ret = devm_add_action_or_reset(dev, zx_sfc_debugfs_remove, sfc);
++	if (ret)
++		return ret;
++
++	dev_info(dev, "SPI flash controller, clock %lu Hz as left by firmware (PIO)%s\n",
++		 rate, sfc->read_only ? ", read-only opcodes" : "");
+ 	return 0;
+ }
+ 
