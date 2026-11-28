@@ -1,0 +1,754 @@
+From: cnjn <1779895255@qq.com>
+Subject: [PATCH] mtd: spinand: 严格只读模式与只登记分区的注册
+
+SPI-NAND 闪存节点带 read-only 属性时按严格只读工作：复位与识别、读芯片所需的指令照发，改特性寄存器、保护状态、OTP 与主存储区的指令一律不发（spinand_write_reg_op()、spinand_write_enable_op()、spinand_write_page()、spinand_erase() 入口返回 -EROFS；连续读与读重试要改特性寄存器，不开）；probe 只在复位后的特性状态本来就允许带片上 ECC 读主存储区时才成功（OTP 关、ECC 开，另由芯片钩子 check_read_only 核芯片自己的状态）；MTD 主设备去掉 MTD_WRITEABLE；只按设备树的 fixed-partitions 登记分区、从不登记整片主设备（mtd_device_parse_register_partitions_only()，与 MTD_PARTITIONED_MASTER 不兼容）。
+
+来源：https://github.com/cnjn/linux-mainline-zte-zxslc-sr1010 的四个提交 39dd2ed0d（dt-bindings: mtd: spi-nand: add strict read-only mode）、ded173c9a（mtd: add fail-closed partition registration helper）、34fb7be48（mtd: spinand: enforce strict read-only operation）、6e88522fa 与 32d91a90b（partitions-only mode），内容原样，按 OpenWrt 的 6.18.60 刷新了行号偏移；只有一处不同：34fb7be48 里 spinand_configure_chip() 一段（“没有 QE 位的芯片不碰 bit0”）没有带进来，6.18.60 的这个函数本来就只在 SPINAND_HAS_QE_BIT 时才动 QE 位。
+
+--- a/Documentation/devicetree/bindings/mtd/spi-nand.yaml
++++ b/Documentation/devicetree/bindings/mtd/spi-nand.yaml
+@@ -12,6 +12,21 @@ maintainers:
+ allOf:
+   - $ref: nand-chip.yaml#
+   - $ref: /schemas/spi/spi-peripheral-props.yaml#
++  - if:
++      anyOf:
++        - required:
++            - read-only
++        - required:
++            - partitions-only
++    then:
++      required:
++        - partitions
++      properties:
++        partitions:
++          properties:
++            compatible:
++              contains:
++                const: fixed-partitions
+ 
+ properties:
+   compatible:
+@@ -21,6 +36,26 @@ properties:
+     description: Encode the chip-select line on the SPI bus
+     maxItems: 1
+ 
++  read-only:
++    type: boolean
++    description:
++      Operate the chip in strict read-only mode. Reset and commands needed to
++      identify and read the device are permitted, but commands that alter
++      feature registers, protection state, OTP data, or the main NAND array
++      are not. Probe succeeds only if the post-reset feature state already
++      permits reliable on-die-ECC-protected main-array and bad block marker
++      reads. Raw reads that would require disabling on-die ECC are not
++      supported. A fixed partition map is required and only its partitions are
++      registered, so parser failure cannot expose the whole chip.
++
++  partitions-only:
++    type: boolean
++    description:
++      The firmware requires that only explicitly described fixed partitions
++      are exposed. Initialization fails if the map is missing or cannot be
++      parsed, instead of exposing the whole flash device. This permits a
++      writable chip to expose only explicitly described partitions.
++
+ required:
+   - compatible
+   - reg
+--- a/drivers/mtd/mtdcore.c
++++ b/drivers/mtd/mtdcore.c
+@@ -1100,8 +1100,8 @@ static int mtd_otp_nvmem_add(struct mtd_info *mtd)
+ 	return dev_err_probe(dev, err, "Failed to register OTP NVMEM device\n");
+ }
+ 
+-/**
+- * mtd_device_parse_register - parse partitions and register an MTD device.
++/*
++ * Parse partitions and register an MTD device.
+  *
+  * @mtd: the MTD device to register
+  * @types: the list of MTD partition probes to try, see
+@@ -1126,15 +1126,25 @@ static int mtd_otp_nvmem_add(struct mtd_info *mtd)
+  * * If no partitions were found this function just registers the MTD device
+  *   @mtd and exits.
+  *
+- * Returns zero in case of success and a negative error code in case of failure.
++ * If partitions_only is true, do not use fallback partitions or register
++ * the whole master when parsing finds no partitions.
+  */
+-int mtd_device_parse_register(struct mtd_info *mtd, const char * const *types,
+-			      struct mtd_part_parser_data *parser_data,
+-			      const struct mtd_partition *parts,
+-			      int nr_parts)
++static int __mtd_device_parse_register(struct mtd_info *mtd,
++				       const char * const *types,
++				       struct mtd_part_parser_data *parser_data,
++				       const struct mtd_partition *parts,
++				       int nr_parts, bool partitions_only)
+ {
+ 	int ret, err;
+ 
++	/*
++	 * A required partition map must never expose the master, not even
++	 * temporarily.  Supporting that with MTD_PARTITIONED_MASTER would need
++	 * per-device parent and reference-count semantics throughout mtdpart.
++	 */
++	if (partitions_only && IS_ENABLED(CONFIG_MTD_PARTITIONED_MASTER))
++		return -EOPNOTSUPP;
++
+ 	mtd_set_dev_defaults(mtd);
+ 
+ 	ret = mtd_otp_nvmem_add(mtd);
+@@ -1152,14 +1162,18 @@ int mtd_device_parse_register(struct mtd_info *mtd, const char * const *types,
+ 	if (ret == -EPROBE_DEFER)
+ 		goto out;
+ 
+-	if (ret > 0)
++	if (ret > 0) {
+ 		ret = 0;
+-	else if (nr_parts)
++	} else if (partitions_only) {
++		if (!ret)
++			ret = -ENODATA;
++	} else if (nr_parts) {
+ 		ret = add_mtd_partitions(mtd, parts, nr_parts);
+-	else if (!device_is_registered(&mtd->dev))
++	} else if (!device_is_registered(&mtd->dev)) {
+ 		ret = add_mtd_device(mtd);
+-	else
++	} else {
+ 		ret = 0;
++	}
+ 
+ 	if (ret)
+ 		goto out;
+@@ -1195,8 +1209,49 @@ int mtd_device_parse_register(struct mtd_info *mtd, const char * const *types,
+ 
+ 	return ret;
+ }
++
++/**
++ * mtd_device_parse_register - parse partitions and register an MTD device
++ * @mtd: the MTD device to register
++ * @types: partition parsers to try, or %NULL for the default list
++ * @parser_data: partition parser-specific data
++ * @parts: fallback partitions to register when parsing finds none
++ * @nr_parts: number of fallback partitions; zero permits whole-master fallback
++ *
++ * Return: zero on success or a negative error code on failure.
++ */
++int mtd_device_parse_register(struct mtd_info *mtd, const char * const *types,
++			      struct mtd_part_parser_data *parser_data,
++			      const struct mtd_partition *parts,
++			      int nr_parts)
++{
++	return __mtd_device_parse_register(mtd, types, parser_data, parts,
++					   nr_parts, false);
++}
+ EXPORT_SYMBOL_GPL(mtd_device_parse_register);
+ 
++/**
++ * mtd_device_parse_register_partitions_only - register parsed partitions only
++ * @mtd: the MTD device whose partitions must be registered
++ * @types: partition parsers to try, or %NULL for the default list
++ * @parser_data: partition parser-specific data
++ *
++ * Parse and register partitions without ever exposing the whole MTD master.
++ * A parser result of zero is returned as %-ENODATA and parser errors are
++ * propagated.  This helper is incompatible with %MTD_PARTITIONED_MASTER,
++ * whose global semantics register the master before parsing.
++ *
++ * Return: zero on success or a negative error code on failure.
++ */
++int mtd_device_parse_register_partitions_only(struct mtd_info *mtd,
++					      const char * const *types,
++					      struct mtd_part_parser_data *parser_data)
++{
++	return __mtd_device_parse_register(mtd, types, parser_data, NULL, 0,
++					   true);
++}
++EXPORT_SYMBOL_GPL(mtd_device_parse_register_partitions_only);
++
+ /**
+  * mtd_device_unregister - unregister an existing MTD device.
+  *
+--- a/drivers/mtd/nand/spi/core.c
++++ b/drivers/mtd/nand/spi/core.c
+@@ -15,6 +15,7 @@
+ #include <linux/module.h>
+ #include <linux/mtd/spinand.h>
+ #include <linux/of.h>
++#include <linux/property.h>
+ #include <linux/slab.h>
+ #include <linux/string.h>
+ #include <linux/spi/spi.h>
+@@ -39,6 +40,9 @@ int spinand_write_reg_op(struct spinand_device *spinand, u8 reg, u8 val)
+ 	struct spi_mem_op op = SPINAND_SET_FEATURE_1S_1S_1S_OP(reg,
+ 						      spinand->scratchbuf);
+ 
++	if (spinand->strict_read_only)
++		return -EROFS;
++
+ 	*spinand->scratchbuf = val;
+ 	return spi_mem_exec_op(spinand->spimem, &op);
+ }
+@@ -308,6 +312,17 @@ static int spinand_ondie_ecc_prepare_io_req(struct nand_device *nand,
+ 
+ 	memset(spinand->oobbuf, 0xff, nanddev_per_page_oobsize(nand));
+ 
++	if (spinand->strict_read_only) {
++		if (!spinand->read_ready)
++			return -EIO;
++
++		/* ECC is pinned on because changing it requires SET FEATURE. */
++		if (!enable)
++			return -EOPNOTSUPP;
++
++		return 0;
++	}
++
+ 	/* Only enable or disable the engine */
+ 	return spinand_ecc_enable(spinand, enable);
+ }
+@@ -373,6 +388,9 @@ int spinand_write_enable_op(struct spinand_device *spinand)
+ {
+ 	struct spi_mem_op op = SPINAND_WR_EN_1S_0_0_OP;
+ 
++	if (spinand->strict_read_only)
++		return -EROFS;
++
+ 	return spi_mem_exec_op(spinand->spimem, &op);
+ }
+ 
+@@ -614,8 +632,20 @@ static int spinand_read_id_op(struct spinand_device *spinand, u8 naddr,
+ static int spinand_reset_op(struct spinand_device *spinand)
+ {
+ 	struct spi_mem_op op = SPINAND_RESET_1S_0_0_OP;
++	u8 status;
+ 	int ret;
+ 
++	/* Resetting an active program or erase operation can corrupt data. */
++	if (spinand->strict_read_only) {
++		ret = spinand_read_status(spinand, &status);
++		if (ret)
++			return ret;
++		if (status & STATUS_BUSY)
++			return -EBUSY;
++		if (status & STATUS_WEL)
++			return -EROFS;
++	}
++
+ 	ret = spi_mem_exec_op(spinand->spimem, &op);
+ 	if (ret)
+ 		return ret;
+@@ -685,6 +715,9 @@ int spinand_write_page(struct spinand_device *spinand,
+ 	u8 status;
+ 	int ret;
+ 
++	if (spinand->strict_read_only)
++		return -EROFS;
++
+ 	ret = nand_ecc_prepare_io_req(nand, (struct nand_page_io_req *)req);
+ 	if (ret)
+ 		return ret;
+@@ -745,7 +778,8 @@ static int spinand_mtd_regular_page_read(struct mtd_info *mtd, loff_t from,
+ 		if (ret < 0 && ret != -EBADMSG)
+ 			break;
+ 
+-		if (ret == -EBADMSG && spinand->set_read_retry) {
++		if (ret == -EBADMSG && spinand->set_read_retry &&
++		    !spinand->strict_read_only) {
+ 			if (spinand->read_retries && (++retry_mode <= spinand->read_retries)) {
+ 				ret = spinand->set_read_retry(spinand, retry_mode);
+ 				if (ret < 0) {
+@@ -863,6 +897,10 @@ static void spinand_cont_read_init(struct spinand_device *spinand)
+ 	struct nand_device *nand = spinand_to_nand(spinand);
+ 	enum nand_ecc_engine_type engine_type = nand->ecc.ctx.conf.engine_type;
+ 
++	/* Continuous-read mode changes feature state when toggled. */
++	if (spinand->strict_read_only)
++		return;
++
+ 	/* OOBs cannot be retrieved so external/on-host ECC engine won't work */
+ 	if (spinand->set_cont_read &&
+ 	    (engine_type == NAND_ECC_ENGINE_TYPE_ON_DIE ||
+@@ -994,18 +1032,23 @@ static bool spinand_isbad(struct nand_device *nand, const struct nand_pos *pos)
+ 		.ooblen = sizeof(marker),
+ 		.ooboffs = 0,
+ 		.oobbuf.in = marker,
+-		.mode = MTD_OPS_RAW,
++		.mode = spinand->strict_read_only ?
++			MTD_OPS_PLACE_OOB : MTD_OPS_RAW,
+ 	};
+ 	int ret;
+ 
+-	spinand_select_target(spinand, pos->target);
++	ret = spinand_select_target(spinand, pos->target);
++	if (ret)
++		return true;
+ 
+ 	ret = spinand_read_page(spinand, &req);
+ 	if (ret == -EOPNOTSUPP) {
+ 		/* Retry with ECC in case raw access is not supported */
+ 		req.mode = MTD_OPS_PLACE_OOB;
+-		spinand_read_page(spinand, &req);
++		ret = spinand_read_page(spinand, &req);
+ 	}
++	if (ret < 0 && spinand->strict_read_only)
++		return true;
+ 
+ 	if (marker[0] != 0xff || marker[1] != 0xff)
+ 		return true;
+@@ -1076,6 +1119,9 @@ static int spinand_erase(struct nand_device *nand, const struct nand_pos *pos)
+ 	u8 status;
+ 	int ret;
+ 
++	if (spinand->strict_read_only)
++		return -EROFS;
++
+ 	ret = spinand_select_target(spinand, pos->target);
+ 	if (ret)
+ 		return ret;
+@@ -1438,6 +1484,8 @@ int spinand_match_and_init(struct spinand_device *spinand,
+ 		spinand->id.len = 1 + table[i].devid.len;
+ 		spinand->select_target = table[i].select_target;
+ 		spinand->configure_chip = table[i].configure_chip;
++		spinand->prepare_read_only = table[i].prepare_read_only;
++		spinand->check_read_only = table[i].check_read_only;
+ 		spinand->set_cont_read = table[i].set_cont_read;
+ 		spinand->fact_otp = &table[i].fact_otp;
+ 		spinand->user_otp = &table[i].user_otp;
+@@ -1507,7 +1555,7 @@ static int spinand_detect(struct spinand_device *spinand)
+ static int spinand_configure_chip(struct spinand_device *spinand)
+ {
+ 	bool quad_enable = false;
+-	int ret;
++	int ret = 0;
+ 
+ 	if (spinand->flags & SPINAND_HAS_QE_BIT) {
+ 		if (spinand->ssdr_op_templates.read_cache->data.buswidth == 4 ||
+@@ -1529,12 +1577,45 @@ static int spinand_configure_chip(struct spinand_device *spinand)
+ 	return 0;
+ }
+ 
++static int spinand_validate_readonly_cfg(struct spinand_device *spinand)
++{
++	struct device *dev = &spinand->spimem->spi->dev;
++	struct nand_device *nand = spinand_to_nand(spinand);
++	unsigned int target;
++	u8 cfg;
++
++	for (target = 0; target < nand->memorg.ntargets; target++) {
++		cfg = spinand->cfg_cache[target];
++		if (cfg & CFG_OTP_ENABLE) {
++			dev_err(dev, "target %u is still in OTP mode\n", target);
++			return -EROFS;
++		}
++
++		if (!(cfg & CFG_ECC_ENABLE)) {
++			dev_err(dev, "target %u has on-die ECC disabled\n", target);
++			return -EROFS;
++		}
++	}
++
++	return 0;
++}
++
+ static int spinand_init_flash(struct spinand_device *spinand)
+ {
+ 	struct device *dev = &spinand->spimem->spi->dev;
+ 	struct nand_device *nand = spinand_to_nand(spinand);
+ 	int ret, i;
+ 
++	if (spinand->strict_read_only && !spinand->check_read_only) {
++		dev_err(dev, "chip does not support strict read-only probing\n");
++		return -EOPNOTSUPP;
++	}
++	if (spinand->strict_read_only && spinand->prepare_read_only) {
++		ret = spinand->prepare_read_only(spinand);
++		if (ret)
++			return ret;
++	}
++
+ 	ret = spinand_read_cfg(spinand);
+ 	if (ret)
+ 		return ret;
+@@ -1555,6 +1636,18 @@ static int spinand_init_flash(struct spinand_device *spinand)
+ 	if (ret)
+ 		goto manuf_cleanup;
+ 
++	if (spinand->strict_read_only) {
++		ret = spinand_validate_readonly_cfg(spinand);
++		if (ret)
++			goto manuf_cleanup;
++
++		ret = spinand->check_read_only(spinand);
++		if (ret)
++			goto manuf_cleanup;
++
++		return 0;
++	}
++
+ 	/* After power up, all blocks are locked, so unlock them here. */
+ 	for (i = 0; i < nand->memorg.ntargets; i++) {
+ 		ret = spinand_select_target(spinand, i);
+@@ -1579,15 +1672,29 @@ static void spinand_mtd_resume(struct mtd_info *mtd)
+ 	struct spinand_device *spinand = mtd_to_spinand(mtd);
+ 	int ret;
+ 
++	mutex_lock(&spinand->lock);
++	if (spinand->strict_read_only)
++		spinand->read_ready = false;
++
+ 	ret = spinand_reset_op(spinand);
+ 	if (ret)
+-		return;
++		goto out;
+ 
+ 	ret = spinand_init_flash(spinand);
+ 	if (ret)
+-		return;
++		goto out;
++
++	if (spinand->strict_read_only) {
++		spinand->read_ready = true;
++		goto out;
++	}
++
++	ret = spinand_ecc_enable(spinand, false);
+ 
+-	spinand_ecc_enable(spinand, false);
++out:
++	if (ret)
++		dev_err(&mtd->dev, "failed to restore chip state: %d\n", ret);
++	mutex_unlock(&spinand->lock);
+ }
+ 
+ static int spinand_init(struct spinand_device *spinand)
+@@ -1637,14 +1744,28 @@ static int spinand_init(struct spinand_device *spinand)
+ 	if (ret)
+ 		goto err_manuf_cleanup;
+ 
++	if (spinand->strict_read_only)
++		mtd->flags &= ~MTD_WRITEABLE;
++
+ 	/* SPI-NAND default ECC engine is on-die */
+ 	nand->ecc.defaults.engine_type = NAND_ECC_ENGINE_TYPE_ON_DIE;
+ 	nand->ecc.ondie_engine = &spinand_ondie_ecc_engine;
+ 
+-	spinand_ecc_enable(spinand, false);
++	if (!spinand->strict_read_only) {
++		ret = spinand_ecc_enable(spinand, false);
++		if (ret)
++			goto err_cleanup_nanddev;
++	}
++
+ 	ret = nanddev_ecc_engine_init(nand);
+ 	if (ret)
+ 		goto err_cleanup_nanddev;
++	if (spinand->strict_read_only &&
++	    nand->ecc.engine != nand->ecc.ondie_engine) {
++		dev_err(dev, "strict read-only mode requires on-die ECC\n");
++		ret = -EOPNOTSUPP;
++		goto err_cleanup_ecc_engine;
++	}
+ 
+ 	/*
+ 	 * Continuous read can only be enabled with an on-die ECC engine, so the
+@@ -1661,7 +1782,8 @@ static int spinand_init(struct spinand_device *spinand)
+ 	mtd->_max_bad_blocks = nanddev_mtd_max_bad_blocks;
+ 	mtd->_resume = spinand_mtd_resume;
+ 
+-	if (spinand_user_otp_size(spinand) || spinand_fact_otp_size(spinand)) {
++	if (!spinand->strict_read_only &&
++	    (spinand_user_otp_size(spinand) || spinand_fact_otp_size(spinand))) {
+ 		ret = spinand_set_mtd_otp_ops(spinand);
+ 		if (ret)
+ 			goto err_cleanup_ecc_engine;
+@@ -1693,6 +1815,9 @@ static int spinand_init(struct spinand_device *spinand)
+ 		goto err_cleanup_ecc_engine;
+ 	}
+ 
++	if (spinand->strict_read_only)
++		spinand->read_ready = true;
++
+ 	return 0;
+ 
+ err_cleanup_ecc_engine:
+@@ -1723,8 +1848,12 @@ static void spinand_cleanup(struct spinand_device *spinand)
+ 
+ static int spinand_probe(struct spi_mem *mem)
+ {
++	static const char * const ofpart_types[] = { "ofpart", NULL };
+ 	struct spinand_device *spinand;
++	struct device_node *partitions;
+ 	struct mtd_info *mtd;
++	bool fixed_partitions = false;
++	bool partitions_only;
+ 	int ret;
+ 
+ 	spinand = devm_kzalloc(&mem->spi->dev, sizeof(*spinand),
+@@ -1733,6 +1862,10 @@ static int spinand_probe(struct spi_mem *mem)
+ 		return -ENOMEM;
+ 
+ 	spinand->spimem = mem;
++	spinand->strict_read_only =
++		device_property_read_bool(&mem->spi->dev, "read-only");
++	partitions_only = spinand->strict_read_only ||
++		device_property_read_bool(&mem->spi->dev, "partitions-only");
+ 	spi_mem_set_drvdata(mem, spinand);
+ 	spinand_set_of_node(spinand, mem->spi->dev.of_node);
+ 	mutex_init(&spinand->lock);
+@@ -1743,7 +1876,24 @@ static int spinand_probe(struct spi_mem *mem)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = mtd_device_register(mtd, NULL, 0);
++	if (partitions_only) {
++		partitions = of_get_child_by_name(mem->spi->dev.of_node,
++						  "partitions");
++		if (partitions)
++			fixed_partitions = of_device_is_compatible(partitions,
++								   "fixed-partitions");
++		of_node_put(partitions);
++		if (!fixed_partitions) {
++			dev_err(&mem->spi->dev,
++				"partitions-only mode requires fixed partitions\n");
++			ret = -EINVAL;
++			goto err_spinand_cleanup;
++		}
++
++		ret = mtd_device_parse_register_partitions_only(mtd, ofpart_types, NULL);
++	} else {
++		ret = mtd_device_register(mtd, NULL, 0);
++	}
+ 	if (ret)
+ 		goto err_spinand_cleanup;
+ 
+--- a/drivers/mtd/nand/spi/winbond.c
++++ b/drivers/mtd/nand/spi/winbond.c
+@@ -19,6 +19,15 @@
+ 
+ #define W25N04KV_STATUS_ECC_5_8_BITFLIPS	(3 << 4)
+ 
++#define W25N01KV_CFG_HOLD_DISABLE	BIT(0)
++#define W25N01KV_CFG_READ_MASK		(CFG_OTP_ENABLE | CFG_ECC_ENABLE | \
++					 WINBOND_CFG_BUF_READ | \
++					 W25N01KV_CFG_HOLD_DISABLE)
++#define W25N01KV_CFG_READ_STATE		(CFG_ECC_ENABLE | \
++					 WINBOND_CFG_BUF_READ | \
++					 W25N01KV_CFG_HOLD_DISABLE)
++#define W25N01KV_PROTECTION_RESET	GENMASK(6, 2)
++
+ #define W25N0XJW_SR4			0xD0
+ #define W25N0XJW_SR4_HS			BIT(2)
+ 
+@@ -176,6 +185,81 @@ static const struct mtd_ooblayout_ops w25n02kv_ooblayout = {
+ 	.free = w25n02kv_ooblayout_free,
+ };
+ 
++static int w25n01kv_prepare_read_only(struct spinand_device *spinand)
++{
++	struct spi_mem_op enable_reset =
++		SPI_MEM_OP(SPI_MEM_OP_CMD(0x66, 1),
++			   SPI_MEM_OP_NO_ADDR,
++			   SPI_MEM_OP_NO_DUMMY,
++			   SPI_MEM_OP_NO_DATA);
++	struct spi_mem_op reset = SPI_MEM_OP(SPI_MEM_OP_CMD(0x99, 1),
++					     SPI_MEM_OP_NO_ADDR,
++					     SPI_MEM_OP_NO_DUMMY,
++					     SPI_MEM_OP_NO_DATA);
++	u8 status;
++	int ret;
++
++	ret = spinand_read_reg_op(spinand, REG_STATUS, &status);
++	if (ret)
++		return ret;
++	if (status & STATUS_BUSY)
++		return -EBUSY;
++	if (status & STATUS_WEL)
++		return -EROFS;
++
++	ret = spi_mem_exec_op(spinand->spimem, &enable_reset);
++	if (ret)
++		return ret;
++
++	ret = spi_mem_exec_op(spinand->spimem, &reset);
++	if (ret)
++		return ret;
++
++	return spinand_wait(spinand, SPINAND_RESET_INITIAL_DELAY_US,
++			    SPINAND_RESET_POLL_DELAY_US, NULL);
++}
++
++static int w25n01kv_check_read_only(struct spinand_device *spinand)
++{
++	struct device *dev = &spinand->spimem->spi->dev;
++	u8 cfg = spinand->cfg_cache[0];
++	u8 protection, status;
++	int ret;
++
++	if ((cfg & W25N01KV_CFG_READ_MASK) != W25N01KV_CFG_READ_STATE) {
++		dev_err(dev, "unsafe configuration state 0x%02x\n", cfg);
++		return -EROFS;
++	}
++
++	ret = spinand_read_reg_op(spinand, REG_BLOCK_LOCK, &protection);
++	if (ret)
++		return ret;
++
++	if (protection != W25N01KV_PROTECTION_RESET) {
++		dev_err(dev, "unsafe protection state 0x%02x\n", protection);
++		return -EROFS;
++	}
++
++	ret = spinand_read_reg_op(spinand, REG_STATUS, &status);
++	if (ret)
++		return ret;
++
++	if (status & STATUS_BUSY) {
++		dev_err(dev, "device is busy after reset\n");
++		return -EBUSY;
++	}
++
++	if (status & STATUS_WEL) {
++		dev_err(dev, "write enable latch is set\n");
++		return -EROFS;
++	}
++	dev_info(dev,
++		 "strict read-only state: cfg=0x%02x protection=0x%02x status=0x%02x\n",
++		 cfg, protection, status);
++
++	return 0;
++}
++
+ static int w25n01jw_ooblayout_ecc(struct mtd_info *mtd, int section,
+ 				  struct mtd_oob_region *region)
+ {
+@@ -456,7 +540,9 @@ static const struct spinand_info winbond_spinand_table[] = {
+ 					      &write_cache_variants,
+ 					      &update_cache_variants),
+ 		     0,
+-		     SPINAND_ECCINFO(&w25n01kv_ooblayout, w25n02kv_ecc_get_status)),
++		     SPINAND_ECCINFO(&w25n01kv_ooblayout, w25n02kv_ecc_get_status),
++		     SPINAND_PREPARE_READ_ONLY(w25n01kv_prepare_read_only),
++		     SPINAND_CHECK_READ_ONLY(w25n01kv_check_read_only)),
+ 	SPINAND_INFO("W35N01JW", /* 1.8V */
+ 		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0xdc, 0x21),
+ 		     NAND_MEMORG(1, 4096, 128, 64, 512, 10, 1, 1, 1),
+@@ -551,15 +637,21 @@ static int winbond_spinand_init(struct spinand_device *spinand)
+ {
+ 	struct nand_device *nand = spinand_to_nand(spinand);
+ 	unsigned int i;
++	int ret;
+ 
+ 	/*
+ 	 * Make sure all dies are in buffer read mode and not continuous read
+ 	 * mode.
+ 	 */
+ 	for (i = 0; i < nand->memorg.ntargets; i++) {
+-		spinand_select_target(spinand, i);
+-		spinand_upd_cfg(spinand, WINBOND_CFG_BUF_READ,
+-				WINBOND_CFG_BUF_READ);
++		ret = spinand_select_target(spinand, i);
++		if (ret)
++			return ret;
++
++		ret = spinand_upd_cfg(spinand, WINBOND_CFG_BUF_READ,
++				      WINBOND_CFG_BUF_READ);
++		if (ret)
++			return ret;
+ 	}
+ 
+ 	return 0;
+--- a/include/linux/mtd/mtd.h
++++ b/include/linux/mtd/mtd.h
+@@ -698,6 +698,9 @@ extern int mtd_device_parse_register(struct mtd_info *mtd,
+ 				     struct mtd_part_parser_data *parser_data,
+ 				     const struct mtd_partition *defparts,
+ 				     int defnr_parts);
++int mtd_device_parse_register_partitions_only(struct mtd_info *mtd,
++					      const char * const *part_probe_types,
++					      struct mtd_part_parser_data *parser_data);
+ #define mtd_device_register(master, parts, nr_parts)	\
+ 	mtd_device_parse_register(master, NULL, NULL, parts, nr_parts)
+ extern int mtd_device_unregister(struct mtd_info *master);
+--- a/include/linux/mtd/spinand.h
++++ b/include/linux/mtd/spinand.h
+@@ -257,6 +257,7 @@
+ /* status register */
+ #define REG_STATUS		0xc0
+ #define STATUS_BUSY		BIT(0)
++#define STATUS_WEL		BIT(1)
+ #define STATUS_ERASE_FAILED	BIT(2)
+ #define STATUS_PROG_FAILED	BIT(3)
+ #define STATUS_ECC_MASK		GENMASK(5, 4)
+@@ -512,6 +513,8 @@ enum spinand_bus_interface {
+  * @select_target: function used to select a target/die. Required only for
+  *		   multi-die chips
+  * @configure_chip: Align the chip configuration with the core settings
++ * @prepare_read_only: establish a chip-specific reset state without writes
++ * @check_read_only: validate chip-specific strict read-only state
+  * @set_cont_read: enable/disable continuous cached reads
+  * @fact_otp: SPI NAND factory OTP info.
+  * @user_otp: SPI NAND user OTP info.
+@@ -537,6 +540,8 @@ struct spinand_info {
+ 			     unsigned int target);
+ 	int (*configure_chip)(struct spinand_device *spinand,
+ 			      enum spinand_bus_interface iface);
++	int (*prepare_read_only)(struct spinand_device *spinand);
++	int (*check_read_only)(struct spinand_device *spinand);
+ 	int (*set_cont_read)(struct spinand_device *spinand,
+ 			     bool enable);
+ 	struct spinand_fact_otp fact_otp;
+@@ -572,6 +577,12 @@ struct spinand_info {
+ #define SPINAND_CONFIGURE_CHIP(__configure_chip)			\
+ 	.configure_chip = __configure_chip
+ 
++#define SPINAND_PREPARE_READ_ONLY(__prepare_read_only)			\
++	.prepare_read_only = __prepare_read_only
++
++#define SPINAND_CHECK_READ_ONLY(__check_read_only)			\
++	.check_read_only = __check_read_only
++
+ #define SPINAND_CONT_READ(__set_cont_read)				\
+ 	.set_cont_read = __set_cont_read
+ 
+@@ -670,6 +681,8 @@ struct spinand_mem_ops {
+  *		the stack
+  * @manufacturer: SPI NAND manufacturer information
+  * @configure_chip: Align the chip configuration with the core settings
++ * @prepare_read_only: establish a chip-specific reset state without writes
++ * @check_read_only: validate chip-specific strict read-only state
+  * @cont_read_possible: Field filled by the core once the whole system
+  *		configuration is known to tell whether continuous reads are
+  *		suitable to use or not in general with this chip/configuration.
+@@ -681,6 +694,8 @@ struct spinand_mem_ops {
+  * @user_otp: SPI NAND user OTP info.
+  * @read_retries: the number of read retry modes supported
+  * @set_read_retry: Enable/disable the read retry feature
++ * @strict_read_only: reject all operations that can mutate the device
++ * @read_ready: the post-reset read-only configuration has been validated
+  */
+ struct spinand_device {
+ 	struct nand_device base;
+@@ -710,6 +725,8 @@ struct spinand_device {
+ 
+ 	int (*configure_chip)(struct spinand_device *spinand,
+ 			      enum spinand_bus_interface iface);
++	int (*prepare_read_only)(struct spinand_device *spinand);
++	int (*check_read_only)(struct spinand_device *spinand);
+ 	bool cont_read_possible;
+ 	int (*set_cont_read)(struct spinand_device *spinand,
+ 			     bool enable);
+@@ -720,6 +737,9 @@ struct spinand_device {
+ 	unsigned int read_retries;
+ 	int (*set_read_retry)(struct spinand_device *spinand,
+ 			     unsigned int retry_mode);
++
++	bool strict_read_only;
++	bool read_ready;
+ };
+ 
+ /**
