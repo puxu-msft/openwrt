@@ -179,13 +179,13 @@
 	zx279133,outer-phy-bus = <&mdio0>;
 	zx279133,outer-phy-addr = <1>;
 	/*
-	 * 下面几项是跟着本机原厂固件走的板级取值，驱动在没有这些属性时用创维 SK-D840N 原厂的值（补丁 403–405 与驱动 zx279133.h、zx279133-main.c 里的说明）。
+	 * 下面几项是跟着本机原厂固件走的板级取值，驱动在没有这些属性时用创维 SK-D840N 原厂的值（补丁 403–405、410 与驱动 zx279133.h、zx279133-main.c 里的说明）。
 	 * zte,idm-irq-route：IDM 源到中断线的路由，依次是线 0（SPI1，"rx"）、线 1、线 2、线 3（SPI4，"local-test"）的字，位 N 为源 N；取本机原厂 5.4.196 的现场值（只读 devmem 0x19280044..0x19280050，captures/20261127-usbroot/vendor-idm-regs.txt）：收包源 0..8、10..15 走线 0，源 9 走线 3，原厂收包中断全在 SPI1。SK-D840N 的缺省 0x071ffbfb/0x00200000/0x00400000/0x00800404 把源 2 送到 local-test 线，第十二轮实机电平风暴、约 10.7 s 被看门狗复位（captures/20261127-usbroot/README.md）。
 	 */
 	zte,idm-irq-route = <0x0000fdff 0x00ff0000 0x07000000 0x00000200>;
 	/* zte,lan-tx-word6：LAN 发包描述符的字 6（从 0 数，字节偏移 0x18，即 metadata[4]，由 PPU 微码解释）；本机原厂 plat_132.ko 的 cpu_net_tx() 在 LAN 分支写 0x08000000（反汇编 0xc12c–0xc134：字 4、5 清零，字 6 写 0x08000000）。SK-D840N 的缺省 0x003e0000 让发出的帧全在 RED 入口被丢（第十三轮实机），换成本机值后第十四轮收发都通。 */
 	zte,lan-tx-word6 = <0x08000000>;
-	/* zte,red-words、zte,qmg-words、zte,smct-words：驱动 zx279133_red_vendor_fixup()、zx279133_tm_vendor_fixup() 写的 RED、QMG、SMCT 字，取本机原厂系统的现场读数（只读 devmem，captures/20261127-usbroot/vendor-np-regs.txt）；次序是驱动 zx279133-main.c 里 zx279133_red_words[] 等三张表的次序，每个字后面注明 NPPT 偏移与寄存器名。与 SK-D840N 的缺省逐字对照 36 个字里 35 个不同，第十一至十四轮实机都跑在这组值上。 */
+	/* zte,red-words、zte,qmg-words、zte,smct-words：驱动 zx279133_red_vendor_fixup()、zx279133_tm_vendor_fixup() 写的 RED、QMG、SMCT 字；次序是驱动 zx279133-main.c 里 zx279133_red_words[] 等三张表的次序，每个字后面注明 NPPT 偏移与寄存器名。取值是本机原厂 np.ko 初始化的结果：RED 各字出自 red_init()（0xdb67c，g_pon_cputype == 1 分支）与 low_power_set(1) 写的时钟切换门限高半，QMG 四个字与 0x20088 的高半出自 tm_qmg_init()（0xdb880，输入是原厂 /etc/woe/woe_global_cfg.dat 的 SERAM 数 1、queue_mode 0、chip_id 0），SMCT 出自 smct_init()（0xd3a4）；0x20050 整字、0x20010/0x20354 的 [31:14]、0x0c038 的 [29:16] 原厂不写，取复位值。推出值与原厂现场读数（只读 devmem，captures/20261127-usbroot/vendor-np-regs.txt）36 个字逐字相同；与 SK-D840N 的缺省比有 35 个不同。 */
 	zte,red-words = <
 		0x0000007e	/* 0x20004 RED_CFG */
 		0x00001400	/* 0x20040 IN_SHARE_MAX */
@@ -228,6 +228,18 @@
 		0x1fff1fff	/* 0x0c054 INPORT_TH6 */
 		0x1c001fff	/* 0x0c058 INPORT_TH7 */
 	>;
+	/* zte,red-in-buffers、zte,red-out-buffers：RED 每队列的 IN、OUT 缓冲（RED 间接 RAM 2 与 0，队列 0..400），每组 <首队列 末队列 guart max>，从队列 0 起首尾相接盖满。取本机原厂 np.ko 初始化时写的两张表：red_init()（0xdb67c）末尾调 tm_red_buffer_initial()（0xdb4a4），g_pon_cputype == 1 这一支 IN 表在 .rodata+0xf928、OUT 表在 .rodata+0x107c0，各 401 项 <guart, max>，经 red_set_in_buffer_queue_cfg()（0x51998，字 = guart + (max << 14)）与 red_set_out_buffer_queue_cfg()（0x51598，字 = guart + (max << 12)）写入；原厂模块里改这两张 RAM 的别的函数（zte_api_sw_port_buff_init、zte_api_pp_buff_init、zte_api_sw_set_outbuf_cfg）在本机 38 个原厂模块里没有调用者（按重定位查）；运行期只有原厂 /etc/wireless/wifi_script.sh 的 ZX279133 分支经调试接口 red_debug/uni_queue_set_outside 改 tcont1、tcont2 的 OUT 缓冲（PON 上行队列，这一支是否执行未核，我们不接 PON）。下面按表内容相同的连续队列合段。 */
+	zte,red-in-buffers = <0x000 0x13f 0x20 0x834>, <0x140 0x167 0x40 0x200>,
+			     <0x168 0x180 0x80 0x400>, <0x181 0x186 0x20 0x200>,
+			     <0x187 0x18c 0 0>, <0x18d 0x190 0x20 0x400>;
+	zte,red-out-buffers = <0x000 0x087 0x20 0xc00>, <0x088 0x13f 0 0>,
+			      <0x140 0x17f 0x20 0xe00>, <0x180 0x186 0 0>,
+			      <0x187 0x18c 0x20 0xe00>, <0x18d 0x18f 0x7ff 0>,
+			      <0x190 0x190 0 0x80>;
+	/* zte,red-np1-isu-th：RED NP1 六个 ISU 门限字（0x20260..0x20274）；原厂 red_init() 对队列 0..5 调 red_set_np1_queue_left_th(q, 0x14)（0xdb7a4，[29:16]），red_np1_config(0x100, 0x100)（0x54134）写 isu_th 0x100（[13:0]），与现场相同。 */
+	zte,red-np1-isu-th = <0x00140100>;
+	/* zte,qmg-vr-gap：QMG VR gap（0x24068）；原厂 np.ko 不写这个字（QMG 寄存器表里没有字号 0x901a，全模块没有这个立即数），取原厂现场读数 0x00c81428，推断是复位值，驱动准备时会把写入前读到的值打出来核对。 */
+	zte,qmg-vr-gap = <0x00c81428>;
 	status = "okay";
 
 	fixed-link {
