@@ -1,0 +1,98 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] net: ethernet: zte: zx279133: 按上机实测与原厂反汇编改正 IDM 复位与原厂判空的说明
+
+F7615MV3 2026-11-29 上机（试验 txrec-diag，zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件”排期 ①，读数与过程在 docs/07 ⑤ 与 captures/20261129-txrec/）与本机原厂 np.ko 的反汇编，改正 406 留下的说明；代码只改了 zx279133_idm_teardown() 拒绝时那一行告警的措辞，行为不变。改了 8 处注释（zx279133_np_quiesce() 上方第 3 条、zx279133_idm_crm_reset()、zx279133_nppt_idle_words[] 上方、zx279133_hardware_prepare() 里时钟那段、zx279133_idm_tx_release() 末尾、zx279133_idm_teardown() 与 zx279133_shutdown() 上方、zx279133_tx_timeout_common() 上方第十轮挂死的出处）：
+
+- CRM 字 NPPT+0x2c0010 的 bits 30:25 复位的是 IDM 的 WOE 频段，不是 CPU 收发环。实测：关 SIPC 收包、IDM 的 AXI 读写请求与应答计数相等之后复位 10 ms，两次带读数的复位前后，IDM 里 CPU 环相关的字（控制字、收发环与收包缓冲池基址、各队列完成计数、缓冲池计数字 +0x114/+0x120）全都不变，第一次复位时 WOE 频段的环读指针与 FIFO 剩余、+0x198 与 +0x488 变了；软件从 0 重建环后网不通，约 9 分钟后收包队列 2 的描述符 152–223 连续 72 个指向复位前交给硬件的收包页。“硬件的描述符写指针与缓冲池读指针接着走”“交接时让 CPU 环从头开始的是 NPPT 全局软复位”“shutdown 里让 CPU 环不再写内存的是关掉的 SIPC 收包与停掉的 CPU 发送”在注释里标为推断并写了依据。
+  - 类别：不改类别（各处仍按 406 的绕行、临时补丁）。根因归属：我方（对复位位作用范围的误读）。确定度：复位位只管 WOE 频段已确定，证据等级为亲手实测（两次复位的寄存器读数、隔离页命中）与亲验字节（原厂 crm_idm_rst_en() 按频段清 9 << band，唯一调用者 woe_demo_tx_idm_ser()）；上面三条为推断。适用范围：板型（F7615MV3 实测，代码在 ZX279133 共用驱动，同 406 的例外）。验证层级：真机读数；本补丁只改注释与一行告警，主机侧编译。
+- 原厂的 13 字判空 low_power_api_judge_nppt_empty() 只在 sysfs 调试属性 nppt_empty 的读处理里调；原厂的自动低功耗路径只无上限地轮询 PPU 空、不关 NPPT，整块断电只经 sysfs 属性 nppt_power_off 手动做且不判空。三组字的出处（nppt_glb_reg_table 第 113–179 项的只读位、red_info_show() 打印的共享空间计数与活动队列数）与本机空闲时不满足的五个字写进 zx279133_nppt_idle_words[] 上方；main.c 里“原厂唯一关 NPPT 电与时钟的低功耗路径也先判空再关”一句改正。
+  - 类别：同上不改。确定度：已确定，亲验字节（np.ko 反汇编：调用点 0xc69b8、定时器回调 0xf719c、part.3 的三个调用点只传 0 或 1）。IDM 的三个字与 0xbc–0xc4 各单个位的含义原厂里没有名字，未核。
+
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -2179,7 +2179,7 @@
+ 	spin_unlock_bh(&eth->tx_lock);
+ 
+ 	/*
+-	 * IDM 的基址与配置字不写回交接时的旧值：旧值是 0 或原厂内核的地址，IDM 再取一次描述符或缓冲指针就打到别处。眼下没有调用者：IDM 的环建成后不再交还（zx279133_idm_teardown()），等复位后环指针的行为核实、拆建重新接回时再用。
++	 * IDM 的基址与配置字不写回交接时的旧值：旧值是 0 或原厂内核的地址，IDM 再取一次描述符或缓冲指针就打到别处。IDM 的环建成后不再交还（zx279133_idm_teardown()：能用的复位不清 CPU 环，实测），这里只在环从没交给硬件时放开软件一侧。
+ 	 */
+ 	eth->tx_prepared = false;
+ }
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -689,7 +689,7 @@
+ 
+ 	/*
+ 	 * 临时规避（绕行；权宜、范围待定），见 zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件（tx-timeout-vendor）”。
+-	 * 时钟与 IDM CCI 只在第一次准备时打开，之后不再关：原厂运行期从不关 NPPT 的这几路门控（plat_132.ko 的 pon_soc_pon_*_clk_init() 只置位；原厂运行内核里它们的 enable、prepare 计数都是 0，docs/07 ①），原厂唯一关 NPPT 电与时钟的低功耗路径也先判空再关。门控着的 NPPT 被访问会把整机拖住、不出任何打印（F7615MV3 第六轮 ramoops-002：准备失败的错误路径关了时钟，0.8 ms 后读 NPPT+0xb8，整机无声）。
++	 * 时钟与 IDM CCI 只在第一次准备时打开，之后不再关：原厂运行期从不关 NPPT 的这几路门控（plat_132.ko 的 pon_soc_pon_*_clk_init() 只置位；原厂运行内核里它们的 enable、prepare 计数都是 0，docs/07 ①），原厂的自动低功耗路径也不关 NPPT（只轮询 PPU 空），整块断电只能经 sysfs 调试属性 nppt_power_off 手动做（zx279133_nppt_idle_words[] 上方的说明）。门控着的 NPPT 被访问会把整机拖住、不出任何打印（F7615MV3 第六轮 ramoops-002：准备失败的错误路径关了时钟，0.8 ms 后读 NPPT+0xb8，整机无声）。
+ 	 */
+ 	if (!eth->clocks_on) {
+ 		ret = zx279133_idm_cci_enable(eth);
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -311,14 +311,14 @@
+ 
+ /*
+  * 临时规避（绕行；权宜、范围待定），见 zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件（tx-timeout-vendor）”。
+- * 把 IDM 的收发环交还给软件（XSK 换缓冲池、RSS 改表、发送环被判坏后重建、LAN 侧最后一个用户释放）：环还在硬件手里时一律拒绝，什么都不动。交还之后要重建环，而 CRM 复位之后 IDM 的 CPU 收发环读写指针是否归零没有核实：原厂 woe_demo_tx_idm_ser() 撤复位之后按读指针（idm_woe_get_band_bp_ring_rd_ptr()，np.ko 0x26624）重建环，WOE 频段的指针跨复位保留；CPU 环若同样保留，软件从 0 重建会让 IDM 从旧位置取缓冲指针，DMA 打到地址 0 或已释放的页。环本来就不在（从没建成）时返回真。调用方先停 NAPI、中断与 CPU 发送。
++ * 把 IDM 的收发环交还给软件（XSK 换缓冲池、RSS 改表、发送环被判坏后重建、LAN 侧最后一个用户释放）：环还在硬件手里时一律拒绝，什么都不动。交还之后要重建环，而能用的复位（CRM 字 0x2c0010 的 bits 30:25）不动 CPU 收发环：F7615MV3 上机实测（2026-11-29，试验 txrec-diag 的 E1），复位后 IDM 的环基址、完成计数与缓冲池计数字 +0x114/+0x120 都不变；软件从 0 重建后网不通，约 9 分钟后收包队列 2 的描述符 152–223 连续 72 个指向复位前交给硬件的收包页（实测；试验里这些页隔离着、没还给内核，否则就是 DMA 写已释放的内存）。推断（未证实）：硬件的描述符写指针与缓冲池读指针都接着走。所以环在硬件手里时不拆；要换池、改表或在环判坏后恢复，须按硬件现有的指针接着用环（原厂 woe_demo_tx_idm_ser() 也是按读指针重建），不经复位从 0 重建。环本来就不在（从没建成）时返回真。调用方先停 NAPI、中断与 CPU 发送。
+  */
+ static bool zx279133_idm_teardown(struct zx279133_eth *eth)
+ {
+ 	if (!eth->tx_prepared && !eth->rx_prepared)
+ 		return true;
+ 	netdev_warn(eth->ndev,
+-		    "the IDM rings stay with the hardware: rebuilding them after an IDM reset is not verified, so nothing is torn down\n");
++		    "the IDM rings stay with the hardware: the IDM has no run-time reset for its CPU rings, so nothing is torn down\n");
+ 	return false;
+ }
+ 
+@@ -453,7 +453,7 @@
+ 
+ /*
+  * 临时规避（临时补丁；权宜、范围待定），见 zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件（tx-timeout-vendor）”。
+- * 重启或 kexec 之前让 NPPT 停下来：LAN 交换一直占着数据面，不停的话还在进来的帧会经 DMA 写进下一个内核已经在用的内存。先关两个 XMAC 的收、停 NAPI 与中断、停 CPU 发送，再关 XMAC 的发；然后关 SIPC 收包、有上限地等 NPPT 排空（zx279133_nppt_wait_idle()，等不到也往下走），再用 CRM 复位 IDM，IDM 就不再取描述符、不再写缓冲。次序与交接时的 zx279133_np_quiesce() 相同：那里关收包后只等 10 ms 就复位 IDM，F7615MV3 第八轮起每次交接都在原厂 NP 还在收发时这样做过，没有出事；本内核之后不再用这些环，复位后不必重建。NP 的其它配置不还原：cnjn 在 SR1010 上记过，在这里整套 zx279133_hardware_unprepare()（当时还会关 NPPT 的时钟）之后约 1 s 整板复位，每次都是。
++ * 重启或 kexec 之前让 NPPT 停下来：LAN 交换一直占着数据面，不停的话还在进来的帧会经 DMA 写进下一个内核已经在用的内存。先关两个 XMAC 的收、停 NAPI 与中断、停 CPU 发送，再关 XMAC 的发；然后关 SIPC 收包、有上限地等 NPPT 排空（zx279133_nppt_wait_idle()；这一判据在本机各次实测都不成立，实际是等满 1 s 后往下走），再照交接时的 zx279133_np_quiesce() 复位 IDM 的 WOE 频段。这一复位不停 CPU 收发环（zx279133_np_quiesce() 上方第 3 条的实测）。推断（依据：E1 里 SIPC 收包关着的 0.73 s 内 IDM 的 AXI 写计数一直不动；shutdown 这条路径本身没上机测过）：让 CPU 环不再写内存的是关掉的 SIPC 收包与停掉的 CPU 发送，下一个内核交接时的 NPPT 全局软复位才把它们清掉。NP 的其它配置不还原：cnjn 在 SR1010 上记过，在这里整套 zx279133_hardware_unprepare()（当时还会关 NPPT 的时钟）之后约 1 s 整板复位，每次都是。
+  */
+ void zx279133_shutdown(struct zx279133_eth *eth)
+ {
+@@ -1292,7 +1292,7 @@
+ }
+ 
+ /*
+- * 临时规避（绕行；权宜、范围待定），见 zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件（tx-timeout-vendor）”：发送超时只在软件侧处理，不再自动重启硬件数据面。照原厂 plat_132.ko 的 cpu_net_timeout()（0x9ec8：netif_tx_wake_queue() 并把 trans_start 刷成 jiffies，不碰硬件）：补一次门铃、按完成计数回收、刷新两个逻辑设备的 trans_start、有空位就唤醒这个队列，打一行各队列的 prod/cons/done。不停数据面、不复位、不拆硬件：积压的原因（例如 SIPC 收包被关、NP 反压）一解除，IDM 接着取，回收（zx279133_idm_tx_reclaim_work()）与 BQL 的完成通知就把队列放开。拆硬件挂死过整机（F7615MV3 第十轮 ramoops-008），原厂也从不在这里拆。
++ * 临时规避（绕行；权宜、范围待定），见 zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件（tx-timeout-vendor）”：发送超时只在软件侧处理，不再自动重启硬件数据面。照原厂 plat_132.ko 的 cpu_net_timeout()（0x9ec8：netif_tx_wake_queue() 并把 trans_start 刷成 jiffies，不碰硬件）：补一次门铃、按完成计数回收、刷新两个逻辑设备的 trans_start、有空位就唤醒这个队列，打一行各队列的 prod/cons/done。不停数据面、不复位、不拆硬件：积压的原因（例如 SIPC 收包被关、NP 反压）一解除，IDM 接着取，回收（zx279133_idm_tx_reclaim_work()）与 BQL 的完成通知就把队列放开。拆硬件挂死过整机（F7615MV3 第十轮 ramoops-008；重放定位到拆的途中 PON SerDes 断电时写回 PLL，已由 patches-6.18 的 432 改掉），原厂也从不在这里拆。
+  */
+ static void zx279133_tx_timeout_common(struct zx279133_eth *eth,
+ 				       struct net_device *ndev,
+--- a/drivers/net/ethernet/zte/zx279133-tm.c
++++ b/drivers/net/ethernet/zte/zx279133-tm.c
+@@ -11,7 +11,7 @@
+  * kexec 交接时原厂的 NP 还在跑：原厂 np.ko 的模块退出只调 tm_remove() 与注销调试节点，没有停 NP 的路径，PPU、IDM 的 DMA 与收包都留着；不停就复位时，交接那一刻原厂 NP 的状态决定新内核挂在哪一步（F7615MV3 第五到第七轮实机分别挂在放开收包之后、NPPT 全局初始化超时与 ISU 忙、外置 PHY 自协商的等待里）。所以复位 NPPT 之前先照原厂的做法把数据面停下：
+  * 1. 照原厂 tm_initial() 的第一步 spic_set_rx_en(0)：SIPC 的收包使能清掉（NPPT+0x4000 bit 0，np.ko 寄存器表 sipc 第 0 项），不再有帧从 MAC 进 NP；
+  * 2. 等 10 ms 让已进 NP 的帧走完：原厂 woe_demo_tx_idm_ser() 在这一步轮询环 FIFO 的剩余直到排空，那组寄存器是 WOE 频段的，CPU 收发环对应的字未与原厂核对，这里以定时代替；
+- * 3. 照 woe_demo_tx_idm_ser() 的 crm_idm_rst_en()/crm_idm_rst_disable()：CRM 字 NPPT+0x2c0010 的 bits 30:25（每个频段两位，低有效；np.ko 寄存器表 crm 第 0 项）清零让 IDM 进复位，10 ms 后置回。
++ * 3. 照 woe_demo_tx_idm_ser() 的 crm_idm_rst_en()/crm_idm_rst_disable()：CRM 字 NPPT+0x2c0010 的 bits 30:25（每个频段两位，低有效；np.ko 寄存器表 crm 第 0 项）清零 10 ms 后置回。这组位复位的是 IDM 的 WOE 频段（原厂按频段清 9 << band，只在 WOE 的软错误恢复与关电两条路径里经 woe_demo_tx_idm_ser() 用），不是 CPU 收发环。F7615MV3 上机实测（2026-11-29，试验 txrec-diag 的 E1，两次带读数的复位）：复位前后 IDM 的控制字、收发环与收包缓冲池基址、各队列完成计数、缓冲池计数字 +0x114/+0x120（含义未与原厂核对）都不变；第一次复位时 WOE 频段 0、1 的环读指针（+0x470/+0x474）跳变、环 FIFO 剩余（+0x4d8/+0x4dc）归 0，+0x198（AXI 读请求与应答计数）与 +0x488 各涨 0x171，第二次复位没有一个字变；软件从 0 重建环后，硬件把复位前预取的 72 个收包缓冲写进了描述符（实测），推断硬件的描述符写指针也接着走（未证实）。推断（依据：交接后第一次准备时完成计数与缓冲池计数都从小值起步，未单独隔离）：交接时让 IDM 的 CPU 环从头开始的是之后 zx279133_tm_prepare() 的 NPPT 全局软复位；这一步只复位 WOE 频段。
+  * tm_initial() 在第一步之后还经 smac_get_cfg()/smac_set_cfg() 清每个 SMAC 配置里的两项，对应哪一位未与原厂核对，这里没做。
+  */
+ #define ZX279133_CRM_IDM_RST		0x2c0010
+@@ -26,7 +26,7 @@
+ 	       eth->base + ZX279133_SIPC_CFG);
+ }
+ 
+-/* 第 3 步：调用方先停输入、确认 IDM 不再有在途的 DMA（交接时以定时代替，运行期用 zx279133_nppt_wait_idle()） */
++/* 第 3 步：复位 IDM 的 WOE 频段（上面第 3 条：CPU 收发环不受影响，不能拿它停 CPU 环的 DMA） */
+ void zx279133_idm_crm_reset(struct zx279133_eth *eth)
+ {
+ 	u32 crm = readl(eth->base + ZX279133_CRM_IDM_RST);
+@@ -44,7 +44,7 @@
+ }
+ 
+ /*
+- * NPPT 是否已空，照原厂 np.ko 的 low_power_api_judge_nppt_empty()（0xf81fc）：它经 fpga_nppt_read_reg(字号) 读 NPPT+4×字号的 13 个字，全部满足、隔 1 µs 再读一遍仍全部满足才算空。原厂在低功耗路径里关 NPPT 的电与时钟之前用它（lp_set_low_power_en()、low_power_api_debug_info_show() 的次序都是先判空再关）；本驱动在任何拆 IDM 的环、还原 NP 配置之前用它，不空就不拆。原厂没有给这些字起名：前三个在全局区，中间七个在 RED 区，后三个在 IDM（+0x35c、+0x200 与 +0x3fc 的高两位）。原厂运行中的现场 0x190200e0 读到过 0x00010000（captures/20261127-usbroot/vendor-np-regs.txt），即原厂系统收发着时这一判据并不成立；本机我们的配置下空闲时各字的读数待上机用调试控制台的 "idle" 核对。
++ * NPPT 是否已空，照原厂 np.ko 的 low_power_api_judge_nppt_empty()（0xf81fc）：它经 fpga_nppt_read_reg(字号) 读 NPPT+4×字号的 13 个字，全部满足、隔 1 µs 再读一遍仍全部满足才算空。原厂只在调试入口里调它：唯一的调用点在 sysfs 属性的读处理 low_power_api_debug_info_show()（0xc6938，按属性名分派，读 nppt_empty 属性时调）。原厂的自动低功耗路径（定时器 lp_scan_timer_event() → lp_switch_normal_p1_state(1)）只无上限地轮询 ppu_debug_get_empty()，不判这 13 个字，也不关 NPPT；low_power_api_nppt_poweroff() 只能经 sysfs 属性 nppt_power_off 调到，而且不判空。本驱动在拆 IDM 的环、还原 NP 配置之前用它，不空就不拆。各字：前三个（0xbc、0xc0、0xc4）是 nppt_glb_reg_table 第 113–179 项的只读单个位，紧挨着各块自动门控使能 0xb8（第 42–61 项），表里没有名字；中间七个在 RED 区，red_info_show() 打印的是：0x200d0 的 30:16 位上行出向队列、15:0 位上行出向共享空间计数，0x200d4 的 30:16 位 WOE 出向、15:0 位下行出向，0x200d8 的 30:16 位全部队列、15:0 位入向的共享空间计数，0x200dc 的 30:16 位上行入向、14:0 位下行入向，0x200e0 的 24:16 位入向活动队列数、8:0 位出向活动队列数；后三个在 IDM（+0x35c、+0x200 与 +0x3fc 的高两位），在原厂的寄存器表与 idm_stat() 里没找到名字。F7615MV3 我们的配置下空闲（有广播流量）时 0xbc=0x08080200、0xc0=0x00000008、0xc4=0x00100410、0x200e0=0x00010000（入向活动队列 1 个）、IDM+0x200=0x00006000 五个不满足，原厂运行中 0x200e0 同样是 0x00010000（captures/20261127-usbroot/vendor-np-regs.txt），各次实测这一判据都不成立，用它把门的路径在本机等于不拆。
+  */
+ static const struct zx279133_nppt_idle_word {
+ 	u32 offset;
