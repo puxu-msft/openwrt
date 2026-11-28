@@ -572,8 +572,13 @@
 				 <&topcrm ZX279133_TOPCRM_CLK_PON_MAC_WCLK>;
 			clock-names = "idm-aclk", "tm-aclk", "pclk", "smac-wclk",
 				      "woe1-wclk", "mac-wclk";
-			/* Factory rate; at 125 MHz RED drops under bidirectional load. */
-			assigned-clocks = <&topcrm ZX279133_TOPCRM_CLK_PON_NPPT_WCLK_MUX>;
+			/*
+			 * NPPT 工作时钟照原厂取 clk416m /6（416.67 MHz）：原厂 TOPCRM+0xc bits[26:24] = 6（zte-f7615mv3 的 captures/20261129-usbboot/stock-cpufreq.log），原厂开机后留下的 TOPCRM+0x58 是 0x00282929、clk416m 的分频为 6（captures/20261129-thermal/，补丁 450 的 probe 记录；那次开机经组主分支版本从原厂交接而来，我们此前的内核都不写这一字，推定）。
+			 * clk416m 是可写分频（补丁 450），这里显式定成 /6 并选它作 pon_nppt_wclk_mux 的父时钟，不靠引导程序留下的值。引导程序把 NPPT 留在 125 MHz，在 125 MHz 下双向满载时 RED 丢帧。
+			 */
+			assigned-clocks = <&topcrm ZX279133_TOPCRM_CLK_CLK416M>,
+					  <&topcrm ZX279133_TOPCRM_CLK_PON_NPPT_WCLK_MUX>;
+			assigned-clock-parents = <0>, <&topcrm ZX279133_TOPCRM_CLK_CLK416M>;
 			assigned-clock-rates = <416666666>;
 			pcs-handle = <&xpcs1>;
 			zte,lan-pcs-handle = <&xpcs0>;
