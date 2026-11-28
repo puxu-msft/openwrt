@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 BOARD:=zx279
 BOARDNAME:=Sanechips (ZTE Microelectronics) ZX279
-SUBTARGETS:=zx279133
+SUBTARGETS:=zx279133 zx279131
 FEATURES:=dt gpio ramdisk usb source-only
 KERNEL_PATCHVER:=6.18
 

@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * 中兴微 ZX279131（双核 Cortex-A53）的 SoC 级设备树。
+ * 寄存器地址、中断号与时钟引用的权威来源是本机原厂内核的设备树：FIT 里的 fdt@131G（设备的 build/vendor-kernel/fdt-131G.dts）
+ * 与原厂运行期 /sys/firmware/fdt（captures/20261129-kexec-preflight/run-20261129-001552/fdt-runtime.dts）；两份的硬件节点逐行相同，
+ * 只差 U-Boot 改过的 chosen 与 /memreserve/。行号引用 vendor-dts = fdt-131G.dts。
+ * 运行期中断面（/proc/interrupts，Linux IRQ = SPI + 32）与这里的 SPI 号逐个对上：UART 44 = SPI 12。
+ * 与 ZX279133 同族不同代：GIC、UART0、GPIO、SPIFC、MDIO、看门狗的地址与 zx279133.dtsi 相同，中断号、时钟寄存器布局、eFuse 地址不同，不照搬。
+ */
+
+#include <dt-bindings/clock/zte,zx279131-clk.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+/ {
+	compatible = "zte,zx279131";
+	#address-cells = <2>;
+	#size-cells = <2>;
+	interrupt-parent = <&gic>;
+
+	cpus {
+		#address-cells = <2>;
+		#size-cells = <0>;
+
+		/* vendor-dts:75–95；原厂的 cpu-idle-states 两档都是 disabled，不带 */
+		cpu@0 {
+			compatible = "arm,cortex-a53";
+			device_type = "cpu";
+			reg = <0x0 0x0>;
+			enable-method = "psci";
+		};
+
+		cpu@1 {
+			compatible = "arm,cortex-a53";
+			device_type = "cpu";
+			reg = <0x0 0x1>;
+			enable-method = "psci";
+		};
+	};
+
+	/*
+	 * vendor-dts:104–112：arm,psci-0.2 + method smc，原厂另列的函数号（cpu_off 0x84000002、cpu_on 0xc4000003、sys_reset 0x84000009 等）就是 PSCI 0.2 的标准号。
+	 * 原厂 4.1.25 内核起机时 "PSCIv65535.65535 detected in firmware"、"Using standard PSCI v0.2 function IDs"、"MIGRATE_INFO_TYPE not supported"（captures/20261127-bootrom-probe/dmesg.txt 第 20–23 行）：U-Boot 常驻的 PSCI 对 PSCI_VERSION 回 -1（打印成 65535.65535），对 MIGRATE_INFO_TYPE 回 NOT_SUPPORTED。“不认识的函数号一律回 NOT_SUPPORTED”只是从这一个样本推断的，U-Boot 的 PSCI 分派代码没有核过。
+	 */
+	psci {
+		compatible = "arm,psci-0.2";
+		method = "smc";
+	};
+
+	/* vendor-dts:126；运行期 arch_timer 是 GICv3 的 29/30（PPI 13/14），25 MHz（dmesg 第 49 行），频率由 CNTFRQ_EL0 给 */
+	timer {
+		compatible = "arm,armv8-timer";
+		interrupts = <GIC_PPI 13 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_LEVEL_LOW)>,
+			     <GIC_PPI 14 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_LEVEL_LOW)>,
+			     <GIC_PPI 11 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_LEVEL_LOW)>,
+			     <GIC_PPI 10 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_LEVEL_LOW)>;
+	};
+
+	soc {
+		compatible = "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/* vendor-dts:114–122：分发器 0x500000，重分发器 0x540000 起两个核各 0x20000（运行期 CPU1 的在 0x560000，dmesg 第 73 行） */
+		gic: interrupt-controller@500000 {
+			compatible = "arm,gic-v3";
+			#interrupt-cells = <3>;
+			interrupt-controller;
+			reg = <0x0 0x00500000 0x0 0x10000>,
+			      <0x0 0x00540000 0x0 0x40000>;
+			interrupts = <GIC_PPI 9 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		/* 三个时钟提供者，时钟树与序号照原厂内核（clk-zx279131，补丁 500）；vendor-dts:146–180 */
+		topcrm: clock-controller@10e10000 {
+			compatible = "zte,zx279131-topcrm";
+			reg = <0x0 0x10e10000 0x0 0x1000>;
+			#clock-cells = <1>;
+		};
+
+		lsp0crpm: clock-controller@10d00000 {
+			compatible = "zte,zx279131-lsp0crpm";
+			reg = <0x0 0x10d00000 0x0 0x1000>;
+			#clock-cells = <1>;
+		};
+
+		lsp1crpm: clock-controller@14f00000 {
+			compatible = "zte,zx279131-lsp1crpm";
+			reg = <0x0 0x14f00000 0x0 0x1000>;
+			#clock-cells = <1>;
+		};
+
+		/*
+		 * vendor-dts:239–246：中兴寄存器布局的 PL011（补丁 220/620 的 vendor_zte），SPI 12（运行期 IRQ 44）。
+		 * 原厂只给 <&lsp0crpm 0x30>（uart0_wclk_sel）一个时钟；这里工作时钟用它下游的门控 uart0_wclk，总线时钟用 uart0_pclk（LSP0 0x34 的 bit1/bit0），
+		 * 工作时钟的频率由 0x34 的 bit9 在 lsp0_25m_wclk 与 lsp0_100m_wclk 之间选，驱动按寄存器现值算。原厂设备树里 i2c0 也写 SPI 12（同号争抢，i2c 这里不带）。
+		 */
+		uart0: serial@10d0d000 {
+			compatible = "zte,zx279131-uart", "arm,pl011", "arm,primecell";
+			arm,primecell-periphid = <0x001feffe>;
+			reg = <0x0 0x10d0d000 0x0 0x1000>;
+			interrupts = <GIC_SPI 12 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&lsp0crpm ZX279131_LSP0_UART0_WCLK>,
+				 <&lsp0crpm ZX279131_LSP0_UART0_PCLK>;
+			clock-names = "uartclk", "apb_pclk";
+			status = "disabled";
+		};
+
+		/* vendor-dts:182–188：一组 16 线，SPI 15；寄存器布局与 ZX279133 相同（补丁 520）。引脚复用与板上用途未取证，缺省不开 */
+		gpio0: gpio@10d10000 {
+			compatible = "zte,zx279131-gpio";
+			reg = <0x0 0x10d10000 0x0 0x40>;
+			interrupts = <GIC_SPI 15 IRQ_TYPE_LEVEL_HIGH>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			ngpios = <16>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			status = "disabled";
+		};
+
+		/*
+		 * vendor-dts:287–293：SPIFC，SPI 14。寄存器布局与 ZX279133 相同、驱动是 440 的那一份（核对见补丁 580 的说明）；ZX279131 的时钟、复位与片选沿用引导程序的状态（补丁 580，照原厂内核），所以不给 clocks、resets 与 zte,spi-chipselect，spi-max-frequency 作控制器速率的声明。原厂 reg 的长度写 0x40000，寄存器只用到 0x38，这里按页给 0x1000。
+		 */
+		spifc: spi@10d0f000 {
+			compatible = "zte,zx279131-sfc";
+			reg = <0x0 0x10d0f000 0x0 0x1000>;
+			interrupts = <GIC_SPI 14 IRQ_TYPE_LEVEL_HIGH>;
+			spi-max-frequency = <50000000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+	};
+};

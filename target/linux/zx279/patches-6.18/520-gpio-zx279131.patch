@@ -1,0 +1,32 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] gpio: zx279133: also match the ZX279131 GPIO
+
+ZX279131 的 GPIO（原厂设备树一组 16 线，0x10d10000，SPI 15）与 ZX279133 的 GPIO 是同一套寄存器：原厂 4.1.25 内核的 zx_direction_input/output、zx_get_value/zx_set_value、zx_irq_type、zx_irq_handler 访问的偏移——方向 0x00、触发方式 0x04、电平 0x08、上升沿 0x0c、下降沿 0x10、输入 0x14、置 1 0x18、清 0 0x1c、中断状态 0x30、中断清除 0x34——与 gpio-zx279133（120 补丁）的定义逐项相同（0xffffffc0002e66a8 起，反汇编亲验）；原厂全用 16 位访问，本驱动用 32 位，16 线的一组只用低 16 位。屏蔽与使能（0x28、0x2c）没在原厂代码里逐条核对。
+
+只加 compatible zte,zx279131-gpio，驱动不变。ZX279131 的 dtsi 给出这一组、缺省 disabled：引脚复用与各引脚在板上的用途还没有取证，第一版不启用。
+
+层：芯片层（ZX279131）。验证：主机侧编译；未上机。
+
+--- a/Documentation/devicetree/bindings/gpio/zte,zx279133-gpio.yaml
++++ b/Documentation/devicetree/bindings/gpio/zte,zx279133-gpio.yaml
+@@ -19,7 +19,9 @@
+     pattern: "^gpio@[0-9a-f]+$"
+ 
+   compatible:
+-    const: zte,zx279133-gpio
++    enum:
++      - zte,zx279131-gpio
++      - zte,zx279133-gpio
+ 
+   reg:
+     maxItems: 1
+--- a/drivers/gpio/gpio-zx279133.c
++++ b/drivers/gpio/gpio-zx279133.c
+@@ -312,6 +312,7 @@
+ }
+ 
+ static const struct of_device_id zx279133_gpio_of_match[] = {
++	{ .compatible = "zte,zx279131-gpio" },
+ 	{ .compatible = "zte,zx279133-gpio" },
+ 	{ }
+ };
