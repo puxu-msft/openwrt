@@ -46,10 +46,12 @@
 		opp-shared;
 
 		/* Factory's 400 MHz mux-only path has no verified voltage OPP. */
+		/* 挂起档：关机、重启与 kexec 交接前 cpufreq 降到这一档（原厂表同样以 500 MHz 为 opp-suspend）。 */
 		opp-500000000 {
 			opp-hz = /bits/ 64 <500000000>;
 			opp-microvolt = <842000>;
 			clock-latency-ns = <300000>;
+			opp-suspend;
 		};
 
 		opp-688128000 {
@@ -90,9 +92,11 @@
 		};
 
 		/* 2.8 GHz CPU PLL output divided by two for the A53 clock. */
+		/* 内核开了调频之后缺省调速器 performance 跑最高的非 turbo 档：1.4 GHz/881 mV 不在 F7615MV3 原厂表里，标 turbo-mode，只在 boost 显式打开时可用；板子按自己的原厂表取舍（F7615MV3 删掉这一档）。 */
 		opp-1400000000 {
 			opp-hz = /bits/ 64 <1400000000>;
 			opp-microvolt = <881000>;
+			turbo-mode;
 		};
 	};
 
