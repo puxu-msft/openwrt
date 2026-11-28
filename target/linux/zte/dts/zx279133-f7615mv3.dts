@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
 /*
  * 中兴 ZXHN F7615MV3（中国移动定制光猫，SoC 中兴微 ZX279133）。板级事实取自本机原厂运行时设备树（/sys/firmware/fdt，2026-11-26 只读取证）。
- * 从原厂系统 kexec 进来、只在内存里跑：开串口、USB、看门狗、GPIO 与 LAN 网口（NPPT + 内建 9132 交换）；板载 SPI-NAND 严格只读，只为读原厂的 MAC 地址。
+ * 从原厂系统 kexec 进来、只在内存里跑：开串口、USB、看门狗、GPIO、LAN 网口（NPPT + 内建 9132 交换）与核电压 PWM、CPU 调频；板载 SPI-NAND 严格只读，只为读原厂的 MAC 地址。
  * 行号引用：runtime-dts = captures/20261126-runtime-facts/f7615mv3-runtime.dts；facts = captures/20261126-usb-busybox/F7615MV3-facts.txt（原厂 5.4.196 的启动日志与运行期读数，原件只留磁盘，grep 要加 -a）。
  */
 /dts-v1/;
@@ -70,27 +70,24 @@
 };
 
 /*
- * CPU 调频档位照原厂运行时设备树的 opp_table0：最高 1.3 GHz，1.1–1.3 GHz 标 turbo-mode，500 MHz 是挂起档；dtsi 多出的 1.4 GHz/881 mV 原厂没有，删掉。
- * 688 MHz 一档沿用 dtsi 的 688128000（1376.256 MHz 二分频的实际频率），原厂表写的是标称值 688000000，电压同为 850 mV。
+ * CPU 调频档位照原厂运行时设备树的 opp_table0（runtime-dts:606–656）：500 MHz–1.3 GHz，每档的核电压由 vcc0v8_a53（PWM 调节器，dtsi 的 cpu_regulator，与原厂 regulator@cpu 同一张占空比表）跟着调；dtsi 多出的 1.4 GHz/881 mV 原厂没有，删掉。500 MHz 的挂起档（opp-suspend）在 dtsi 里。
+ * 688 MHz 一档沿用 dtsi 的 688128000（1376.256 MHz 二分频的实际频率，取 a53_mclk 第 5 路 clk688m），原厂表写的是标称值 688000000，电压同为 850 mV。原厂请求这一档时实际落在第 6 路 625 MHz（原厂把 clk416m 的分频改成 /4，captures/20261129-usbboot/stock-cpufreq.log），所以 688.128 MHz@850 mV 原厂没跑过；它低于原厂跑过的 900 MHz@858 mV。clk416m 见 docs/TASKS.md“clk416m 是可写分频”。
+ * 原厂常态跑 1.2 GHz：原厂 /etc/wireless/wifi_script.sh 的 ZX279133 分支无条件写 cpufreq/boost=1、scaling_setspeed=1200000（/etc/init.d/rcS 只在 regionidx 为 466 时同样设），开机时则是 1.0 GHz（原厂现场开机 77 s 读到）。原厂表把 1.1–1.3 GHz 都标 turbo-mode、靠脚本打开 boost；这里只给 1.3 GHz 标 turbo-mode，缺省（boost 关）可用的最高档就是 1.2 GHz，不用开机脚本；1.3 GHz 由 boost 显式打开。
  */
 &cpu_opp_table {
 	/delete-node/ opp-1400000000;
 
-	opp-500000000 {
-		opp-suspend;
-	};
-
-	opp-1100000000 {
-		turbo-mode;
-	};
-
-	opp-1200000000 {
-		turbo-mode;
-	};
-
 	opp-1300000000 {
 		turbo-mode;
 	};
+};
+
+/*
+ * 核电压 PWM（第 1 路）：原厂设备树的 pwm 节点不带 pinctrl（原厂启动日志 "zx-pwm 14f10000.pwm: Failed to get pwm pins"，facts:1999），原厂内核不动这几个引脚的复用（由一级引导或复位缺省决定）；dtsi 的 pwm_pins 四个引脚里 p0-8、p0-9 在原厂设备树里也列为 i2c1 的引脚（runtime-dts:856、880），本机实际接法未核。照原厂不改引脚复用。
+ */
+&pwm {
+	/delete-property/ pinctrl-names;
+	/delete-property/ pinctrl-0;
 };
 
 /* 原厂控制台：PL011 @0x10d0d000，115200 8n1 */
