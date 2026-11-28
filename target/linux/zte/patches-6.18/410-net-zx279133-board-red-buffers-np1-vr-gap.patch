@@ -1,0 +1,337 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] net: ethernet: zte: zx279133: RED 队列缓冲表、NP1 门限与 QMG VR gap 按板子给，NP1 准备不再写坏 0x20278
+
+405 之后 RED、QMG 还有几组字照的是创维 SK-D840N，中兴 F7615MV3 本机原厂 np.ko 的初始化给的是别的值（逐项出处在 zte-f7615mv3 的 docs/07 ⑤“NP 余下的寄存器”出处表）。这个补丁把它们改成按板子给，缺省仍是 SK-D840N 的值，不写这些属性的板子这几组写进寄存器的值不变；顺带修两处驱动自己的写法缺陷，其中 0x20278 一处对缺省板（SK-D840N）同样生效：它那里也从 0x7000400f 变回复位值 0x70006000。SK-D840N 一侧的变化没有在 SK-D840N 实机上验证。
+
+- RED 每队列的 IN、OUT 缓冲（间接 RAM 2 与 0，队列 0..400）由设备树 zte,red-in-buffers、zte,red-out-buffers 逐段给，每组 <首队列 末队列 guart max>，要从队列 0 起首尾相接盖满，字段上限与拼字式子照原厂 red_set_in_buffer_queue_cfg()（np.ko 0x51998：guart、max ≤ 0x3fff，字 = guart + (max << 14)）与 red_set_out_buffer_queue_cfg()（0x51598：guart ≤ 0xfff、max ≤ 0xffff，字 = guart + (max << 12)）；分段不全、重叠、乱序或越界时 probe 报错（漏掉的队列缓冲为 0，命中就丢帧）。
+  - 类别：最佳方案。根因在我方（照搬 SK-D840N 的表），已确定（亲验字节：F7615MV3 原厂 tm_red_buffer_initial() 0xdb4a4 在 g_pon_cputype == 1 分支读 .rodata+0xf928、+0x107c0 两张 401 项表；原厂模块里别的改这两张 RAM 的函数在本机 38 个原厂模块里没有调用者，按重定位查）。适用范围：板型（取值随原厂固件，放在板级设备树；解析代码在 SoC 层共用）。验证层级见文末。
+- RED NP1 六个 ISU 门限字（0x20260..0x20274）由 zte,red-np1-isu-th 给（缺省 SK-D840N 的 0x0005000f，那份 np_133.ko 不调写它的函数，是复位值）。F7615MV3 原厂 red_init() 对队列 0..5 调 red_set_np1_queue_left_th(q, 0x14)（0xdb7a4，[29:16]），red_np1_config(0x100, 0x100)（0x54134）写 isu_th = 0x100（[13:0]），合成 0x00140100。
+  - 类别：最佳方案。根因在我方，已确定（亲验反汇编，现场读数相同）。范围：板型。
+- NP1 队列 1..5 的门限：板级的 NP1_Q1_TH 原先只写了队列 1（0x20354），队列 2..5（0x20358..0x20364）停在树里 RED NP1 准备写的 0x20；原厂 red_np1_config() 对队列 0..5 逐个写同一个门限（isu + 0x10），restore 数组也一直按五个同值记，现在五个字都写板级的 NP1_Q1_TH（SK-D840N 的 0x00100020 与树里准备写的相同，SK-D840N 一侧不变）。
+  - 类别：最佳方案。根因在我方（只写了第一个字），已确定（亲读源码，原厂循环亲验反汇编）。范围：范围内通用（ZX279133 的 RED）。
+- 树里 RED NP1 准备的 ISU 循环多写了第 7 个字 0x20278（把 [13:0] 置 15），那个字是低功耗时钟切换门限 clk_minus_th_high/low（np.ko 寄存器表 id72/73），原厂两份固件都不在初始化里写它（F7615MV3 现场与 SK-D840N 读数都是复位值 0x70006000），我们原先读回 0x7000400f。ISU 循环改为 0x20260..0x20274 六个字，restore 数组随之少一项。
+  - 类别：最佳方案。根因在我方，已确定（亲读源码；原厂 red_np1_config() 只循环队列 0..5，亲验反汇编）。范围：范围内通用。
+- QMG VR gap（0x24068）由 zte,qmg-vr-gap 给（缺省 SK-D840N 读数 0x01182832，总数 70、上行 20、下行 50）；准备时把写入前读到的值与板级值打一行，用来核对复位值。F7615MV3 原厂 np.ko 没有写这个字的代码（QMG 寄存器表 id 0..47 没有字号 0x901a，全模块没有这个立即数），现场 0x00c81428 推断是复位值。
+  - 类别：最佳方案。根因在我方（照搬 SK-D840N 的读数），已确定（亲手实测：F7615MV3 试验构建 np-idm 上机，NPPT 复位后写入前读到 0x00c81428，与原厂现场相同，即原厂跑的就是复位值；原厂无写者为亲验反汇编）。范围：板型。
+- zte,red-words、zte,qmg-words、zte,smct-words（405）的取值来源由“原厂现场读数”升为“原厂初始化函数推出、与现场逐字相同”：36 个字逐字在 F7615MV3 原厂 red_init()（0xdb67c）、tm_qmg_init()（0xdb880，输入是原厂 /etc/woe/woe_global_cfg.dat 的 SERAM 数 1、queue_mode 0、chip_id 0）、smct_init()（0xd3a4）与 low_power_set(1) 里找到写者，32 个字每一位都有写者，4 个字含原厂不写、取复位值的字段（0x20050 整字、0x20010/0x20354 的 [31:14]、0xc038 的 [29:16]），推出值与现场 36/36 相同。只改板级设备树的说明，驱动不变。405 的类别随之由长远可用方案升为最佳方案：取值是原厂固件初始化的结果，不再只对原厂当前运行模式成立。
+
+不在这个补丁里的同族项：SSCH +0x24（原厂初始化写 0x814，与我们相同；现场 0x818 是原厂运行期端口限速 zte_api_sw_port_set_port_ratelimit() 按 IFG 模式改的，我们没有这项功能，不改）。
+
+验证层级：主机侧外部模块编译（-Werror）；真机（F7615MV3，2026-11-29）：先在组主分支版本上经调试控制台运行期把 VR gap、NP1 ISU、NP1 队列 2..5、0x20278 逐项改成本机原厂值，每项 iperf3 短测（UDP 1472 B 与 64 B 灌入、两向 TCP）不退化；再以试验构建 np-idm（410 + 411）交接，读回 RED IN/OUT RAM 各分段边界的队列、NP1 各字、0x20278、VR gap 与原厂值逐字相同，同一短测不退化（zte-f7615mv3 docs/07 ⑤“NP 余下的寄存器照本机原厂对齐”）。SK-D840N 未上机。
+
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -308,6 +308,12 @@
+ #define ZX279133_QMG_VR_TOTAL_MASK	GENMASK(26, 18)
+ #define ZX279133_QMG_VR_UP_MASK		GENMASK(17, 9)
+ #define ZX279133_QMG_VR_DOWN_MASK	GENMASK(8, 0)
++/*
++ * QMG VR gap 的缺省：总数 70、上行 20、下行 50，与创维 SK-D840N 原厂的读数相同（转录自 woodnaonly docs/55；字段划分只来自树里的掩码）。本机原厂 np.ko 没有写这个字的代码（QMG 寄存器表 id 0..47 里没有字号 0x901a，全模块没有这个立即数），现场 0x00c81428 推断是复位值或更早阶段写的；别的板子的取值由设备树 zte,qmg-vr-gap 给。
++ */
++#define ZX279133_QMG_VR_GAP_SK_D840N	(FIELD_PREP_CONST(ZX279133_QMG_VR_TOTAL_MASK, 70) | \
++					 FIELD_PREP_CONST(ZX279133_QMG_VR_UP_MASK, 20) | \
++					 FIELD_PREP_CONST(ZX279133_QMG_VR_DOWN_MASK, 50))
+ 
+ /*
+  * The queue manager, the way this board's vendor firmware has it.
+@@ -411,12 +417,16 @@
+ #define ZX279133_RED_NP1_SAVED_Q1_TH		1
+ #define ZX279133_RED_NP1_SAVED_DESC_WM		6
+ #define ZX279133_RED_NP1_SAVED_ISU_TH		7
++/* red_np1_saved[] 的字数：队列 0、队列 1..5、描述符水位与六个 ISU 门限，次序同 zx279133-tm.c 的 zx279133_red_np1_offsets[] */
++#define ZX279133_RED_NP1_WORDS			13
+ #define ZX279133_RED_LOW16_MASK		GENMASK(15, 0)
+ 
+ /*
+  * red_np1_config(256, 0x100) register image (NPPT word registers):
+  * queue 0 threshold at 0x8004, queues 1-5 at 0x80d5-0x80d9, descriptor
+- * watermark at 0x80da, and ISU thresholds at 0x8098-0x809e.
++ * watermark at 0x80da, and ISU thresholds at 0x8098-0x809d (queues 0..5;
++ * 0x809e is the low-power clock-switch threshold clk_minus_th_high/low, which
++ * neither vendor firmware writes at init).
+  */
+ #define ZX279133_RED_NP1_Q0_TH		0x20010
+ #define ZX279133_RED_NP1_Q1_TH		0x20354
+@@ -474,7 +484,7 @@
+  * back; several of them carry bits the vendor never writes (they are the
+  * hardware's reset default), so the whole word is written.
+  *
+- * 这里说的 "this board" 是创维 SK-D840N（woodnaonly 照它的原厂读数写的），这些值是缺省；别的板子的原厂取值由板级设备树的 zte,red-words 给（zx279133-main.c 的 zx279133_red_words[]），例如中兴 F7615MV3 原厂的 RED_CFG 是 0x7e。队列缓冲表（ZX279133_RED_SK_D840N_IN_UNI 起的六个字）与 NP1 ISU 门限（ZX279133_RED_SK_D840N_NP1_ISU_TH）不在板级参数里，各板都用这里的值；其中 NP1 ISU 门限与 F7615MV3 原厂不同：原厂现场 0x20260..0x20274 是 0x00140100、0x20278 是 0x70006000（zte-f7615mv3 的 captures/20261127-usbroot/vendor-np-regs.txt），这里写 0x0005000f（0x20278 由 zx279133-tm.c 的 RED NP1 准备按字段写），尚未对齐，见 zte-f7615mv3 的 docs/TASKS.md。
++ * 这里说的 "this board" 是创维 SK-D840N（woodnaonly 照它的原厂读数写的），这些值是缺省；别的板子的原厂取值由板级设备树给：16 个字由 zte,red-words（zx279133-main.c 的 zx279133_red_words[]，例如中兴 F7615MV3 原厂的 RED_CFG 是 0x7e），队列缓冲表由 zte,red-in-buffers、zte,red-out-buffers（下面 ZX279133_RED_SK_D840N_IN_UNI 起的六个字与队列分段是缺省），NP1 六个 ISU 门限字由 zte,red-np1-isu-th（缺省 ZX279133_RED_SK_D840N_NP1_ISU_TH）。
+  */
+ #define ZX279133_RED_ALL_SHARE_MAX	0x20050
+ #define ZX279133_RED_SK_D840N_CFG		0x0000009e
+@@ -500,7 +510,15 @@
+  * The vendor's queue-buffer words, in the form the indirect port takes:
+  * the IN buffer RAM (ram_id 2) is "guart | (max << 14)" and the OUT buffer RAM
+  * (ram_id 0) is "guart | (max << 12)".
++ *
++ * 这是 SK-D840N 的缺省；别的板子由设备树 zte,red-in-buffers、zte,red-out-buffers 逐段给（zx279133-main.c 的 zx279133_red_buffer_ranges() 上方的说明）。两个字段的名字与上限照原厂 np.ko 的 red_set_in_buffer_queue_cfg()（IN：guart_space、max_space 各 ≤ 0x3fff，字 = guart + (max << 14)）与 red_set_out_buffer_queue_cfg()（OUT：guart ≤ 0xfff、max ≤ 0xffff，字 = guart + (max << 12)）。
+  */
++#define ZX279133_RED_IN_GUART_MAX	0x3fff
++#define ZX279133_RED_IN_MAX_MAX		0x3fff
++#define ZX279133_RED_IN_MAX_SHIFT	14
++#define ZX279133_RED_OUT_GUART_MAX	0xfff
++#define ZX279133_RED_OUT_MAX_MAX	0xffff
++#define ZX279133_RED_OUT_MAX_SHIFT	12
+ #define ZX279133_RED_SK_D840N_IN_UNI	0x01800020	/* 0x20 | (0x600 << 14) */
+ #define ZX279133_RED_SK_D840N_IN_PORT	0x00c00020	/* 0x20 | (0x300 << 14) */
+ #define ZX279133_RED_SK_D840N_IN_ONE	0x00400020	/* 0x20 | (0x100 << 14) */
+@@ -1345,7 +1363,7 @@
+ 	u32 qmg_saved[7];
+ 	u32 sopc_saved[2];
+ 	u32 red_saved[13];
+-	u32 red_np1_saved[14];
++	u32 red_np1_saved[ZX279133_RED_NP1_WORDS];
+ 	u32 ssch_saved[4];
+ 	u32 wsch_saved[2];
+ 	u32 woe_sch_saved[2];
+@@ -1576,6 +1594,12 @@
+ 	u32 red_words[ZX279133_RED_WORDS];
+ 	u32 qmg_words[ZX279133_QMG_WORDS];
+ 	u32 smct_words[ZX279133_SMCT_WORDS];
++	/* RED NP1 六个 ISU 门限字与 QMG VR gap，板级（zx279133_board_params_read()） */
++	u32 red_np1_isu_th;
++	u32 qmg_vr_gap;
++	/* RED 每队列的 IN、OUT 缓冲字，板级（zx279133_red_buffer_ranges() 上方的说明） */
++	u32 red_in_buf[ZX279133_RED_QUEUE_COUNT];
++	u32 red_out_buf[ZX279133_RED_QUEUE_COUNT];
+ };
+ 
+ static inline struct zx279133_netdev_stats *
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -293,7 +293,7 @@
+ }
+ 
+ /*
+- * RED、QMG、SMCT 的取值跟着板子的原厂固件走：三张表依次给出 zx279133_red_vendor_fixup()、zx279133_tm_vendor_fixup() 写的每个字的寄存器与缺省值（创维 SK-D840N 原厂的值，出处见 zx279133.h 里各组 ZX279133_*_SK_D840N_* 上方的说明），板级设备树的 zte,red-words（16 个字）、zte,qmg-words（4 个字）、zte,smct-words（16 个字）按表里的次序给出本板的取值（zx279133_board_params_read()）。中兴 F7615MV3 的取值是它原厂系统的现场读数（只读 devmem，zte-f7615mv3 的 captures/20261127-usbroot/vendor-np-regs.txt），写在它的设备树里。
++ * RED、QMG、SMCT 的取值跟着板子的原厂固件走：三张表依次给出 zx279133_red_vendor_fixup()、zx279133_tm_vendor_fixup() 写的每个字的寄存器与缺省值（创维 SK-D840N 原厂的值，出处见 zx279133.h 里各组 ZX279133_*_SK_D840N_* 上方的说明），板级设备树的 zte,red-words（16 个字）、zte,qmg-words（4 个字）、zte,smct-words（16 个字）按表里的次序给出本板的取值（zx279133_board_params_read()）。中兴 F7615MV3 的取值是它原厂 np.ko 初始化（red_init()、tm_qmg_init()、smct_init() 等）推出的值，与原厂现场读数（zte-f7615mv3 的 captures/20261127-usbroot/vendor-np-regs.txt）逐字相同，写在它的设备树里。
+  * 次序就是写入的次序。
+  */
+ static const struct {
+@@ -414,48 +414,30 @@
+ 		w[ZX279133_RED_W_NP1_DESC_WM];
+ 	for (i = 0; i < 6; i++)
+ 		eth->red_np1_saved[ZX279133_RED_NP1_SAVED_ISU_TH + i] =
+-			ZX279133_RED_SK_D840N_NP1_ISU_TH;
++			eth->red_np1_isu_th;
+ 
+-	/* The six NP1 ISU thresholds, q 0..5. */
++	/*
++	 * NP1 队列 1..5 的门限：上面的表只写了队列 1（0x20354），队列 2..5（0x20358..0x20364）原先停在树里 RED NP1 准备写的值。原厂 red_np1_config()（np.ko 0x54134）对队列 0..5 逐个写同一个门限（isu + 0x10），restore 数组也一直按五个同值记，这里五个字都写板级的 NP1_Q1_TH。
++	 */
++	for (i = 1; i < 5; i++)
++		writel(w[ZX279133_RED_W_NP1_Q1_TH],
++		       eth->base + ZX279133_RED_NP1_Q1_TH + 4 * i);
++
++	/* The six NP1 ISU thresholds, q 0..5（板级，zx279133_board_params_read()）. */
+ 	for (i = 0; i < 6; i++)
+-		writel(ZX279133_RED_SK_D840N_NP1_ISU_TH,
++		writel(eth->red_np1_isu_th,
+ 		       eth->base + ZX279133_RED_NP1_ISU_TH + 4 * i);
+ 
+ 	/*
+ 	 * The queue-buffer geometry.  ram_id 2 is the IN buffer, ram_id 0 the
+ 	 * OUT buffer, ram_id 4 the full four-word per-queue configuration.
+-	 * The vendor writes one RAM at a time, in this order.
++	 * The vendor writes one RAM at a time, in this order.  IN 与 OUT 两张表按板子给（zx279133_red_buffers_read()）。
+ 	 */
+-	for (q = 0; q < ZX279133_RED_QUEUE_COUNT; q++) {
+-		u32 word;
+-
+-		if (q <= ZX279133_RED_SK_D840N_UNI_LAST)
+-			word = ZX279133_RED_SK_D840N_IN_UNI;
+-		else if (q <= ZX279133_RED_SK_D840N_PORT_LAST)
+-			word = ZX279133_RED_SK_D840N_IN_PORT;
+-		else if (q == ZX279133_RED_SK_D840N_ONE_QUEUE)
+-			word = ZX279133_RED_SK_D840N_IN_ONE;
+-		else
+-			word = 0;
+-
+-		zx279133_red_ind_write(eth, 2, q, &word, 1);
+-	}
+-
+-	for (q = 0; q < ZX279133_RED_QUEUE_COUNT; q++) {
+-		u32 word;
+-
+-		if (q <= ZX279133_RED_SK_D840N_UNI_LAST)
+-			word = ZX279133_RED_SK_D840N_OUT_UNI;
+-		else if (q <= ZX279133_RED_SK_D840N_PORT_LAST)
+-			word = ZX279133_RED_SK_D840N_OUT_PORT;
+-		else if (q >= ZX279133_RED_SK_D840N_OUT_ONE_FIRST &&
+-			 q <= ZX279133_RED_SK_D840N_OUT_ONE_LAST)
+-			word = ZX279133_RED_SK_D840N_OUT_ONE;
+-		else
+-			word = 0;
++	for (q = 0; q < ZX279133_RED_QUEUE_COUNT; q++)
++		zx279133_red_ind_write(eth, 2, q, &eth->red_in_buf[q], 1);
+ 
+-		zx279133_red_ind_write(eth, 0, q, &word, 1);
+-	}
++	for (q = 0; q < ZX279133_RED_QUEUE_COUNT; q++)
++		zx279133_red_ind_write(eth, 0, q, &eth->red_out_buf[q], 1);
+ 
+ 	for (q = 0; q < ZX279133_RED_QUEUE_COUNT; q++)
+ 		zx279133_red_ind_write(eth, 4, q, cfg, 4);
+@@ -540,7 +522,7 @@
+ 		{ ZX279133_RED_NP1_ISU_TH + 12,		"RED_NP1_ISU_TH3" },
+ 		{ ZX279133_RED_NP1_ISU_TH + 16,		"RED_NP1_ISU_TH4" },
+ 		{ ZX279133_RED_NP1_ISU_TH + 20,		"RED_NP1_ISU_TH5" },
+-		{ ZX279133_RED_NP1_ISU_TH + 24,		"RED_NP1_ISU_TH6" },
++		{ ZX279133_RED_NP1_ISU_TH + 24,		"RED_CLK_MINUS_TH" },
+ 		{ ZX279133_RED_CPU133_CFG,		"RED_CPU133_CFG" },
+ 		{ ZX279133_GREG_RED_BUFFER_USABLE,	"RED_BUFFER_USABLE" },
+ 	};
+@@ -904,6 +886,100 @@
+ 	return of_property_read_u32_array(dev->of_node, prop, words, n);
+ }
+ 
++/*
++ * RED 每队列的 IN、OUT 缓冲（RED 间接 RAM 2 与 0，各 401 项）跟着板子的原厂固件走。缺省是 SK-D840N 原厂的分段取值（ZX279133_RED_SK_D840N_IN_UNI 起的常量）；板级设备树的 zte,red-in-buffers、zte,red-out-buffers 各给一串四元组 <首队列 末队列 guart max>，从队列 0 起首尾相接地盖满 0..400，字段名与上限照原厂 np.ko 的 red_set_in_buffer_queue_cfg()、red_set_out_buffer_queue_cfg()（zx279133.h 里 ZX279133_RED_IN_GUART_MAX 上方的说明），驱动按同样的式子拼成字。分段不全、重叠、乱序或字段越界时 probe 报错：漏掉的队列缓冲为 0，命中就丢帧，与长度不对的板级属性同样处理。
++ */
++static int zx279133_red_buffer_ranges(struct device *dev, const char *prop,
++				      u32 *buf, u32 guart_max, u32 max_max,
++				      unsigned int shift)
++{
++	u32 cell[4];
++	unsigned int i, q, next = 0;
++	int count, ret;
++
++	if (!of_property_present(dev->of_node, prop))
++		return 0;
++	count = of_property_count_u32_elems(dev->of_node, prop);
++	if (count <= 0 || count % 4)
++		return dev_err_probe(dev, -EINVAL,
++				     "%s: want groups of <first last guart max>, got %d cells\n",
++				     prop, count);
++	for (i = 0; i < count; i += 4) {
++		ret = of_property_read_u32_index(dev->of_node, prop, i, &cell[0]);
++		ret = ret ?: of_property_read_u32_index(dev->of_node, prop, i + 1, &cell[1]);
++		ret = ret ?: of_property_read_u32_index(dev->of_node, prop, i + 2, &cell[2]);
++		ret = ret ?: of_property_read_u32_index(dev->of_node, prop, i + 3, &cell[3]);
++		if (ret)
++			return ret;
++		if (next >= ZX279133_RED_QUEUE_COUNT)
++			return dev_err_probe(dev, -EINVAL,
++					     "%s: range %u..%u after queue %u, the last one\n",
++					     prop, cell[0], cell[1],
++					     ZX279133_RED_QUEUE_COUNT - 1);
++		if (cell[0] != next)
++			return dev_err_probe(dev, -EINVAL,
++					     "%s: range %u..%u does not start at queue %u\n",
++					     prop, cell[0], cell[1], next);
++		if (cell[1] < cell[0] || cell[1] >= ZX279133_RED_QUEUE_COUNT)
++			return dev_err_probe(dev, -EINVAL,
++					     "%s: range %u..%u ends before it starts or after queue %u\n",
++					     prop, cell[0], cell[1],
++					     ZX279133_RED_QUEUE_COUNT - 1);
++		if (cell[2] > guart_max || cell[3] > max_max)
++			return dev_err_probe(dev, -EINVAL,
++					     "%s: queues %u..%u: guart %#x / max %#x over %#x / %#x\n",
++					     prop, cell[0], cell[1], cell[2], cell[3],
++					     guart_max, max_max);
++		for (q = cell[0]; q <= cell[1]; q++)
++			buf[q] = cell[2] + (cell[3] << shift);
++		next = cell[1] + 1;
++	}
++	if (next != ZX279133_RED_QUEUE_COUNT)
++		return dev_err_probe(dev, -EINVAL,
++				     "%s: queues %u..%u are not covered\n",
++				     prop, next, ZX279133_RED_QUEUE_COUNT - 1);
++	return 0;
++}
++
++static int zx279133_red_buffers_read(struct zx279133_eth *eth)
++{
++	unsigned int q;
++	int ret;
++
++	for (q = 0; q < ZX279133_RED_QUEUE_COUNT; q++) {
++		if (q <= ZX279133_RED_SK_D840N_UNI_LAST) {
++			eth->red_in_buf[q] = ZX279133_RED_SK_D840N_IN_UNI;
++			eth->red_out_buf[q] = ZX279133_RED_SK_D840N_OUT_UNI;
++		} else if (q <= ZX279133_RED_SK_D840N_PORT_LAST) {
++			eth->red_in_buf[q] = ZX279133_RED_SK_D840N_IN_PORT;
++			eth->red_out_buf[q] = ZX279133_RED_SK_D840N_OUT_PORT;
++		} else {
++			eth->red_in_buf[q] = q == ZX279133_RED_SK_D840N_ONE_QUEUE ?
++					     ZX279133_RED_SK_D840N_IN_ONE : 0;
++			eth->red_out_buf[q] = q >= ZX279133_RED_SK_D840N_OUT_ONE_FIRST &&
++					      q <= ZX279133_RED_SK_D840N_OUT_ONE_LAST ?
++					      ZX279133_RED_SK_D840N_OUT_ONE : 0;
++		}
++	}
++	/* 两张表要取自同一块板子的原厂固件，只写了一张时另一张用 SK-D840N 的缺省，告警但不拦（同 zte,red-words 一组） */
++	if (of_property_present(eth->dev->of_node, "zte,red-in-buffers") !=
++	    of_property_present(eth->dev->of_node, "zte,red-out-buffers"))
++		dev_warn(eth->dev,
++			 "only one of zte,red-in-buffers and zte,red-out-buffers is given; the other keeps the SK-D840N default\n");
++	ret = zx279133_red_buffer_ranges(eth->dev, "zte,red-in-buffers",
++					 eth->red_in_buf,
++					 ZX279133_RED_IN_GUART_MAX,
++					 ZX279133_RED_IN_MAX_MAX,
++					 ZX279133_RED_IN_MAX_SHIFT);
++	if (ret)
++		return ret;
++	return zx279133_red_buffer_ranges(eth->dev, "zte,red-out-buffers",
++					  eth->red_out_buf,
++					  ZX279133_RED_OUT_GUART_MAX,
++					  ZX279133_RED_OUT_MAX_MAX,
++					  ZX279133_RED_OUT_MAX_SHIFT);
++}
++
+ static int zx279133_board_params_read(struct zx279133_eth *eth)
+ {
+ 	static const u32 route[ZX279133_IDM_IRQ_LINES] =
+@@ -960,8 +1036,22 @@
+ 		ret = zx279133_of_u32_words(eth->dev, "zte,smct-words",
+ 					    eth->smct_words,
+ 					    ZX279133_SMCT_WORDS);
++	if (!ret)
++		ret = zx279133_red_buffers_read(eth);
++	if (ret)
++		return ret;
+ 
+-	return ret;
++	/*
++	 * RED NP1 的六个 ISU 门限字（0x20260..0x20274，[29:16] left_th、[13:0] isu_th）与 QMG VR gap（0x24068）。缺省是 SK-D840N 的值（那份 np_133.ko 不调写 ISU 门限的函数，0x0005000f 是复位值；VR gap 见 ZX279133_QMG_VR_GAP_SK_D840N）。
++	 */
++	eth->red_np1_isu_th = ZX279133_RED_SK_D840N_NP1_ISU_TH;
++	ret = zx279133_of_u32_words(eth->dev, "zte,red-np1-isu-th",
++				    &eth->red_np1_isu_th, 1);
++	if (ret)
++		return ret;
++	eth->qmg_vr_gap = ZX279133_QMG_VR_GAP_SK_D840N;
++	return zx279133_of_u32_words(eth->dev, "zte,qmg-vr-gap",
++				     &eth->qmg_vr_gap, 1);
+ }
+ 
+ static int zx279133_eth_probe(struct platform_device *pdev)
+--- a/drivers/net/ethernet/zte/zx279133-tm.c
++++ b/drivers/net/ethernet/zte/zx279133-tm.c
+@@ -424,10 +424,10 @@
+ 	writel(FIELD_PREP(ZX279133_QMG_HIGH16_MASK, 0x4000) |
+ 	       FIELD_PREP(ZX279133_QMG_LOW16_MASK, 0x3000),
+ 	       eth->base + ZX279133_QMG_DESC_IN);
+-	writel(FIELD_PREP(ZX279133_QMG_VR_TOTAL_MASK, 70) |
+-	       FIELD_PREP(ZX279133_QMG_VR_UP_MASK, 20) |
+-	       FIELD_PREP(ZX279133_QMG_VR_DOWN_MASK, 50),
+-	       eth->base + ZX279133_QMG_VR_GAP);
++	/* VR gap 按板子给（ZX279133_QMG_VR_GAP_SK_D840N 上方的说明）；写入前读到的值与板级值一并打一行，供核对原厂不写时的复位值 */
++	dev_info(eth->dev, "QMG VR gap: %#010x before writing, board value %#010x\n",
++		 eth->qmg_saved[5], eth->qmg_vr_gap);
++	writel(eth->qmg_vr_gap, eth->base + ZX279133_QMG_VR_GAP);
+ 	writel((eth->qmg_saved[6] & ~ZX279133_QMG_RAM_MASK) |
+ 	       ZX279133_QMG_RAM_MASK,
+ 	       eth->base + ZX279133_QMG_RAM_REQ);
+@@ -510,8 +510,8 @@
+ 	ZX279133_RED_NP1_ISU_TH + 0x0c,
+ 	ZX279133_RED_NP1_ISU_TH + 0x10,
+ 	ZX279133_RED_NP1_ISU_TH + 0x14,
+-	ZX279133_RED_NP1_ISU_TH + 0x18,
+ };
++static_assert(ARRAY_SIZE(zx279133_red_np1_offsets) == ZX279133_RED_NP1_WORDS);
+ 
+ /* red_ind_write(): gate the auto-gate, wait idle, command, data words. */
+ static void zx279133_red_ind_write(struct zx279133_eth *eth, u32 ram_id,
