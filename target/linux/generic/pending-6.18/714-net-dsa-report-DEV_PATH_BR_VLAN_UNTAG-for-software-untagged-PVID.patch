@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xp <a.xp@live.com>
+Date: Sun, 29 Nov 2026 02:12:26 +0800
+Subject: [PATCH] =?utf-8?q?net:=20dsa:=20=E8=BD=AF=E4=BB=B6=E5=8E=BB?=
+ =?utf-8?q?=E6=8E=89=E7=BD=91=E6=A1=A5=20PVID=20=E6=A0=87=E7=AD=BE?=
+ =?utf-8?q?=E7=9A=84=E5=8F=A3=EF=BC=8C=E8=BD=AC=E5=8F=91=E8=B7=AF=E5=BE=84?=
+ =?utf-8?q?=E6=94=B9=E6=8A=A5=20DEV=5FPATH=5FBR=5FVLAN=5FUNTAG?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+现象：GS2107（EcoNet EN7528，DSA 交换驱动 mt7530-mmio，tag 协议 mtk）把 br-lan 开成 VLAN 过滤（lan1–lan3 与两个 Wi-Fi AP 都是 VID 21 的 PVID、出向不带标签，lan 接口挂 br-lan.21）后，nftables 软件 flowtable 对从 lanN 进来的流查不中：关硬件卸载、有线发卡 TCP4 15 s，不开过滤时 forward 链“已建立连接”计数只增 4 个包（663.8 Mbps，run.out），开过滤时增 104137 / 111989 个包（175.9 / 199.4 Mbps，run-on.out），即流建起来之后的包仍走完整转发（证据在 homeiot 仓库 devices/openwrt/cmcc-gs2107/captures/vlan21-sw-fastpath-20261129/）。
+
+根因：br_vlan_fill_forward_path_mode() 对出向不带标签、由 switchdev 本机加上的 VLAN（BR_VLFLAG_TAGGING_BY_SWITCHDEV，上游 96450df197bd 起）报 DEV_PATH_BR_VLAN_UNTAG_HW，含义是“交换芯片把帧交给 CPU 时带着这个 VLAN 的标签”；nft_dev_path_info() 据此把 br-lan.21 的 VLAN 记进 lanN 入向元组的 encap，并置 in_vlan_ingress。mt7530 自 4cb3cd670b2a（net: dsa: mt7530: untag VLAN-aware bridge PVID，v7.1；OpenWrt backport-6.18/721-02）起设 ds->untag_vlan_aware_bridge_pvid，dsa_switch_rcv() 经 dsa_software_vlan_untag() 把 VID 等于端口 PVID 的标签在软件里去掉，lanN 的 netdev ingress 钩子看到的帧不带标签，nf_flow_tuple_encap() 按实际帧造的查找键 encap 为空，与元组里的 {21, 8021Q} 不一致，每个包都走完整转发。机理的两半都已实测：开过滤时 lan3 的 netdev ingress 钩子 15 s 里 VID 21 的帧 0 个、不带标签的 IPv4 帧 90497 个（同一目录 ingress-tag.out），即交上来的帧已不带标签；查找失配见上面的 forward 链计数。元组里 encap 记成 {21, 8021Q} 这一环由读码得出（流表项不导出 encap）。
+
+改法：br_fill_forward_path() 把刚填好的网桥那一跳记进 net_device_path_ctx 的新成员 last_bridge_hop（最近一次网桥跳，之后的跳不清它，使用方先核对其 ->dev 是自己所在的网桥）；dsa_user_fill_forward_path() 用与 dsa_switch_rcv()、dsa_software_vlan_untag() 相同的判据（本交换机设了 untag_vlan_aware_bridge_pvid，CPU 口所在交换机打开了软件去标签，端口就在这个开了 VLAN 过滤的网桥里，那一跳的 VID 等于端口当前的 PVID）认定这一层标签收包时已被去掉，把那一跳的 vlan_mode 从 UNTAG_HW 改成 UNTAG。VLAN 协议不另比：网桥跳的 vlan_proto 就取自网桥的 VLAN 协议，比了恒等。flowtable 于是不把这层 VLAN 记进入向封装，查找键与流一致。读 vlan_mode 的各处（nf_flow_table_path.c、OpenWrt hack-6.18/650 的 xt_FLOWOFFLOAD.c、pending-6.18/708 的 fdb 迁移检查）都不用改：708 的 bridge_vlan 随之为 0，按端口 PVID 查 fdb，与它对不带标签桥端口的约定相同。
+
+影响面：没设 untag_vlan_aware_bridge_pvid 的 DSA 驱动与非 DSA 的 switchdev（mlxsw、prestera 等）照旧报 UNTAG_HW；mt7530 上不是 PVID 的出向不带标签 VLAN 收上来仍带标签，也照旧。硬件卸载下发的规则不变：UNTAG_HW 那一层带 in_vlan_ingress，nf_flow_rule_match() 不匹配它，VLAN_POP 与反方向的 VLAN_PUSH 也跳过它；改成 UNTAG 后这一层不存在，交给 TC_SETUP_FT 的匹配与动作逐项相同。econet-eth PPE 的入向封装核对（GDM1 看到的触发帧多一层 PVID）另行修，与本补丁不冲突。
+
+类别：设计上是长远可用方案；按 AGENTS.md#fix-classification，在真机上验证“打上后 forward 链计数回到个位数”之前标临时补丁。根因归属上游：4cb3cd670b2a 让 mt7530 在软件里去掉 PVID 标签，网桥的 UNTAG_HW 仍假定 switchdev 口收上来带标签；确定度：查找失配与入向帧不带标签都亲手实测（A），元组 encap 读码；范围：范围内通用（能力：设了 untag_vlan_aware_bridge_pvid 的 DSA 驱动：mt7530/mt7531、b53、tag_8021q 模式的 felix）；验证层级：源码上按序打补丁与单文件编译。
+
+已知边界：其一，端口 PVID 的 VLAN 出向带标签（trunk 口，PVID 与 tagged 混用）时网桥报 KEEP，元组里记着带标签的 encap，而 DSA 照样去掉 PVID 的标签，软件快路径仍查不中、走慢路径（结果正确，只是慢）；现有 vlan_mode 表达不了“软件里不带、线上带”，要另加入向标志才能修，没有做。其二，运行期改端口 PVID 后，按旧路径建的流不拆：同一五元组的包按“lanN 上不带标签”继续命中、超时不断被刷新，与非 switchdev 口（wlan）报 UNTAG 时的现状相同；要清掉就在改 VLAN 配置时 flush 一次 flowtable。其三，mv88e6xxx 这类 CPU 口按 TAG_UNMODIFIED 交帧的驱动（mv88e6xxx_port_vlan_add() 对 CPU 口与 DSA 口用 MEMBER_TAG_UNMODIFIED），线上不带标签的帧交上来也不带标签，网桥照样报 UNTAG_HW，可能有同样的失配（读码推断，没测），不在本补丁范围。其四，上游未合入的 DEV_PATH_BR_VLAN_KEEP_HW（Eric Woudstra，nf-next v12）合入后，这里要同样把 KEEP_HW 改回 KEEP。
+
+上游现状：Eric Woudstra 2026-07-07 发了 [RFC PATCH net v1] Revert "net: dsa: mt7530: untag VLAN-aware bridge PVID"（Message-ID 20260707073826.919541-1-ericwouds@gmail.com，patchwork netdevbpf 14669008），描述的正是这一失配，无人回复，停在 RFC；撤回会让 VLAN 过滤网桥下 STP 收到的 BPDU 带 PVID 标签而被丢（openwrt/openwrt#25457），不取。他在 bridge-fastpath 的 RFC v2–v10 里带过 “netfilter: nft_flow_offload: No ingress_vlan forward info for dsa user port”（对所有 DSA 口去掉入向 VLAN，有 Nikolay Aleksandrov 的 Reviewed-by），v11 撤下，cover 只写了 “results of testing with bridge_fastpath.sh”；推断撤下是因为当时 mt7530 仍带 PVID 标签交帧（4cb3cd670b2a 2026-05 才合入）。v7.4-rc4 的 br_vlan_fill_forward_path_mode() 与 nft_dev_path_info() 对 UNTAG_HW 的处理逻辑与这里相同，mt7530 仍设 untag_vlan_aware_bridge_pvid。
+---
+ include/linux/netdevice.h |  3 +++
+ net/bridge/br_device.c    |  1 +
+ net/dsa/user.c            | 29 +++++++++++++++++++++++++++++
+ 3 files changed, 33 insertions(+)
+
+diff --git a/include/linux/netdevice.h b/include/linux/netdevice.h
+index f7c96ef..1f9949b 100644
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@ -933,6 +933,9 @@ struct net_device_path_ctx {
+ 	} vlan[NET_DEVICE_PATH_VLAN_MAX];
+ 
+ 	bool			ieee80211;
++
++	/* 最近一次网桥跳：br_fill_forward_path() 每走过一个网桥就把它填成该跳在调用方 stack 里的那一项，之后的跳不清它，所以读到时它未必紧挨在当前设备之前，使用方必须先核对它的 ->dev 是自己所在的网桥。指针属于 ctx，所指的那一项属于 stack：ctx 以 const 传给使用方时，使用方照样可以改写那一项；目前只有 dsa_user_fill_forward_path() 这样做，在端口收包时已在软件里去掉该 VLAN 标签时把 bridge.vlan_mode 从 DEV_PATH_BR_VLAN_UNTAG_HW 改成 DEV_PATH_BR_VLAN_UNTAG。 */
++	struct net_device_path	*last_bridge_hop;
+ };
+ 
+ enum tc_setup_type {
+diff --git a/net/bridge/br_device.c b/net/bridge/br_device.c
+index 3055a72..660f0ca 100644
+--- a/net/bridge/br_device.c
++++ b/net/bridge/br_device.c
+@@ -410,6 +410,7 @@ static int br_fill_forward_path(struct net_device_path_ctx *ctx,
+ 	path->type = DEV_PATH_BRIDGE;
+ 	path->dev = dst->br->dev;
+ 	ctx->dev = dst->dev;
++	ctx->last_bridge_hop = path;
+ 
+ 	switch (path->bridge.vlan_mode) {
+ 	case DEV_PATH_BR_VLAN_TAG:
+diff --git a/net/dsa/user.c b/net/dsa/user.c
+index 9eb64c1..ac87278 100644
+--- a/net/dsa/user.c
++++ b/net/dsa/user.c
+@@ -2560,6 +2560,33 @@ static void dsa_user_get_stats64(struct net_device *dev,
+ 		dev_get_tstats64(dev, s);
+ }
+ 
++/* 网桥对 switchdev 本机加上的出向不带标签 VLAN 报 DEV_PATH_BR_VLAN_UNTAG_HW，意思是这个口收上来的帧带着该 VLAN 的标签，flowtable 据此把它记进入向封装；设了 untag_vlan_aware_bridge_pvid 的交换机，VID 等于端口 PVID 的帧在 dsa_switch_rcv() 里已被 dsa_software_vlan_untag() 去掉标签，这里按同一判据把最近一次网桥跳改报 DEV_PATH_BR_VLAN_UNTAG。VLAN 协议不另比：网桥跳的 vlan_proto 就取自网桥的 VLAN 协议，比了恒等；收包时比的是帧里的 skb->vlan_proto，网桥是 802.1ad 而交换芯片交 802.1Q 帧的配置本来就跑不通。不是 PVID 的出向不带标签 VLAN 收上来仍带标签，保持原样。ctx 以 const 传入，这里只读它的成员，改写的是 ctx->last_bridge_hop 指向的、调用方 stack 里的那一跳。 */
++static void dsa_user_fill_forward_path_pvid(const struct net_device_path_ctx *ctx,
++					    const struct dsa_port *dp)
++{
++	const struct dsa_switch *cpu_ds = dp->cpu_dp->ds;
++	struct net_device_path *hop = ctx->last_bridge_hop;
++	struct net_device *br = dsa_port_bridge_dev_get(dp);
++	u16 pvid;
++
++	if (!hop || hop->type != DEV_PATH_BRIDGE ||
++	    hop->bridge.vlan_mode != DEV_PATH_BR_VLAN_UNTAG_HW)
++		return;
++
++	if (!br || hop->dev != br || !br_vlan_enabled(br))
++		return;
++
++	if (!dp->ds->untag_vlan_aware_bridge_pvid ||
++	    !(cpu_ds->untag_bridge_pvid || cpu_ds->untag_vlan_aware_bridge_pvid))
++		return;
++
++	if (br_vlan_get_pvid_rcu(ctx->dev, &pvid))
++		return;
++
++	if (hop->bridge.vlan_id == pvid)
++		hop->bridge.vlan_mode = DEV_PATH_BR_VLAN_UNTAG;
++}
++
+ static int dsa_user_fill_forward_path(struct net_device_path_ctx *ctx,
+ 				      struct net_device_path *path)
+ {
+@@ -2567,6 +2594,8 @@ static int dsa_user_fill_forward_path(struct net_device_path_ctx *ctx,
+ 	struct net_device *conduit = dsa_port_to_conduit(dp);
+ 	struct dsa_port *cpu_dp = dp->cpu_dp;
+ 
++	dsa_user_fill_forward_path_pvid(ctx, dp);
++
+ 	path->dev = ctx->dev;
+ 	path->type = DEV_PATH_DSA;
+ 	path->dsa.proto = cpu_dp->tag_ops->proto;
+-- 
+2.56.1
+
