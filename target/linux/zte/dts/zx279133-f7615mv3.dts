@@ -179,12 +179,16 @@
 	zx279133,outer-phy-bus = <&mdio0>;
 	zx279133,outer-phy-addr = <1>;
 	/*
-	 * 下面几项是跟着本机原厂固件走的板级取值，驱动在没有这些属性时用创维 SK-D840N 原厂的值（补丁 403–405、410 与驱动 zx279133.h、zx279133-main.c 里的说明）。
-	 * zte,idm-irq-route：IDM 源到中断线的路由，依次是线 0（SPI1，"rx"）、线 1、线 2、线 3（SPI4，"local-test"）的字，位 N 为源 N；取本机原厂 5.4.196 的现场值（只读 devmem 0x19280044..0x19280050，captures/20261127-usbroot/vendor-idm-regs.txt）：收包源 0..8、10..15 走线 0，源 9 走线 3，原厂收包中断全在 SPI1。SK-D840N 的缺省 0x071ffbfb/0x00200000/0x00400000/0x00800404 把源 2 送到 local-test 线，第十二轮实机电平风暴、约 10.7 s 被看门狗复位（captures/20261127-usbroot/README.md）。
+	 * 下面几项是跟着本机原厂固件走的板级取值，驱动在没有这些属性时用创维 SK-D840N 原厂的值（补丁 403–405、410、411 与驱动 zx279133.h、zx279133-main.c 里的说明）。
+	 * zte,idm-irq-route：IDM 源到中断线的路由，依次是线 0（SPI1，"rx"）、线 1、线 2、线 3（SPI4，"local-test"）的字，位 N 为源 N。本机原厂的路由是 plat_132.ko 代码里的常量：唯一写这四个字的 idm_cfg_int()（0x11774，只由 idm_init() 在 0x126d8 调用）写 0xfdff、0xff0000、uIdm_Int_Rls、0x200，uIdm_Int_Rls 初值 0x03000000，idm_init() 在 g_pon_cputype == 1（中兴微 ZX279133，plat_132.ko 的 init_module 无条件置 1）时改为 0x07000000（0x11a08–0x11a30）；不读设备树、没有模块参数。四个值与原厂现场读数（只读 devmem 0x19280044..0x19280050，captures/20261127-usbroot/vendor-idm-regs.txt）相同：收包源 0..8、10..15 走线 0，WiFi 收包源 16..23 走线 1，缓冲释放源 24..26 走线 2，本地测速源 9 走线 3；原厂收包中断全在 SPI1。SK-D840N 的缺省 0x071ffbfb/0x00200000/0x00400000/0x00800404 把源 2 送到 local-test 线，第十二轮实机电平风暴、约 10.7 s 被看门狗复位（captures/20261127-usbroot/README.md）。
 	 */
 	zte,idm-irq-route = <0x0000fdff 0x00ff0000 0x07000000 0x00000200>;
 	/* zte,lan-tx-word6：LAN 发包描述符的字 6（从 0 数，字节偏移 0x18，即 metadata[4]，由 PPU 微码解释）；本机原厂 plat_132.ko 的 cpu_net_tx() 在 LAN 分支写 0x08000000（反汇编 0xc12c–0xc134：字 4、5 清零，字 6 写 0x08000000）。SK-D840N 的缺省 0x003e0000 让发出的帧全在 RED 入口被丢（第十三轮实机），换成本机值后第十四轮收发都通。 */
 	zte,lan-tx-word6 = <0x08000000>;
+	/* zte,idm-words：IDM 收包侧门限与两个未名字，次序 +0x10（收包缓冲池回收门限）、+0x14..+0x34（每个收包队列一个 16 位门限 "que sent thr"，推断是攒够这么多个描述符才置中断，九个字同值）、+0x38（CPU 收包队列的时间门限）、+0x90、+0x94（含义未查明）；取本机原厂 plat_132.ko idm_init() 写的常量（0x11d50、0x11cf8/0x11d18–0x11d38、0x11d40–0x11d4c、0x11cf4–0x11d04），与原厂现场读数相同。字段名出自原厂 np.ko 的 np_idm_test_config_print()（0xa8a4c）。 */
+	zte,idm-words = <0x00000080 0x00800080 0x0000c350 0x00000014 0x00000001>;
+	/* zte,cpu-tx-queues：协议栈用的 CPU 发送队列数；本机原厂各网口只有一个发送队列，LAN 与 PON 发包只敲 IDM 发送队列 1（plat_132.ko cpu_net_register() 0x9dec–0x9e0c、cpu_net_tx() 0xc0a8/0xc220）。 */
+	zte,cpu-tx-queues = <1>;
 	/* zte,red-words、zte,qmg-words、zte,smct-words：驱动 zx279133_red_vendor_fixup()、zx279133_tm_vendor_fixup() 写的 RED、QMG、SMCT 字；次序是驱动 zx279133-main.c 里 zx279133_red_words[] 等三张表的次序，每个字后面注明 NPPT 偏移与寄存器名。取值是本机原厂 np.ko 初始化的结果：RED 各字出自 red_init()（0xdb67c，g_pon_cputype == 1 分支）与 low_power_set(1) 写的时钟切换门限高半，QMG 四个字与 0x20088 的高半出自 tm_qmg_init()（0xdb880，输入是原厂 /etc/woe/woe_global_cfg.dat 的 SERAM 数 1、queue_mode 0、chip_id 0），SMCT 出自 smct_init()（0xd3a4）；0x20050 整字、0x20010/0x20354 的 [31:14]、0x0c038 的 [29:16] 原厂不写，取复位值。推出值与原厂现场读数（只读 devmem，captures/20261127-usbroot/vendor-np-regs.txt）36 个字逐字相同；与 SK-D840N 的缺省比有 35 个不同。 */
 	zte,red-words = <
 		0x0000007e	/* 0x20004 RED_CFG */
