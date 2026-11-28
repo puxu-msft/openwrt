@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/image.mk
 
-# 第一版只出内存启动件：未压缩的 arm64 Image（内嵌 initramfs）加单独的板级 DTB，交给能分别接收两者的加载方式（从原厂系统 kexec）；不出任何写闪存的镜像。
+# 第一版只出内存启动件：未压缩的 arm64 Image（内嵌 initramfs）加单独的板级 DTB，交给能分别接收两者的加载方式（F7615MV3 从原厂系统 kexec，F7610M 由原厂系统里的交接模块装入）；不出任何写闪存的镜像。
 define Device/Default
   PROFILES = Default $$(DEVICE_NAME)
   KERNEL_NAME := Image
