@@ -5,5 +5,5 @@ CPU_TYPE:=cortex-a53
 KERNELNAME:=Image
 
 define Target/Description
-	ZTE ZX279133 (dual Cortex-A53) based boards.
+	Sanechips (ZTE Microelectronics) ZX279133 (dual Cortex-A53) based boards.
 endef
