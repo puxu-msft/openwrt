@@ -104,7 +104,7 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 
-		cpu@0 {
+		cpu0: cpu@0 {
 			compatible = "arm,cortex-a53";
 			device_type = "cpu";
 			reg = <0x0 0x0>;
@@ -112,9 +112,10 @@
 			cpu-supply = <&cpu_regulator>;
 			operating-points-v2 = <&cpu_opp_table>;
 			enable-method = "psci";
+			#cooling-cells = <2>;
 		};
 
-		cpu@1 {
+		cpu1: cpu@1 {
 			compatible = "arm,cortex-a53";
 			device_type = "cpu";
 			reg = <0x0 0x1>;
@@ -122,12 +123,42 @@
 			cpu-supply = <&cpu_regulator>;
 			operating-points-v2 = <&cpu_opp_table>;
 			enable-method = "psci";
+			#cooling-cells = <2>;
 		};
 	};
 
 	psci {
 		compatible = "arm,psci-0.2";
 		method = "smc";
+	};
+
+	/*
+	 * 温控照原厂温控模块 cpu_ctrl.ko（原厂 rootfs1 的 /kmodule，/etc/rcS.d/S99modules 不带参数 insmod；源文件路径 zx27913x_sdk_kmodule/cpu_power/cpu_ctrl.c，芯片 SDK 里的模块，门限不分板子）的门限与轮询：
+	 * 原厂每 10 s 读一次温度（lvl0..2_scan_time 初值 10000 ms），同一级连续 3 次才动作；95 °C 一级只通知各模块（CPU 不动），110 °C 二级把 a53_mclk 切到 400 MHz（不动电压）并挂起 USB，降到 100 °C 以下（门限减 10）回到 PLL；125 °C 连续 3 次 kernel_power_off()，关不掉才 emergency_restart()。
+	 * 这里：传感器是 PVT（hwmon zx279133_pvt，补丁 452，温度由 eFuse 校准），轮询 10 s；110 °C 被动 trip、回差 10 °C，降频档位由板级 cooling-maps 定；125 °C critical trip，动作走内核的硬件保护设定，缺省关机（原厂也是先关机、关不掉才重启）。
+	 * 与原厂不同：每次读数即判、不等连续 3 次（一次读坏就可能误判）；到顶时走 orderly_poweroff（用户态 poweroff，THERMAL_EMERGENCY_POWEROFF_DELAY_MS 为 0、没有定时强关），不往 0x0021abfc 写原厂的过温标记；95 °C 一级原厂只调用各模块登记的回调、CPU 不动（oss_power_ctrl() 在加密的原厂内核里，语音模块 slc/usrline*.ko 登记语音回调，做什么未逐个核），这里没有这一级；不挂起 USB（我们的根文件系统在 U 盘上）。
+	 * 可选：/sys/kernel/reboot/hw_protection 写 reboot 或启动参数 hw_protection=reboot 把到顶的动作改成重启；thermal_zoneN/trip_point_M_temp 可改门限；thermal_zoneN/policy 写 user_space 不再自动降频（critical 照旧由温控核心处理），已经降下来的另写 cooling_deviceN/cur_state 为 0 解除；thermal_zoneN/mode 写 disabled 连到顶保护一起关。
+	 */
+	thermal-zones {
+		soc_thermal: soc-thermal {
+			polling-delay-passive = <10000>;
+			polling-delay = <10000>;
+			thermal-sensors = <&pvt>;
+
+			trips {
+				soc_passive: soc-passive {
+					temperature = <110000>;
+					hysteresis = <10000>;
+					type = "passive";
+				};
+
+				soc_critical: soc-critical {
+					temperature = <125000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+		};
 	};
 
 	gic: interrupt-controller@500000 {
