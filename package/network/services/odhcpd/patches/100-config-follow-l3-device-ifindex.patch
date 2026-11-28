@@ -1,0 +1,183 @@
+From 1d2a2dea45ac3d98df686b2907279e87e95aa22d Mon Sep 17 00:00:00 2001
+From: homeiot <homeiot@localhost>
+Date: Sun, 29 Nov 2026 01:13:46 +0800
+Subject: [PATCH] =?utf-8?q?config:=20=E4=B8=89=E5=B1=82=E8=AE=BE=E5=A4=87?=
+ =?utf-8?q?=E6=8D=A2=E4=BA=86=E4=B9=8B=E5=90=8E=E6=8C=89=E6=96=B0=E8=AE=BE?=
+ =?utf-8?q?=E5=A4=87=E9=87=8D=E5=8F=96=20ifindex?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+逻辑接口的三层设备可以在运行中换掉：如网桥开 VLAN 过滤时 lan 从 br-lan 换到 br-lan.21，关掉时换回来。netifd 先建好、拉起新设备（新设备的链路事件这时已经发完），之后才经 ubus 通知 lan 的 l3_device 变了。odhcpd 重载配置时只换了 iface->ifname，iface->ifindex 只在为 0 时才取，于是一直留着旧编号；netlink 一路按名字匹配链路事件，新名字到达之前的事件对不上，之后又没有新事件，补不回来。
+
+后果（GS2107，OpenWrt master，内核 6.18，真机实测；netifd 每切一次都把 br-lan 删掉重建，编号依次是 16→17→19→20→22）：
+- 开过滤（br-lan → br-lan.21）：br-lan 重建时，netlink 一路按同名事件接上了新的 br-lan，RA 套接字建在它上面（只在创建时做 SO_BINDTODEVICE）；之后名字换成 br-lan.21，编号仍是这个新 br-lan 的。组播成员资格与发 RA 都用 br-lan 的编号：RA 从 br-lan 不带标签发出，网桥自身只有 VID 21、没有 PVID，br_dev_xmit 的入口检查（__allowed_ingress）把它丢掉；客户端的 RS 进的是 br-lan.21，收不到。DHCPv6 套接字绑到 br-lan.21，ff02::1:2 却加在 br-lan 上。Wi-Fi 客户端拿不到 IPv6 地址。
+- 撤回（br-lan.21 → br-lan）：旧编号的设备已删，加组播组报 "setsockopt(IPV6_ADD_MEMBERSHIP): No such device"，RA 与 DHCPv6 套接字都被关掉，odhcpd 在 lan 上不再发 RA、不再应答 DHCPv6，直到重启。
+
+改法：
+- config_parse_interface：名字解析不到就 goto err，与原来的结果相同（原来紧接着的 odhcpd_get_flags 用同一个名字也会失败、走 err 释放接口，等下一次重载再建）；新接口在这里取编号。
+- odhcpd_reload：各服务的模式定下之后、reload_services 之前，按名字核对一次编号，不同就调 netlink_set_interface_ifindex。放在这里，换设备触发的处理按真实模式执行（解析配置的中途各服务的模式已被清零）。
+- netlink_set_interface_ifindex（netlink 一路换编号也改用它）：记下新编号，重算 have_link_local、作废缓存的链路本地地址，发 NETEV_IFINDEX_CHANGE（router 关掉绑在旧设备上的 RA 套接字、停掉 RA 定时器，这个套接字平时跨 reload_services 保留，随后的 reload_services 按新设备重建；带 DHCPv4 的版本里 dhcpv4 在新设备上重建套接字；dhcpv6 与 ndp 的套接字每次 reload_services 都先关再开），再取回新设备上已有的地址。
+- router：IFINDEX_CHANGE 时连 RA 定时器一起停；trigger_router_advert 在没有套接字时不发、也不再定时。否则新设备暂不 RUNNING 时（reload_services 走关闭分支，那里只在套接字还开着时才停定时器），定时器会在已关的套接字上发、报 "Failed to send … (Bad file descriptor)"，缺省路由或地址变化重新定时之后也一样。
+
+依赖 099（上游 3780470 “dhcpv6-ia: ignore address changes while the interface is down”），要一起打：换编号放在模式定下之后，dhcpv6 已是 SERVER，取回新设备地址触发的 NETEV_ADDR6LIST_CHANGE 不再被 dhcpv6_netevent_cb 提前挡掉；旧设备不 RUNNING（DHCPv6 租约表已被清空）时换到新设备，handle_addrlist_change 会把空表的表头当成边界租约写，正是 3780470 修的那次越界写。只打本补丁、不打 099 时，netns 的 NX 用例里探针打出 “empty ia_assignments”，带上 099 就没有。
+
+上游草稿 PR #459（编号与模式不变就保留套接字）如果合入，本补丁是它的前提：编号停在旧设备上时，“编号没变”会让 DHCPv6 套接字一直留在旧设备上。
+
+修法类别：长远可用方案；根因在上游 odhcpd，已确定（真机 A/B 对照、netns 复现与变异）；范围通用；验证到真机与 netns：上一版（只在 config_parse_interface 里换编号）在 GS2107 上开、撤回两个方向通过；本版（099 加本补丁）在 netns（主机内核 7.0、主机版不带 ubus，名字来自 uci，ASan 加 UBSan）里 F、R、FI、N、N2、FS、FSR、NX 八例都通过，没有 sanitizer 报告。变异对照：换编号放回 config_parse_interface 时，FS 的新设备上没有 PD 路由、FSR 收不到 Reconfigure；去掉“没有套接字不发”的守卫时，N2 出 5 行 EBADF；不带 099 时 NX 的探针打出空租约表。真机复验随 GS2107 镜像构建做。
+
+边界与升级条件：
+- 中继与 NDP 代理模式：/128 路由与代理邻居条目留在旧编号上（ndp.c:325/330/437/451）；中继在途的那一次交换会丢（dhcpv6.c:912/1052），客户端重试即可。GS2107 的 dhcp 配置没有用到（lan 的 ra、dhcpv6 都是 server，ndp 未设，没有 master 接口）。
+- PD：GS2107 的配置会给下游分发 PD（dhcpv6 server、lan 上 /60、dhcpv6_pd 缺省开）。换设备时 netifd 先撤掉旧设备上的地址或删掉旧设备，odhcpd 原有的地址变化处理已先把 PD 租约释放（与 lan 重启相同），轮不到换编号这一步；下游客户端在 RENEW/REBIND 时拿到 NoBinding 后重新申请。租约活到换编号时（旧设备的地址没撤），换编号带来的地址变化会把 PD 路由装到新设备上（同一前缀、同一 metric 以 NLM_F_REPLACE 顶替旧设备上的那条），接受 Reconfigure 的客户端会收到 Reconfigure（netns FS、FSR）。旧设备还在时，释放租约不删旧设备上的 PD 路由（apply_lease(false) 按当前地址表算前缀，旧前缀已经不在；ra_flags 含 managed 时 handle_addrlist_change 也跳过旧地址的删除），留下陈旧路由；GS2107 上旧 br-lan 每次都被删掉重建，路由随设备一起删。要让 PD 租约跨换设备保留，得改上游“接口停运或前缀消失即释放租约”的做法。
+- 共用同一设备的第二个接口，在 netlink 一路收不到 ADDR6LIST_CHANGE（netlink.c:219，上游原有写法）。
+- 旧设备上不补发 router lifetime 为 0 的告别 RA：GS2107 两个方向的旧设备要么已删除，要么在开了过滤的网桥上发不出不带标签的帧，补发也到不了客户端；只有接口在两个不同二层之间搬、旧二层上还留有客户端时才有用，做法是换编号之前先按旧编号发一次。
+- netlink 一路换了编号之后，各服务要等新编号的下一个链路事件才重建（上游原有写法；设备新建之后总会跟着 UP、RUNNING 事件）。
+升级条件：GS2107 或别的设备启用 odhcpd 的 relay、NDP 代理，或者要求下游 PD 跨换设备保留，或者接口要在不同二层之间搬时，补齐对应的处理。
+---
+ src/config.c  | 19 +++++++++++++++++--
+ src/netlink.c | 26 ++++++++++++++++++++------
+ src/odhcpd.h  |  1 +
+ src/router.c  | 11 ++++++++++-
+ 4 files changed, 48 insertions(+), 9 deletions(-)
+
+diff --git a/src/config.c b/src/config.c
+index ddbea1f..003cb40 100644
+--- a/src/config.c
++++ b/src/config.c
+@@ -1161,10 +1161,15 @@ int config_parse_interface(void *data, size_t len, const char *name, bool overwr
+ 		if (!iface->ifname)
+ 			goto err;
+ 
+-		if (!iface->ifindex &&
+-			(iface->ifindex = if_nametoindex(iface->ifname)) <= 0)
++		/* 已有接口换了三层设备时，编号到 odhcpd_reload 里各服务的模式定下之后再切，见那里的注释 */
++		unsigned int ifindex = if_nametoindex(iface->ifname);
++
++		if (!ifindex)
+ 			goto err;
+ 
++		if (!iface->ifindex)
++			iface->ifindex = ifindex;
++
+ 		if ((iface->ifflags = odhcpd_get_flags(iface)) < 0)
+ 			goto err;
+ 	}
+@@ -2193,6 +2198,8 @@ void odhcpd_reload(void)
+ 
+ 	avl_for_each_element_safe(&interfaces, i, avl, tmp) {
+ 		if (i->inuse) {
++			unsigned int ifindex;
++
+ 			/* Resolve hybrid mode */
+ 			if (i->dhcpv6 == MODE_HYBRID)
+ 				i->dhcpv6 = (master && master->dhcpv6 == MODE_RELAY) ?
+@@ -2206,6 +2213,14 @@ void odhcpd_reload(void)
+ 				i->ndp = (master && master->ndp == MODE_RELAY) ?
+ 						MODE_RELAY : MODE_DISABLED;
+ 
++			/*
++			 * 逻辑接口的三层设备会在运行中换掉（如网桥开 VLAN 过滤时 lan 从 br-lan 换到 br-lan.21，关掉时换回来）。netifd 先建好、拉起新设备，之后才经 ubus 通知新名字；新设备的链路事件早已发完，netlink 一路按名字对不上、补不回来，所以每次重载都按名字核对一次编号。
++			 * 切换放在各服务的模式定下之后、reload_services 之前：换设备触发的处理（关旧套接字、按新设备的地址更新）按真实模式执行，之后各服务在新设备上重建。
++			 */
++			ifindex = if_nametoindex(i->ifname);
++			if (ifindex && (int)ifindex != i->ifindex)
++				netlink_set_interface_ifindex(i, ifindex);
++
+ 			reload_services(i);
+ 		} else
+ 			close_interface(i);
+diff --git a/src/netlink.c b/src/netlink.c
+index e8918ac..9102147 100644
+--- a/src/netlink.c
++++ b/src/netlink.c
+@@ -248,16 +248,32 @@ static void refresh_iface_addr6(int ifindex)
+ 	free(oaddrs6);
+ }
+ 
++/*
++ * 接口换到了另一个内核设备上：记下新编号与新设备上有没有链路本地地址，作废缓存的链路本地地址；发 NETEV_IFINDEX_CHANGE（router 关掉绑在旧设备上的 RA 套接字、停掉 RA 定时器，这个套接字平时跨 reload_services 保留；带 DHCPv4 的版本里 dhcpv4 在新设备上重建套接字；dhcpv6 与 ndp 的套接字每次 reload_services 都先关再开，不靠这个事件）；最后取回新设备上已有的地址（这些地址的 netlink 事件可能在接口认得新编号之前就来过）。
++ * RA 套接字在随后的 reload_services 里按新设备重建（新设备暂不 RUNNING 时等它的链路事件）。
++ */
++void netlink_set_interface_ifindex(struct interface *iface, int ifindex)
++{
++	struct netevent_handler_info event_info;
++
++	memset(&event_info, 0, sizeof(event_info));
++	event_info.iface = iface;
++	iface->ifindex = ifindex;
++	iface->have_link_local = netlink_has_linklocal(ifindex);
++	iface->cached_linklocal_valid = false;
++	call_netevent_handler_list(NETEV_IFINDEX_CHANGE, &event_info);
++
++	refresh_iface_addr6(ifindex);
++	refresh_iface_addr4(ifindex);
++}
++
+ static int handle_rtm_link(struct nlmsghdr *hdr)
+ {
+ 	struct ifinfomsg *ifi = nlmsg_data(hdr);
+ 	struct nlattr *nla[__IFLA_MAX];
+ 	struct interface *iface;
+-	struct netevent_handler_info event_info;
+ 	const char *ifname;
+ 
+-	memset(&event_info, 0, sizeof(event_info));
+-
+ 	if (!nlmsg_valid_hdr(hdr, sizeof(*ifi)) || ifi->ifi_family != AF_UNSPEC)
+ 		return NL_SKIP;
+ 
+@@ -290,9 +306,7 @@ static int handle_rtm_link(struct nlmsghdr *hdr)
+ 			continue;
+ 		}
+ 
+-		iface->ifindex = ifi->ifi_index;
+-		event_info.iface = iface;
+-		call_netevent_handler_list(NETEV_IFINDEX_CHANGE, &event_info);
++		netlink_set_interface_ifindex(iface, ifi->ifi_index);
+ 	}
+ 
+ 	return NL_OK;
+diff --git a/src/odhcpd.h b/src/odhcpd.h
+index b4e3666..ffd0b0f 100644
+--- a/src/odhcpd.h
++++ b/src/odhcpd.h
+@@ -628,6 +628,7 @@ ssize_t netlink_get_interface_addrs(const int ifindex, bool v6,
+ 				    struct odhcpd_ipaddr **oaddrs);
+ ssize_t netlink_get_interface_linklocal(int ifindex, struct odhcpd_ipaddr **oaddrs);
+ bool netlink_has_linklocal(int ifindex);
++void netlink_set_interface_ifindex(struct interface *iface, int ifindex);
+ int netlink_get_interface_proxy_neigh(int ifindex, const struct in6_addr *addr);
+ int netlink_setup_route(const struct in6_addr *addr, const int prefixlen,
+ 			const int ifindex, const struct in6_addr *gw,
+diff --git a/src/router.c b/src/router.c
+index 033e79d..ddfb22e 100644
+--- a/src/router.c
++++ b/src/router.c
+@@ -242,6 +242,9 @@ static void router_netevent_cb(unsigned long event, struct netevent_handler_info
+ 	case NETEV_IFINDEX_CHANGE:
+ 		iface = info->iface;
+ 		if (iface && iface->router_event.uloop.fd >= 0) {
++			/* 连 RA 定时器一起停：新设备暂不 RUNNING 时 reload_services 走关闭分支，那里只在套接字还开着时才停定时器 */
++			uloop_timeout_cancel(&iface->timer_rs);
++
+ 			if (iface->router_event.uloop.registered)
+ 				uloop_fd_delete(&iface->router_event.uloop);
+ 
+@@ -1116,7 +1119,13 @@ out:
+ static void trigger_router_advert(struct uloop_timeout *event)
+ {
+ 	struct interface *iface = container_of(event, struct interface, timer_rs);
+-	int msecs = send_router_advert(iface, NULL);
++	int msecs;
++
++	/* 没有套接字（换了设备、新设备上还没建起来）：不发，也不再定时；默认路由或地址变化重新定时时同样在这里止住，套接字重建时会重新定时 */
++	if (iface->router_event.uloop.fd < 0)
++		return;
++
++	msecs = send_router_advert(iface, NULL);
+ 
+ 	/* Rearm timer if not shut down */
+ 	if (event->cb)
+-- 
+2.56.1
+
