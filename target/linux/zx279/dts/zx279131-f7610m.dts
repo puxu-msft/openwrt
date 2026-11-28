@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * 中兴 ZXHN F7610M（中国移动定制光猫，SoC 中兴微 ZX279131）。板级事实取自本机原厂设备树与运行期只读预检：
+ * vendor-dts = 设备的 build/vendor-kernel/fdt-131G.dts；预检 = captures/20261129-kexec-preflight/run-20261129-001552/（iomem.txt、mtd.txt、cmdline.txt）；
+ * dmesg = captures/20261127-bootrom-probe/dmesg.txt。
+ * 第一版：由原厂系统里的交接模块装进内存后跳入（设备 docs/04），只开串口与 SPI NAND（严格只读，见 &spifc）；
+ * 不放看门狗节点、不编看门狗驱动，让原厂 16 s 的看门狗到时复位回原厂系统（docs/04 §6 第 2 条）。
+ * 以太网与交换、PCIe 与 Wi-Fi、USB、PON 不在第一版范围。
+ */
+/dts-v1/;
+
+#include "zx279131.dtsi"
+
+/ {
+	model = "ZTE ZXHN F7610M";
+	compatible = "zte,f7610m", "zte,zx279131";
+
+	aliases {
+		serial0 = &uart0;
+	};
+
+	chosen {
+		/* earlycon 用中兴寄存器布局的 zteuart（补丁 220/620）；原厂内核自己用 earlyprintk=pl011,0x10d0d000（vendor-dts:390），它的 pl011_printch 写的也是中兴布局的偏移 */
+		bootargs = "console=ttyAMA0,115200 earlycon=zteuart,mmio32,0x10d0d000";
+		stdout-path = "serial0:115200n8";
+	};
+
+	/*
+	 * DDR 512 MiB 在 [0x80000000, 0xa0000000)（预检 iomem.txt 的 System RAM），第一版只给 [0x80000000, 0x94000000)（320 MiB，内嵌 initramfs 与用户态够用）：
+	 * 原厂运行期 [0x94000000, 0x98000000) 整 64 MiB 没有空闲页、[0x9c000000, 0xa0000000) 也全忙（原厂 NP/PON/Wi-Fi 的 DMA 区、swiotlb 与 memblock 保留，docs/review-261129-1-kexec-handoff.md 的 B-4 附图，2026-11-29 实测），
+	 * 原厂内核开机时还自己保留顶端 [0x9d200000, 0xa0000000) 的 46 MiB 与 bbx [0x9d000000, 0x9d0f4000)（dmesg 第 12–15 行；预检确认 iomem 里看不见、只进 memblock）；
+	 * 交接后原厂驱动留在这些地方的 DMA 可能还在写，U-Boot 常驻的 PSCI（第二个核靠它起来）也在顶端的嫌疑最大。
+	 * 上限是临时值（docs/04 §8 第 2 条），放宽的条件：交接时原厂的 DMA 已经静默被实测证明、U-Boot 的常驻位置取证之后；之前不放宽。
+	 */
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x0 0x14000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/*
+		 * 崩溃现场与起机记录（pstore/ramoops，1 MiB）：oops、panic 与锁死检测触发的 panic 写进前 512 KiB 的 4 条记录 [0x84400000, 0x84480000)，控制台输出写进其后 448 KiB [0x84480000, 0x844f0000)，
+		 * 用户态经 /dev/pmsg0 写的起机记录（L4 的判据，docs/05 §4；本内核不开 /dev/mem，记录走 pstore 的 pmsg）写进最后 64 KiB [0x844f0000, 0x84500000)（fs/pstore/ram.c 按 dmesg、console、pmsg 的次序排）；
+		 * 被看门狗复位回原厂系统后，在原厂 telnet 里经 devmem 只读读出（docs/04 §5）。
+		 * 选址 0x84400000 的依据（推理，未上机实测）：原厂这一侧，U-Boot 把内核解到 0x80080000（映像到 0x80cf2000，预检 iomem）、设备树放 0x83ffb000（/memreserve/ 0x3000），
+		 * FIT 读进 0x88000000 再 bootm（原厂 U-Boot 的 bootcmd，build/vendor-kernel/u-boot.bin 里的字符串），这三处都不经过 [0x84400000, 0x84500000)；
+		 * 原厂内核的 memblock 从顶往下分、页分配器先给高地址，这一段在原厂开机后最晚被用到（与 F7615MV3 选 0x84400000 同一推理）。
+		 * 待上机核对：热复位后是否原样保留、原厂开机后多久被覆盖；交接模块放段时按 reserved-memory 排除它（docs/04 §4.2）。
+		 */
+		ramoops@84400000 {
+			compatible = "ramoops";
+			reg = <0x0 0x84400000 0x0 0x100000>;
+			record-size = <0x20000>;
+			console-size = <0x70000>;
+			pmsg-size = <0x10000>;
+			ecc-size = <16>;
+		};
+
+		/*
+		 * 交接记录区（16 KiB，docs/04 §6）：交接模块跳转前写“交接现场”（各段落点、哈希、入口），本系统起来后的 /init 写起机记录，
+		 * 复位回原厂后与 ramoops 一起经 devmem 读回。紧挨 ramoops 之后，选址依据同上；no-map，本内核不碰它的内容。
+		 */
+		handoff-record@84500000 {
+			reg = <0x0 0x84500000 0x0 0x4000>;
+			no-map;
+		};
+	};
+};
+
+&uart0 {
+	status = "okay";
+};
+
+/*
+ * SPI NAND 严格只读。整片 NAND 是本机唯一的启动入口（u-boot、bootrom 与 parameter tags 一类是启动相关存储，刷写红线），写坏只能上编程器，所以“不写”在内核里分三层强制，不靠上层自觉：
+ *   - 控制器 zte,read-only（补丁 440）：只放行读指令（9Fh、0Fh、13h、各种 READ FROM CACHE、FFh），任何带数据输出段的操作、写使能、编程、擦除、SET FEATURE 都在送上总线之前被拒；放行与被拒的按操作码计数（debugfs zx279133-sfc/opcodes，驱动侧记录）；
+ *   - 闪存 read-only（补丁 441，芯片的钩子在补丁 590）：spinand 核心的写特性寄存器、写使能、写页、擦块入口一律 -EROFS，MTD 主设备不可写，只登记下面的分区、不登记整片主设备；探测时芯片须 OTP 关、ECC 开、不忙、写使能锁存位为 0，不满足就不起（原厂内核交接时留下的是 B0h = 0x18，补丁 590 的说明）；
+ *   - 每个分区 read-only：MTD 核心的写、擦、标坏块、panic 写都先查 MTD_WRITEABLE。
+ * 内核配置另把 mtdblock、JFFS2、按名字把分区当根设备与 rootfs 拆分都关了（target 的 config-6.18），UBI 也不开，没有能把这些分区挂成可写文件系统的路径；原厂有个分区就叫 rootfs，不关拆分的话 OpenWrt 内核会去拆它。
+ */
+&spifc {
+	zte,read-only;
+	status = "okay";
+
+	/*
+	 * HYF2GQ4UAACAE（dmesg 第 193–198 行：maf 0xc9、dev 0x52，256 MiB，页 2048、擦除块 128 KiB），驱动见补丁 590。
+	 * 收发都按单线：原厂设备树没有给 SPIFC 配四线的引脚复用，第一版不开双线、四线；单线时 QE 要的是 0，与原厂留下的一致，严格只读下也不用写。
+	 * spi-max-frequency 只作速率的声明：ZX279131 的 SPIFC 驱动不改时钟（补丁 580），实际速率是引导程序设好的。
+	 */
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		read-only;
+		spi-max-frequency = <50000000>;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <1>;
+
+		/*
+		 * 分区照原厂运行期的 /proc/mtd 与 /sys/class/mtd/mtdN/offset（预检 mtd.txt，偏移见设备 device.yaml 的 boot.mtd），名字与次序都照原厂，
+		 * 所以 mtd0–mtd13 的编号与原厂系统一致（原厂的 mtd0 "whole flash" 是整片）；rootfs 是 kernel2 槽里去掉头 128 KiB 的视图，bootrom 是整片头 128 KiB 的视图。
+		 * 每个分区都写 read-only（严格只读的第三层，见 &spifc 前的说明）。
+		 */
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "whole flash";
+				reg = <0x0 0x10000000>;
+				read-only;
+			};
+
+			partition@20000 {
+				label = "u-boot";
+				reg = <0x20000 0xe0000>;
+				read-only;
+			};
+
+			partition@100000 {
+				label = "others";
+				reg = <0x100000 0x80000>;
+				read-only;
+			};
+
+			partition@180000 {
+				label = "parameter tags";
+				reg = <0x180000 0x100000>;
+				read-only;
+			};
+
+			partition@280000 {
+				label = "wlan";
+				reg = <0x280000 0x100000>;
+				read-only;
+			};
+
+			partition@380000 {
+				label = "usercfg";
+				reg = <0x380000 0x200000>;
+				read-only;
+			};
+
+			partition@580000 {
+				label = "middle";
+				reg = <0x580000 0x100000>;
+				read-only;
+			};
+
+			partition@680000 {
+				label = "kernel1";
+				reg = <0x680000 0x2300000>;
+				read-only;
+			};
+
+			partition@2980000 {
+				label = "kernel2";
+				reg = <0x2980000 0x2300000>;
+				read-only;
+			};
+
+			partition@4c80000 {
+				label = "osgi1";
+				reg = <0x4c80000 0x3900000>;
+				read-only;
+			};
+
+			partition@8580000 {
+				label = "osgi2";
+				reg = <0x8580000 0x3900000>;
+				read-only;
+			};
+
+			partition@be80000 {
+				label = "plugin_data";
+				reg = <0xbe80000 0x4180000>;
+				read-only;
+			};
+
+			partition@29a0000 {
+				label = "rootfs";
+				reg = <0x29a0000 0x22e0000>;
+				read-only;
+			};
+
+			bootrom@0 {
+				label = "bootrom";
+				reg = <0x0 0x20000>;
+				read-only;
+			};
+		};
+	};
+};
