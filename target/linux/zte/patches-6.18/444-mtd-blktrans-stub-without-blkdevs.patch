@@ -1,0 +1,22 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] mtd: blktrans: 没有块转换层时 register_mtd_blktrans_devs() 为空
+
+OpenWrt 的 target/linux/generic/hack-6.18/402-mtd-blktrans-call-add-disks-after-mtd-device.patch 在 mtd_device_parse_register() 末尾无条件调 register_mtd_blktrans_devs()，而它定义在 mtd_blkdevs.c，只在 CONFIG_MTD_BLKDEVS（mtdblock、FTL 各族任一）开着时才编进内核。F7615MV3 的板载 SPI-NAND 严格只读，内核配置把 mtdblock 与各块转换层都关了，链接时报 undefined reference。这里在头文件里给关着时一个空的内联，没有块转换层就没有可登记的设备。
+
+类别：长远可用方案（修的是 OpenWrt hack 补丁对配置的假设；放在中兴微 ZX279133 的 OpenWrt target `zte` 的补丁里，不改 generic，升级 OpenWrt 时若 402 改掉了这处要随之撤）。
+
+--- a/include/linux/mtd/blktrans.h
++++ b/include/linux/mtd/blktrans.h
+@@ -76,7 +76,12 @@ extern int deregister_mtd_blktrans(struct mtd_blktrans_ops *tr);
+ extern int add_mtd_blktrans_dev(struct mtd_blktrans_dev *dev);
+ extern int del_mtd_blktrans_dev(struct mtd_blktrans_dev *dev);
+ extern int mtd_blktrans_cease_background(struct mtd_blktrans_dev *dev);
++#if IS_ENABLED(CONFIG_MTD_BLKDEVS)
+ extern void register_mtd_blktrans_devs(void);
++#else
++/* OpenWrt 的 hack 402 在 mtdcore 里无条件调它；没有块转换层（mtdblock、FTL 都关）时没有可登记的 */
++static inline void register_mtd_blktrans_devs(void) {}
++#endif
+ 
+ /**
+  * module_mtd_blktrans() - Helper macro for registering a mtd blktrans driver

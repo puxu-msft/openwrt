@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
 /*
  * 中兴 ZXHN F7615MV3（中国移动定制光猫，SoC 中兴微 ZX279133）。板级事实取自本机原厂运行时设备树（/sys/firmware/fdt，2026-11-26 只读取证）。
- * 从原厂系统 kexec 进来、只在内存里跑：开串口、USB、看门狗、GPIO 与 LAN 网口（NPPT + 内建 9132 交换），板载闪存不碰。
+ * 从原厂系统 kexec 进来、只在内存里跑：开串口、USB、看门狗、GPIO 与 LAN 网口（NPPT + 内建 9132 交换）；板载 SPI-NAND 严格只读，只为读原厂的 MAC 地址。
  * 行号引用：runtime-dts = captures/20261126-runtime-facts/f7615mv3-runtime.dts；facts = captures/20261126-usb-busybox/F7615MV3-facts.txt（原厂 5.4.196 的启动日志与运行期读数，原件只留磁盘，grep 要加 -a）。
  */
 /dts-v1/;
@@ -116,13 +116,127 @@
 	status = "okay";
 };
 
-/* SPI-NAND 控制器与闪存节点都保持关闭：U 盘测试期不碰板载闪存。dtsi 里的分区表是 SR1010 的，与本机实测分区无关，删掉免得误用；以后启用时按本机 /proc/mtd 实测的分区另写。 */
+/*
+ * SPI-NAND（SkyHigh S35ML02G300，256 MiB）严格只读：只为从 parameter tags 分区读原厂的 MAC 地址（下面 NPPT 的 nvmem-cells）。整片 NAND 是本机唯一的启动入口，mtd1 是原厂 U-Boot（刷写红线），写坏只能上编程器，所以“不写”在内核里分三层强制，不靠上层自觉：
+ *   - 控制器 zte,read-only（补丁 440）：只放行读指令（9Fh、0Fh、13h、各种 READ FROM CACHE、FFh），任何带数据输出段的操作、写使能、编程、擦除、SET FEATURE 都在送上总线之前被拒；放行与被拒的按操作码计数（debugfs zx279133-sfc/opcodes，驱动侧记录）；
+ *   - 闪存 read-only（补丁 441、442）：spinand 核心的写特性寄存器、写使能、写页、擦块入口一律 -EROFS，MTD 主设备不可写，只登记下面的分区、不登记整片主设备；探测时芯片须 OTP 关、ECC 开、不忙、写使能锁存位为 0，不满足就不起；
+ *   - 每个分区 read-only：MTD 核心的写、擦、标坏块、panic 写都先查 MTD_WRITEABLE。
+ * 内核配置另把 mtdblock、JFFS2、UBI、按名字把分区当根设备与 rootfs 拆分都关了（target 的 config-6.18），没有能把这些分区挂成可写文件系统的路径。
+ * 总线照原厂运行时设备树的 spi-flash@0 单线收发（runtime-dts:1370–1372）；SPI 时钟沿用原厂设好的，驱动不设（补丁 440，分频位见 docs/TASKS.md 的待核项①）。
+ * 分区照本机原厂 /proc/mtd 与 /sys/class/mtd/mtdN/offset 的实测（captures/20261126-nand-oob/session-ecc.log:56–69、README 的分区表），次序与原厂相同，mtdN 的编号一一对应；整片、rootfs1/2 与别的分区重叠，同原厂。dtsi 里 SR1010 的分区表删掉。
+ */
 &spifc {
-	status = "disabled";
+	zte,read-only;
+	status = "okay";
 
 	flash@0 {
-		status = "disabled";
+		read-only;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <1>;
 		/delete-node/ partitions;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			/* 与 dtsi 里删掉的 SR1010 分区同名的节点，dtc 会放回原位；整片用 partition@0 才排在最前（mtd0） */
+			partition@0 {
+				label = "whole flash";
+				reg = <0x0 0x10000000>;
+				read-only;
+			};
+
+			u-boot@0 {
+				label = "u-boot";
+				reg = <0x0 0x300000>;
+				read-only;
+			};
+
+			partition@300000 {
+				label = "others";
+				reg = <0x300000 0x200000>;
+				read-only;
+			};
+
+			/* 原厂挂在 /tagparam 的 JFFS2；文件 paramtag 是 TAGH0201 表，标签 0x0100..0x0107 是 8 个 MAC（80:88:00:c0:73:22..29，原厂归档 nand/parameter_tags 解出）。LOID 与注册数据也在这里（红线）。 */
+			partition@500000 {
+				label = "parameter tags";
+				reg = <0x500000 0x200000>;
+				read-only;
+
+				nvmem-layout {
+					compatible = "zte,paramtag-jffs2";
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					/* LAN 侧用第一个 MAC（facts:2688 的 `set dmac [0]`） */
+					macaddr_paramtag_100: mac-address@100 {
+						reg = <0x100>;
+					};
+				};
+			};
+
+			partition@700000 {
+				label = "wlan";
+				reg = <0x700000 0x200000>;
+				read-only;
+			};
+
+			partition@900000 {
+				label = "usercfg";
+				reg = <0x900000 0x800000>;
+				read-only;
+			};
+
+			partition@1100000 {
+				label = "middle";
+				reg = <0x1100000 0x600000>;
+				read-only;
+			};
+
+			partition@1700000 {
+				label = "kernel1";
+				reg = <0x1700000 0x2800000>;
+				read-only;
+			};
+
+			partition@3f00000 {
+				label = "kernel2";
+				reg = <0x3f00000 0x2800000>;
+				read-only;
+			};
+
+			partition@6700000 {
+				label = "osgi1";
+				reg = <0x6700000 0x3200000>;
+				read-only;
+			};
+
+			partition@9900000 {
+				label = "osgi2";
+				reg = <0x9900000 0x3200000>;
+				read-only;
+			};
+
+			partition@cb00000 {
+				label = "plugin_data";
+				reg = <0xcb00000 0x3500000>;
+				read-only;
+			};
+
+			partition@1c40000 {
+				label = "rootfs1";
+				reg = <0x1c40000 0x22c0000>;
+				read-only;
+			};
+
+			rootfs2@3f00000 {
+				label = "rootfs2";
+				reg = <0x3f00000 0x2800000>;
+				read-only;
+			};
+		};
 	};
 };
 
@@ -164,10 +278,12 @@
 	memory-region = <&bmu_reserved>, <&se_hash_reserved>, <&idm_reserved>;
 	memory-region-names = "bmu", "se-hash", "idm";
 	/*
-	 * MAC 地址（临时规避，见 docs/TASKS.md「临时规避：LAN MAC 写死在设备树」）：原厂的 8 个 MAC 在 parameter tags 分区（mtd3，JFFS2）里的文件 paramtag 中，TAGH0201 格式、tag 0x0100..0x0107 各 6 字节，依次是 80:88:00:c0:73:22..29，LAN 侧用第一个（facts:2688 的 `set dmac [0]`）；本内核不开 SPI-NAND，读不到，先写一个本地管理地址：原厂第一个 MAC 的首字节置 U/L 位（0x80 → 0x82）。
+	 * MAC 地址：原厂的第一个 MAC（标签 0x0100，80:88:00:c0:73:22），由补丁 443 的 nvmem 布局从 parameter tags 分区的 paramtag 文件解出；读不出时驱动不起、不回落到随机地址（布局的报错说明了原因）。
+	 * 要用固定地址时在这里写 mac-address 或 local-mac-address，它们优先于 nvmem-cells（of_get_mac_address() 的次序）。
 	 * NPPT 把这个地址写进 9132 的 SPA 作 CPU 收帧的目的 MAC（zx279133-np.c 的 zx279133_program_spa_cpu_mac）；conduit 注册时复制 NPPT 的地址（zx279133-netdev.c 的 eth_hw_addr_set(ndev, eth->ndev->dev_addr)，conduit 节点只在有 nvmem-cells 时才自己读），DSA 口与 br-lan 建立时再沿用 conduit 的。
 	 */
-	local-mac-address = [82 88 00 c0 73 22];
+	nvmem-cells = <&macaddr_paramtag_100>;
+	nvmem-cell-names = "mac-address";
 	/*
 	 * 9132 的内部 GE PHY 在 MDIO0 的 0x0a..0x0d（原厂运行时设备树两个 MDIO 节点的 uni-phy，runtime-dts:1291、1302；实机读到 ID 84b9:5032）。
 	 * 外置 2.5G PHY（RTL8226 一族）也在 MDIO0、地址 1，与 SK-D840N（MDIO1、地址 5）不同：

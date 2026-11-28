@@ -1,0 +1,638 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] nvmem: layouts: 加中兴参数标签（JFFS2 里的 TAGH0201 文件）布局
+
+中兴光猫把 8 个 MAC 地址等出厂值放在一个 JFFS2 分区根目录下的文件里（F7615MV3：mtd3 "parameter tags" 的 paramtag，原厂挂在 /tagparam），文件内容是 TAGH0201 表，值在 JFFS2 数据节点里经 zlib 压缩，分区里没有原样的字节可让 nvmem 单元直接指过去。这个布局在探测时一次读完分区（逐页读，读不出的页按擦除态处理、由 CRC 排除），按 JFFS2 的语义还原文件（根目录里最新的目录项、从最新一次截成空起按版本重放数据节点，头、节点、数据三层 CRC 都核），再核整张表（魔数、IEEE CRC32、记录逐条走到恰好结尾、标签唯一），把子节点 reg 点名的标签导出为只读单元；单元的读后处理交出解出的值。
+
+F7615MV3 的 NPPT 节点经 nvmem-cells 取 mac-address@100（标签 0x0100，80:88:00:c0:73:22），conduit 与 DSA 口在建立时沿用，替掉设备树里写死的本地管理地址（组补丁 0108 的临时规避，zte-f7615mv3 的 docs/TASKS.md）。读不出、表不对时布局报错并说明可改用 mac-address/local-mac-address 属性给固定地址，消费者一直推迟，不回落到随机地址。
+
+TAGH0201 的格式按本机原厂分区的字节推断（原厂归档 backup/stock/zte-f7615mv3-stock.zst 的节点 nand/parameter_tags），没有与原厂解析代码核对：两个长度字（槽长、值长）在本机全部相等，哪个决定步长、哪个是值长是推断；偏移 8 的字（本机为 1）不解释。
+
+类别：长远可用方案。根因（读不到原厂 MAC）在正确的层次修了；边界：TAGH0201 格式未与原厂代码核对；读全分区（2 MiB）的耗时记在探测日志里。缺省之外的用法：消费者节点写 mac-address 或 local-mac-address 时优先于 nvmem 单元（of_get_mac_address() 的次序），用来给固定地址；没有部署时切换的开关（要改设备树重建），所以不标最佳方案。
+
+验证层级：主机侧测试——解析部分（zte-paramtag.h）在主机上编译，拿原厂归档解出的分区跑通（8 个标签依次 80:88:00:c0:73:22..29，还原出的文件与独立的 Python 实现逐字节相同），另有坏数据节点、节点 CRC 坏、删除的文件、全擦除、截断、魔数错、CRC 错、记录越界、伪造长度、重复标签各一例，ASan/UBSan 下全过；内核编译（W=1 无告警）。上机见 zte-f7615mv3 的 docs/07。
+
+--- a/Documentation/devicetree/bindings/nvmem/layouts/nvmem-layout.yaml
++++ b/Documentation/devicetree/bindings/nvmem/layouts/nvmem-layout.yaml
+@@ -22,6 +22,7 @@ oneOf:
+   - $ref: kontron,sl28-vpd.yaml
+   - $ref: onie,tlv-layout.yaml
+   - $ref: u-boot,env.yaml
++  - $ref: zte,paramtag-jffs2.yaml
+ 
+ properties:
+   compatible: true
+--- /dev/null
++++ b/Documentation/devicetree/bindings/nvmem/layouts/zte,paramtag-jffs2.yaml
+@@ -0,0 +1,65 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/nvmem/layouts/zte,paramtag-jffs2.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: ZTE parameter tags (TAGH0201 file in JFFS2)
++
++maintainers:
++  - xp <a.xp@live.com>
++
++description: |
++  中兴光猫（如 ZXHN F7615MV3）把出厂值放在 JFFS2 分区根目录下的一个文件里（本机叫 paramtag），文件内容是一张 TAGH0201 表：8 字节魔数 "TAGH0201"、一个 le32、对偏移 16 起 len 字节的 IEEE CRC32、le32 len，之后是一条条“le16 标签、le16 槽长、le16 值长、值”的记录，每条补齐到 4 字节。标签 0x0100..0x0107 是 8 个 MAC 地址。
++  布局只读：读整个分区、不挂载就还原出文件，核对 JFFS2 各节点的 CRC 与整张表的 CRC，再按子节点的 reg 导出对应标签的值。
++
++select: false
++
++properties:
++  compatible:
++    const: zte,paramtag-jffs2
++
++  zte,file-name:
++    description: JFFS2 根目录里表文件的名字，缺省 "paramtag"。
++    $ref: /schemas/types.yaml#/definitions/string
++
++  "#address-cells":
++    const: 1
++
++  "#size-cells":
++    const: 0
++
++patternProperties:
++  "@[0-9a-f]+$":
++    type: object
++    description: 导出一个标签的值；reg 是标签号，单元的长度是该标签的值长。
++    properties:
++      reg:
++        maxItems: 1
++        maximum: 0xffff
++    required:
++      - reg
++    additionalProperties: false
++
++required:
++  - compatible
++
++additionalProperties: false
++
++examples:
++  - |
++    partition@500000 {
++        label = "parameter tags";
++        reg = <0x500000 0x200000>;
++        read-only;
++
++        nvmem-layout {
++            compatible = "zte,paramtag-jffs2";
++            #address-cells = <1>;
++            #size-cells = <0>;
++
++            mac-address@100 {
++                reg = <0x100>;
++            };
++        };
++    };
+--- a/drivers/nvmem/layouts/Kconfig
++++ b/drivers/nvmem/layouts/Kconfig
+@@ -37,6 +37,15 @@ config NVMEM_LAYOUT_U_BOOT_ENV
+ 
+ 	  If unsure, say N.
+ 
++config NVMEM_LAYOUT_ZTE_PARAMTAG
++	tristate "ZTE parameter tags (TAGH0201 file in JFFS2) layout"
++	select CRC32
++	select ZLIB_INFLATE
++	help
++	  中兴光猫（如 ZXHN F7615MV3）把 MAC 地址等出厂值放在 JFFS2 分区里一个 TAGH0201 格式的文件中。这个布局只读整个分区、不挂载就把该文件还原出来，按设备树点名的标签导出只读的 NVMEM 单元。
++
++	  If unsure, say N.
++
+ config NVMEM_LAYOUT_ASCII_ENV
+ 	tristate "ASCII environment variables layout"
+ 	help
+--- a/drivers/nvmem/layouts/Makefile
++++ b/drivers/nvmem/layouts/Makefile
+@@ -8,3 +8,4 @@ obj-$(CONFIG_NVMEM_LAYOUT_SL28_VPD) += sl28vpd.o
+ obj-$(CONFIG_NVMEM_LAYOUT_ONIE_TLV) += onie-tlv.o
+ obj-$(CONFIG_NVMEM_LAYOUT_U_BOOT_ENV) += u-boot-env.o
+ obj-$(CONFIG_NVMEM_LAYOUT_ASCII_ENV) += ascii-env.o
++obj-$(CONFIG_NVMEM_LAYOUT_ZTE_PARAMTAG) += zte-paramtag.o
+--- /dev/null
++++ b/drivers/nvmem/layouts/zte-paramtag.c
+@@ -0,0 +1,236 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * 中兴参数标签的 NVMEM 布局：原厂固件作为文件放在 JFFS2 分区里的 TAGH0201 表（格式见 zte-paramtag.h）。
++ *
++ * 值在 JFFS2 数据节点里经 zlib 压缩，分区里没有原样的字节可让单元直接指过去。布局一次读完整个分区，还原出文件、核对整张表，把点名的每个值复制一份；单元的偏移指向表所在的 JFFS2 节点，读的后处理交出解出的值。布局的每个子节点用 reg 点名一个标签（标签 0x0100 写 mac-address@100）。
++ *
++ * 只读：布局除 nvmem_device_read() 外不发任何操作，所用的分区本身也应当是只读的。
++ */
++
++#include <linux/crc32.h>
++#include <linux/ktime.h>
++#include <linux/module.h>
++#include <linux/nvmem-consumer.h>
++#include <linux/nvmem-provider.h>
++#include <linux/of.h>
++#include <linux/overflow.h>
++#include <linux/sizes.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/vmalloc.h>
++#include <linux/zlib.h>
++#include <linux/zutil.h>
++
++#include "zte-paramtag.h"
++
++/* 每次读一页 NAND：读不出的页只损失这一页 */
++#define ZPT_READ_CHUNK		SZ_2K
++
++struct zpt_value {
++	size_t len;
++	u8 data[];
++};
++
++static int zpt_read_post_process(void *priv, const char *id, int index,
++				 unsigned int offset, void *buf, size_t bytes)
++{
++	const struct zpt_value *v = priv;
++
++	if (bytes != v->len)
++		return -EINVAL;
++	memcpy(buf, v->data, v->len);
++	return 0;
++}
++
++/* 同 fs/jffs2/compr_zlib.c：不带预置字典的 zlib 头跳过，按裸 deflate 解 */
++static int zpt_inflate(void *ctx, const u8 *src, size_t srclen, u8 *dst,
++		       size_t dstlen)
++{
++	struct z_stream_s *strm = ctx;
++	int wbits = MAX_WBITS;
++	int ret;
++
++	if (srclen > 2 && !(src[1] & PRESET_DICT) &&
++	    (src[0] & 0x0f) == Z_DEFLATED &&
++	    !(((src[0] << 8) + src[1]) % 31)) {
++		wbits = -((src[0] >> 4) + 8);
++		src += 2;
++		srclen -= 2;
++	}
++
++	strm->next_in = src;
++	strm->avail_in = srclen;
++	strm->total_in = 0;
++	strm->next_out = dst;
++	strm->avail_out = dstlen;
++	strm->total_out = 0;
++	if (zlib_inflateInit2(strm, wbits) != Z_OK)
++		return -EINVAL;
++	ret = zlib_inflate(strm, Z_FINISH);
++	zlib_inflateEnd(strm);
++	if (ret != Z_STREAM_END || strm->total_out != dstlen)
++		return -EBADMSG;
++	return 0;
++}
++
++static int zpt_add_cells(struct nvmem_layout *layout)
++{
++	struct nvmem_device *nvmem = layout->nvmem;
++	struct device *dev = &layout->dev;
++	struct z_stream_s strm = {};
++	struct device_node *container, *child;
++	const char *name = "paramtag";
++	size_t size = nvmem_dev_size(nvmem);
++	size_t pos, chunk, node_pos = 0;
++	unsigned int unreadable = 0;
++	ktime_t start = ktime_get();
++	u8 *img = NULL, *file = NULL;
++	long ino, flen;
++	int ret;
++
++	container = of_nvmem_layout_get_container(nvmem);
++	if (!container)
++		return -ENOENT;
++	of_property_read_string(container, "zte,file-name", &name);
++
++	if (!size || size > SZ_16M) {
++		ret = -EINVAL;
++		goto out;
++	}
++	img = vmalloc(size);
++	file = kmalloc(ZPT_FILE_MAX, GFP_KERNEL);
++	strm.workspace = vmalloc(zlib_inflate_workspacesize());
++	if (!img || !file || !strm.workspace) {
++		ret = -ENOMEM;
++		goto out;
++	}
++
++	for (pos = 0; pos < size; pos += chunk) {
++		chunk = min_t(size_t, ZPT_READ_CHUNK, size - pos);
++		ret = nvmem_device_read(nvmem, pos, chunk, img + pos);
++		if (ret != chunk) {
++			/* 读不出的页里不论是什么，都过不了 JFFS2 的 CRC */
++			memset(img + pos, 0xff, chunk);
++			unreadable++;
++		}
++	}
++
++	ino = zpt_jffs2_lookup(img, size, name, strlen(name));
++	if (ino <= 0) {
++		ret = ino ? ino : -ENOENT;
++		dev_err(dev, "no JFFS2 file \"%s\" in the root directory: %d\n",
++			name, ret);
++		goto fail;
++	}
++	flen = zpt_jffs2_read_file(img, size, ino, file, ZPT_FILE_MAX,
++				   zpt_inflate, &strm, &node_pos);
++	if (flen < 0) {
++		ret = flen;
++		dev_err(dev, "cannot rebuild \"%s\" (inode %ld): %d\n", name,
++			ino, ret);
++		goto fail;
++	}
++
++	for_each_available_child_of_node(container, child) {
++		struct nvmem_cell_info cell = {};
++		struct zpt_value *v;
++		size_t vlen = 0;
++		long off;
++		u32 tag;
++
++		if (of_property_read_u32(child, "reg", &tag) || tag > 0xffff) {
++			dev_err(dev, "%pOF: reg must be a 16-bit tag\n", child);
++			continue;
++		}
++		off = zpt_tagh_find(file, flen, tag, &vlen);
++		if (off < 0) {
++			ret = off;
++			if (ret == -ENOENT)
++				dev_err(dev, "%pOF: no tag 0x%04x in \"%s\"\n",
++					child, tag, name);
++			else
++				goto bad_table;
++			continue;
++		}
++
++		v = devm_kzalloc(dev, struct_size(v, data, vlen), GFP_KERNEL);
++		if (!v) {
++			of_node_put(child);
++			ret = -ENOMEM;
++			goto out;
++		}
++		v->len = vlen;
++		memcpy(v->data, file + off, vlen);
++
++		cell.name = devm_kasprintf(dev, GFP_KERNEL, "%pOFn@%x", child,
++					   tag);
++		if (!cell.name) {
++			of_node_put(child);
++			ret = -ENOMEM;
++			goto out;
++		}
++		cell.offset = node_pos;
++		cell.bytes = vlen;
++		cell.np = of_node_get(child);
++		cell.read_post_process = zpt_read_post_process;
++		cell.priv = v;
++		ret = nvmem_add_one_cell(nvmem, &cell);
++		if (ret) {
++			of_node_put(cell.np);
++			of_node_put(child);
++			goto out;
++		}
++	}
++
++	dev_info(dev,
++		 "\"%s\": TAGH0201 table of %ld bytes (JFFS2 inode %ld, node at 0x%zx), %zu KiB read in %lld ms, %u unreadable pages\n",
++		 name, flen, ino, node_pos, size / SZ_1K,
++		 ktime_ms_delta(ktime_get(), start), unreadable);
++	ret = 0;
++	goto out;
++
++bad_table:
++	of_node_put(child);
++	dev_err(dev, "\"%s\" is not a valid TAGH0201 table: %d\n", name, ret);
++fail:
++	dev_err(dev,
++		"cells stay unavailable and their consumers deferred; to use a fixed address instead, give the consumer node a mac-address or local-mac-address property\n");
++out:
++	vfree(strm.workspace);
++	kfree(file);
++	vfree(img);
++	of_node_put(container);
++	return ret;
++}
++
++static int zpt_probe(struct nvmem_layout *layout)
++{
++	layout->add_cells = zpt_add_cells;
++	return nvmem_layout_register(layout);
++}
++
++static void zpt_remove(struct nvmem_layout *layout)
++{
++	nvmem_layout_unregister(layout);
++}
++
++static const struct of_device_id zpt_of_match_table[] = {
++	{ .compatible = "zte,paramtag-jffs2" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, zpt_of_match_table);
++
++static struct nvmem_layout_driver zpt_layout = {
++	.driver = {
++		.name = "zte-paramtag-layout",
++		.of_match_table = zpt_of_match_table,
++		/* 单元引用着本设备 devm 分配的内存，不许经 sysfs 解绑 */
++		.suppress_bind_attrs = true,
++	},
++	.probe = zpt_probe,
++	.remove = zpt_remove,
++};
++module_nvmem_layout_driver(zpt_layout);
++
++MODULE_DESCRIPTION("NVMEM layout for ZTE TAGH0201 parameter tags in JFFS2");
++MODULE_LICENSE("GPL");
+--- /dev/null
++++ b/drivers/nvmem/layouts/zte-paramtag.h
+@@ -0,0 +1,280 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * 中兴的参数标签：一张 TAGH0201 表，作为文件（ZXHN F7615MV3 上叫 paramtag）放在 JFFS2 分区的根目录里（mtd3 "parameter tags"，原厂系统挂在 /tagparam）。
++ *
++ * 纯解析，nvmem 布局（zte-paramtag.c）与主机侧测试共用：包含者提供 u8/u16/u32/size_t/bool、errno 各值、memcmp()、memcpy()、memset() 与 crc32_le()（带种子、不取反，同内核）。
++ *
++ * JFFS2 的节点布局与 CRC 规则照 include/uapi/linux/jffs2.h 与 fs/jffs2：节点 4 字节对齐；头 CRC 算前 8 字节，节点 CRC 算定长部分去掉末尾两个 CRC 字，一律是种子为 0 的 crc32_le()。TAGH0201 的布局是按本机原厂分区的字节推断的（原厂归档 backup/stock/zte-f7615mv3-stock.zst 的节点 nand/parameter_tags），没有与原厂解析代码核对：
++ *
++ *   0  "TAGH0201"
++ *   8  le32，本机为 1（不解释）
++ *  12  le32，字节 [16, 16 + len) 的 IEEE CRC32
++ *  16  le32 len，从偏移 16 起算（含这个字本身）
++ *  20  记录：le16 标签、le16 槽长、le16 值长、值，补齐到下一条记录 4 字节对齐；记录恰好结束在 16 + len
++ *
++ * 标签 0x0100..0x0107 是本机的 8 个 MAC 地址。
++ */
++#ifndef _ZTE_PARAMTAG_H
++#define _ZTE_PARAMTAG_H
++
++#define ZPT_JFFS2_MAGIC		0x1985
++#define ZPT_JFFS2_DIRENT	0xe001
++#define ZPT_JFFS2_INODE		0xe002
++#define ZPT_JFFS2_HDR_LEN	12
++#define ZPT_JFFS2_DIRENT_LEN	40
++#define ZPT_JFFS2_INODE_LEN	68
++#define ZPT_JFFS2_ROOT_INO	1
++
++#define ZPT_COMPR_NONE		0x00
++#define ZPT_COMPR_ZERO		0x05
++#define ZPT_COMPR_ZLIB		0x06
++
++/* 原厂的表 660 字节，到这个大小的不会是标签表 */
++#define ZPT_FILE_MAX		0x10000
++
++#define ZPT_TAGH_HDR_LEN	20
++
++typedef int (*zpt_inflate_t)(void *ctx, const u8 *src, size_t srclen,
++			     u8 *dst, size_t dstlen);
++
++static inline u16 zpt_le16(const u8 *p)
++{
++	return p[0] | p[1] << 8;
++}
++
++static inline u32 zpt_le32(const u8 *p)
++{
++	return p[0] | p[1] << 8 | p[2] << 16 | (u32)p[3] << 24;
++}
++
++static inline bool zpt_jffs2_crc_ok(const u8 *p, size_t len, u32 crc)
++{
++	return crc32_le(0, p, len) == crc;
++}
++
++/* 从 *pos（4 字节对齐）起找下一个头部有效的节点，给出类型与总长；到末尾返回 -ENOENT */
++static inline int zpt_jffs2_next(const u8 *img, size_t size, size_t *pos,
++				 u16 *type, u32 *totlen)
++{
++	size_t p;
++
++	for (p = *pos; p + ZPT_JFFS2_HDR_LEN <= size; p += 4) {
++		u32 len;
++
++		if (zpt_le16(img + p) != ZPT_JFFS2_MAGIC)
++			continue;
++		if (!zpt_jffs2_crc_ok(img + p, 8, zpt_le32(img + p + 8)))
++			continue;
++		len = zpt_le32(img + p + 4);
++		if (len < ZPT_JFFS2_HDR_LEN || len > size - p)
++			continue;
++		*pos = p;
++		*type = zpt_le16(img + p + 2);
++		*totlen = len;
++		return 0;
++	}
++
++	return -ENOENT;
++}
++
++static inline size_t zpt_jffs2_pad(u32 totlen)
++{
++	return ((size_t)totlen + 3) & ~(size_t)3;
++}
++
++/* 根目录里名为 @name 的最新目录项的 inode：最新一项是删除时为 0，没有时为 -ENOENT */
++static inline long zpt_jffs2_lookup(const u8 *img, size_t size,
++				    const char *name, size_t namelen)
++{
++	u32 best_version = 0, best_ino = 0, totlen;
++	bool found = false;
++	size_t pos = 0;
++	u16 type;
++
++	for (; !zpt_jffs2_next(img, size, &pos, &type, &totlen);
++	     pos += zpt_jffs2_pad(totlen)) {
++		const u8 *n = img + pos;
++		u32 version;
++
++		if (type != ZPT_JFFS2_DIRENT || totlen < ZPT_JFFS2_DIRENT_LEN)
++			continue;
++		if (!zpt_jffs2_crc_ok(n, ZPT_JFFS2_DIRENT_LEN - 8,
++				      zpt_le32(n + 32)))
++			continue;
++		if (zpt_le32(n + 12) != ZPT_JFFS2_ROOT_INO || n[28] != namelen ||
++		    totlen < ZPT_JFFS2_DIRENT_LEN + namelen)
++			continue;
++		if (!zpt_jffs2_crc_ok(n + ZPT_JFFS2_DIRENT_LEN, namelen,
++				      zpt_le32(n + 36)) ||
++		    memcmp(n + ZPT_JFFS2_DIRENT_LEN, name, namelen))
++			continue;
++		version = zpt_le32(n + 16);
++		if (!found || version > best_version) {
++			found = true;
++			best_version = version;
++			best_ino = zpt_le32(n + 20);
++		}
++	}
++
++	return found ? (long)best_ino : -ENOENT;
++}
++
++/* @ino 的、定长部分校验通过的数据节点，否则 NULL */
++static inline const u8 *zpt_jffs2_inode_node(const u8 *img, size_t pos,
++					     u16 type, u32 totlen, u32 ino)
++{
++	const u8 *n = img + pos;
++
++	if (type != ZPT_JFFS2_INODE || totlen < ZPT_JFFS2_INODE_LEN)
++		return NULL;
++	if (zpt_le32(n + 12) != ino)
++		return NULL;
++	if (!zpt_jffs2_crc_ok(n, ZPT_JFFS2_INODE_LEN - 8, zpt_le32(n + 64)))
++		return NULL;
++	if (zpt_le32(n + 48) > totlen - ZPT_JFFS2_INODE_LEN)
++		return NULL;
++	return n;
++}
++
++/*
++ * 把 inode @ino 的内容还原进 @buf（@cap 字节）：从最新一个把文件截成空的节点起，按版本号依次重放它的数据节点，与 JFFS2 的语义一致（每个节点写 [offset, offset + dsize)，并把文件长度设为 isize）。返回文件长度；*node_pos 是最后重放的节点在分区里的偏移。
++ */
++static inline long zpt_jffs2_read_file(const u8 *img, size_t size, u32 ino,
++				       u8 *buf, size_t cap,
++				       zpt_inflate_t inflate, void *ctx,
++				       size_t *node_pos)
++{
++	u32 base = 0, cur, totlen;
++	bool have_base = false, applied = false;
++	size_t pos, fsize = 0;
++	u16 type;
++
++	/* 最新一次截成空之前的节点都无关 */
++	for (pos = 0; !zpt_jffs2_next(img, size, &pos, &type, &totlen);
++	     pos += zpt_jffs2_pad(totlen)) {
++		const u8 *n = zpt_jffs2_inode_node(img, pos, type, totlen, ino);
++
++		if (n && !zpt_le32(n + 28) &&
++		    (!have_base || zpt_le32(n + 16) > base)) {
++			have_base = true;
++			base = zpt_le32(n + 16);
++			*node_pos = pos;
++		}
++	}
++
++	memset(buf, 0, cap);
++	cur = base;
++	for (;;) {
++		const u8 *next = NULL;
++		size_t next_pos = 0;
++		u32 isize, offset, csize, dsize, end;
++		int ret;
++
++		for (pos = 0; !zpt_jffs2_next(img, size, &pos, &type, &totlen);
++		     pos += zpt_jffs2_pad(totlen)) {
++			const u8 *n = zpt_jffs2_inode_node(img, pos, type,
++							   totlen, ino);
++			u32 version;
++
++			if (!n)
++				continue;
++			version = zpt_le32(n + 16);
++			if ((have_base || applied) && version <= cur)
++				continue;
++			if (!next || version < zpt_le32(next + 16)) {
++				next = n;
++				next_pos = pos;
++			}
++		}
++		if (!next)
++			break;
++
++		isize = zpt_le32(next + 28);
++		offset = zpt_le32(next + 44);
++		csize = zpt_le32(next + 48);
++		dsize = zpt_le32(next + 52);
++		if (isize > cap || offset > cap || dsize > cap - offset)
++			return -EFBIG;
++		if (!zpt_jffs2_crc_ok(next + ZPT_JFFS2_INODE_LEN, csize,
++				      zpt_le32(next + 60)))
++			return -EBADMSG;
++
++		switch (next[56]) {
++		case ZPT_COMPR_NONE:
++			if (csize != dsize)
++				return -EBADMSG;
++			memcpy(buf + offset, next + ZPT_JFFS2_INODE_LEN, dsize);
++			break;
++		case ZPT_COMPR_ZERO:
++			memset(buf + offset, 0, dsize);
++			break;
++		case ZPT_COMPR_ZLIB:
++			ret = inflate(ctx, next + ZPT_JFFS2_INODE_LEN, csize,
++				      buf + offset, dsize);
++			if (ret)
++				return ret;
++			break;
++		default:
++			return -EOPNOTSUPP;
++		}
++
++		/* 变短时丢掉尾部，之后再变长读到的是 0 */
++		end = offset + dsize;
++		if (isize < fsize)
++			memset(buf + isize, 0, fsize - isize);
++		if (end > isize)
++			memset(buf + isize, 0, end - isize);
++		fsize = isize;
++		cur = zpt_le32(next + 16);
++		applied = true;
++		*node_pos = next_pos;
++	}
++
++	if (!have_base && !applied)
++		return -ENOENT;
++	return fsize;
++}
++
++/*
++ * 核过 CRC、走完全部记录之后，给出 TAGH0201 表 @t（@n 字节）里标签 @tag 的值的偏移与长度。没有这个标签返回 -ENOENT，表格式不对或标签不唯一返回 -EINVAL。
++ */
++static inline long zpt_tagh_find(const u8 *t, size_t n, u16 tag, size_t *len)
++{
++	long found = -ENOENT;
++	size_t pos, end;
++	u32 tlen;
++
++	if (n < ZPT_TAGH_HDR_LEN || memcmp(t, "TAGH0201", 8))
++		return -EINVAL;
++	tlen = zpt_le32(t + 16);
++	if (tlen < 4 || tlen > n - 16)
++		return -EINVAL;
++	if ((crc32_le(~0U, t + 16, tlen) ^ ~0U) != zpt_le32(t + 12))
++		return -EBADMSG;
++
++	end = 16 + (size_t)tlen;
++	for (pos = ZPT_TAGH_HDR_LEN; pos < end;) {
++		u16 id, slot, vlen;
++		size_t stride;
++
++		if (end - pos < 6)
++			return -EINVAL;
++		id = zpt_le16(t + pos);
++		slot = zpt_le16(t + pos + 2);
++		vlen = zpt_le16(t + pos + 4);
++		stride = (6 + (size_t)slot + 3) & ~(size_t)3;
++		if (vlen > slot || stride > end - pos)
++			return -EINVAL;
++		if (id == tag) {
++			if (found >= 0)
++				return -EINVAL;
++			found = pos + 6;
++			*len = vlen;
++		}
++		pos += stride;
++	}
++
++	return found;
++}
++
++#endif
