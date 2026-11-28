@@ -1,0 +1,164 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] mtd: spinand: heyangtek: add HYF2GQ4UAACAE
+
+F7610M 板载的 SPI NAND HYF2GQ4UAACAE（制造商 0xc9、器件 0x52，2 Gb）加进主线的 heyangtek.c（原来只有 0x21 的 HYF1GQ4UDACAE）。参数全部取自数据手册 v2.7（HeYangTek "SPI 2Gb"，2022-04-26，设备的 reference/hyf2gq4-datasheet/，sha256 b90a3edb…）：页 2048 + 128 字节、每块 64 页、2048 块、有效块至少 2008（坏块上限 40）、片上 ECC 每 512 字节 14 位、ECC 状态 C0h[5:4] 四态与 HYF1GQ4 同义（沿用 hyf1gq4_ecc_get_status：01 报强度一半、11 报满强度）、读写指令与 QE 位同 HYF1GQ4；备用区按手册的四段 32 字节（8 字节 meta，其中头 4 字节不受 ECC 保护，加 24 字节 ECC）给 ooblayout，free 是每段的 meta、第 0 段让出 2 字节坏块标记；用户 OTP 4 页（页地址 0–3，B0h 的 OTP_EN 置位后读），info 按 B0h 的 OTP_PRT 报是否锁定。
+
+OTP 只给读：写入与锁定不可逆，本补丁不经 MTD 的 OTP 接口开放（不挂 write/lock 回调），要写时另加显式开关。用途是把原厂没有暴露的 4 页用户 OTP 读出来补进原厂归档（设备 docs/03）。严格只读（闪存节点带 read-only，补丁 441）时核心层不挂 OTP 接口，置 OTP_EN 的 SET FEATURE 也发不出去，读 OTP 要另用不带 read-only 的设备树（以后的显式开关，不在 F7610M 的第一版里）。
+
+严格只读探测：给 HYF2GQ4UAACAE 挂 check_read_only 钩子（441 要求芯片提供，没有的芯片 probe 直接失败），照 442 给 SkyHigh 的做法：状态寄存器 C0h 不忙（OIP 0）、写使能锁存位 WEL 为 0 才放行，块保护寄存器 A0h 只打印不要求（交接前的原厂内核已解锁，改它要 SET FEATURE）；OTP_EN 关、ECC_EN 开由核心层的 spinand_validate_readonly_cfg() 核。QE 位（B0h bit0）严格只读时不改：核心层只在 QE 与本次收发线宽要的不符时才写，写会 -EROFS、探测失败（闪存不可用，但不会写）。本机原厂 4.1.25 内核的 flash_init_cfg（0xffffffc000374d30）调 _flash_init_cfg 先把 A0h 写 0（全解锁），再对 0xc9 这类制造商把 B0h 写 0x18（0xffffffc000373a10：ECC_EN 1、QE 0、OTP_EN 0），之后的 ECC_ctrl_for_read（0xffffffc000374a58）只按读改写翻 ECC_EN、不动 QE（反汇编亲验）；F7610M 按单线收发，要的 QE 是 0，与原厂留下的一致，不用写。交接时的实际读数未测（上机时看 probe 打印的 cfg/protection/status）。
+
+与原厂的口径差异，取舍如下：原厂 4.1.25 内核的 spifc 驱动报 OOB 64 字节、"ECC capbility is 8 bits"，同时 ecc->strength 14、ecc->size 512、bitflip_threshold 11（启动日志 captures/20261127-bootrom-probe/dmesg.txt 第 195–203、223 行）。OOB 取手册的 128 字节（片上实有，原厂只暴露了一半；原厂暴露的是 128 字节里的哪 64 字节未与原厂核对）；ECC 强度取手册与原厂 ecc->strength 一致的 14，主线据此算出的 bitflip_threshold（14 的 3/4 上取整）也是 11，与原厂相同；"8 bits" 只出现在原厂驱动自己的打印里，手册写明出厂缺省是 14 位、其余档位（0/2/4/6/8）要找厂家，扩展寄存器的读法手册没有给，没再追。数据区的读取与 OOB 口径无关（片上 ECC 纠错后给出数据）；原厂 JFFS2 写在 OOB 里的 cleanmarker 位置与本 ooblayout 是否一致未核对：只读地读原厂 JFFS2 的数据节点不依赖它（推断），以读写方式挂原厂 JFFS2 之前要先核。
+
+层：器件层（HYF2GQ4UAACAE 颗粒，与 SoC 无关）。放在中兴微 target 的 patches-6.18 里而不是 generic：组里眼下只有 F7610M 用这颗芯片，补丁改的是主线文件、不依赖 SoC，提上游被收之后删；别的 target 的设备用到它时挪进 generic。验证：主机侧编译；未上机（识别、坏块与读出要在交接后的内核上验）。
+
+--- a/drivers/mtd/nand/spi/heyangtek.c
++++ b/drivers/mtd/nand/spi/heyangtek.c
+@@ -16,6 +16,9 @@
+ 
+ #define HYF1GQ4_STATUS_ECC_LIMIT_BITFLIPS	(3 << 4)
+ 
++/* 特性寄存器 B0h 的 bit7 OTP_PRT（数据手册 v2.7 第 11 页）：上电时为 1 表示用户 OTP 已永久锁定 */
++#define HYF2GQ4_CFG_OTP_PROTECT			BIT(7)
++
+ static SPINAND_OP_VARIANTS(read_cache_variants,
+ 		SPINAND_PAGE_READ_FROM_CACHE_1S_4S_4S_OP(0, 1, NULL, 0, 0),
+ 		SPINAND_PAGE_READ_FROM_CACHE_1S_1S_4S_OP(0, 1, NULL, 0, 0),
+@@ -107,6 +110,112 @@
+ 	return -EINVAL;
+ }
+ 
++/*
++ * HYF2GQ4UAACAE（2 Gb，每页 2048 + 128 字节）的备用区，照数据手册 v2.7 第 32–33 页
++ * “ECC Protection and Spare Area for 2KB/Page”：四个 32 字节的段与四个 512 字节的数据段一一对应，
++ * 每段先是 8 字节 meta（第 0–3 字节不受片上 ECC 保护，第 4–7 字节受保护），后是 24 字节 ECC
++ * （片上 ECC 写，写进去的会被忽略）。free 区给每段的 meta，第 0 段让出头 2 字节的坏块标记
++ * （spinand 核心读、写坏块标记都是 2 字节）。
++ */
++static int hyf2gq4_ooblayout_ecc(struct mtd_info *mtd, int section,
++				 struct mtd_oob_region *region)
++{
++	if (section > 3)
++		return -ERANGE;
++
++	region->offset = (32 * section) + 8;
++	region->length = 24;
++
++	return 0;
++}
++
++static int hyf2gq4_ooblayout_free(struct mtd_info *mtd, int section,
++				  struct mtd_oob_region *region)
++{
++	if (section > 3)
++		return -ERANGE;
++
++	if (section) {
++		region->offset = 32 * section;
++		region->length = 8;
++	} else {
++		region->offset = 2;
++		region->length = 6;
++	}
++
++	return 0;
++}
++
++static const struct mtd_ooblayout_ops hyf2gq4_ooblayout = {
++	.ecc = hyf2gq4_ooblayout_ecc,
++	.free = hyf2gq4_ooblayout_free,
++};
++
++/* 用户 OTP：4 整页，页地址 0–3，置 B0h 的 OTP_EN（bit6）后按普通页读（数据手册 v2.7 第 28 页） */
++static int hyf2gq4_user_otp_info(struct spinand_device *spinand, size_t len,
++				 struct otp_info *buf, size_t *retlen)
++{
++	u8 cfg;
++	int ret;
++
++	if (len < sizeof(*buf))
++		return -EINVAL;
++
++	ret = spinand_read_reg_op(spinand, REG_CFG, &cfg);
++	if (ret)
++		return ret;
++
++	buf->locked = !!(cfg & HYF2GQ4_CFG_OTP_PROTECT);
++	buf->start = 0;
++	buf->length = spinand_user_otp_size(spinand);
++
++	*retlen = sizeof(*buf);
++	return 0;
++}
++
++/*
++ * 只给读：OTP 的写入与锁定不可逆（锁定后 OTP_PRT 永久为 1），不经 MTD 的
++ * OTP 接口开放；要写时另加显式开关，不跟着驱动缺省带上。
++ */
++static const struct spinand_user_otp_ops hyf2gq4_user_otp_ops = {
++	.info = hyf2gq4_user_otp_info,
++	.read = spinand_user_otp_read,
++};
++
++/*
++ * 严格只读探测（闪存节点的 read-only 属性，补丁 441）：核心层已核过 B0h 里
++ * OTP_EN 关、ECC_EN 开；这里再要求芯片空闲（C0h 的 OIP 为 0）、写使能锁存位
++ * WEL 为 0。块保护寄存器 A0h 只报出不要求：交接前的原厂内核或 U-Boot 可能
++ * 已经解了锁，改它要 SET FEATURE。
++ */
++static int hyf2gq4_check_read_only(struct spinand_device *spinand)
++{
++	struct device *dev = &spinand->spimem->spi->dev;
++	u8 protection, status;
++	int ret;
++
++	ret = spinand_read_reg_op(spinand, REG_STATUS, &status);
++	if (ret)
++		return ret;
++	if (status & STATUS_BUSY) {
++		dev_err(dev, "device is busy\n");
++		return -EBUSY;
++	}
++	if (status & STATUS_WEL) {
++		dev_err(dev, "write enable latch is set\n");
++		return -EROFS;
++	}
++
++	ret = spinand_read_reg_op(spinand, REG_BLOCK_LOCK, &protection);
++	if (ret)
++		return ret;
++
++	dev_info(dev,
++		 "strict read-only state: cfg=0x%02x protection=0x%02x status=0x%02x\n",
++		 spinand->cfg_cache[0], protection, status);
++	return 0;
++}
++
+ static const struct spinand_info heyangtek_spinand_table[] = {
+ 	SPINAND_INFO("HYF1GQ4UDACAE",
+ 		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0x21),
+@@ -118,6 +227,25 @@
+ 		     SPINAND_HAS_QE_BIT,
+ 		     SPINAND_ECCINFO(&hyf1gq4_ooblayout,
+ 				     hyf1gq4_ecc_get_status)),
++	/*
++	 * ID：9Fh 加地址字节 00h 读出 C9h（制造商）、52h（器件），数据手册 v2.7 第 12 页。
++	 * 2048 块、每块 64 页，出厂有效块至少 2008 个（第 34 页，坏块上限 40）。
++	 * 片上 ECC 每 512 字节纠 14 位（第 33 页），状态寄存器 C0h 的 ECCS[5:4] 与 HYF1GQ4 同义
++	 * （00 无错、01 已纠、10 不可纠、11 已纠且达到上限，第 31 页），沿用 hyf1gq4_ecc_get_status。
++	 * 读写指令与 HYF1GQ4 相同（03h/0Bh/3Bh/6Bh/BBh/EBh、02h/32h、84h/34h），QE 在 B0h bit0。
++	 */
++	SPINAND_INFO("HYF2GQ4UAACAE",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0x52),
++		     NAND_MEMORG(1, 2048, 128, 64, 2048, 40, 1, 1, 1),
++		     NAND_ECCREQ(14, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&hyf2gq4_ooblayout,
++				     hyf1gq4_ecc_get_status),
++		     SPINAND_USER_OTP_INFO(4, 0, &hyf2gq4_user_otp_ops),
++		     SPINAND_CHECK_READ_ONLY(hyf2gq4_check_read_only)),
+ };
+ 
+ static const struct spinand_manufacturer_ops heyangtek_spinand_manuf_ops = {
