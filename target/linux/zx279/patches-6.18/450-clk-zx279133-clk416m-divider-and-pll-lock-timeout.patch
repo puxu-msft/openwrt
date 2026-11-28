@@ -1,0 +1,443 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] clk: zx279133: clk416m 建成可写分频，a53_mclk 只经 PLL 向上改频，CPU PLL 锁不上时退到最低一档
+
+clk416m：补丁 100 把它建成定值 FPP/6（416.67 MHz）。原厂里它是 top_clk_div0 的第 4 路——pll-fpp（2.5 GHz）经 TOPCRM+0x58 bits[24:19] 的分频，标 even-divider（原厂运行时设备树 runtime-dts:182–190）。寄存器存“分频值减一”：原厂 cpufreq 请求 688 MHz 后该字读到 0x00182929，bits[24:19] = 3、clk_summary 报 clk416m 625000000（2.5 GHz/4），bits[18:13] = 1、clk1376m_div 688128000（1376.256 MHz/2）（zte-f7615mv3 的 captures/20261129-usbboot/stock-cpufreq.log 第 117、121 行与原件第 124 行，原厂 5.4.196 现场，亲手实测）；bits[12:8] = 9 按同一读法是 clk40m 的 /10，与名字相符（原厂没读这一路）。它同时是 a53_mclk 第 6 路（CPU PLL 改写时的过渡父时钟）与 pon_nppt_wclk_mux 第 6 路（NPPT 工作时钟，原厂 TOPCRM+0xc bits[26:24] = 6）的父时钟。
+现在：clk416m 是 pll-fpp 上的分频（zx279133_clk416m_ops）：读出按“值加一”照实算，引导程序留下奇数分频也算得对；写入照原厂 even-divider 只取偶数分频（2–64），按最接近取（设备树按标称 416666666 要时落在 /6、实际 416666667，不退到 /8）。新增提供者序号 ZX279133_TOPCRM_CLK_CLK416M（28），设备树里 NPPT 显式把它定成 416666666 并选它作 pon_nppt_wclk_mux 的父时钟（同一提交的 zx279133.dtsi）。probe 记一行交接时的寄存器值与分频。
+
+a53_mclk：原来是带 CLK_SET_RATE_PARENT 的通用 mux，clk416m 可写之后，请求一个只有它能给出的频率（如原厂表的标称 688000000：clk688m 是 688128000、高于请求）就会把它改成 /4，NPPT 跟着变到 625 MHz——原厂就是这样（上面那份现场：请求 688 MHz 后 mux 是 6、clk416m 625 MHz，而 NPPT 也在第 6 路）。现在 a53_mclk 用自己的 determine_rate：仍取“不高于请求的最快一路”，但只经第 7 路（pll-cpu）向上改频，别的父时钟按当前频率参与选择。
+
+CPU PLL 锁定超时：原来锁不上就返回 -ETIMEDOUT，CPU 留在过渡父时钟上；clk_change_rate() 不看 set_rate 的返回值、随后按寄存器重算出新的一档，时钟框架记的是 PLL 档，与硬件不符。现在：锁不上就退到最低一档（PLL 1.8 GHz、a53_mclk 900 MHz）再锁一次，锁上照常切回 PLL，寄存器与时钟框架记的都是这一档，pr_err 写明请求的与退到的频率；不退回改写前那一档，因为调用者（OPP）此时的电压只保证够目标频率，改写前那一档可能更高，而任何用到 PLL 的 OPP 电压都够 900 MHz（OPP 升频先升压、降频先降频，两个方向都没有欠压窗口）。OPP 与 cpufreq 记的仍是请求的那一档，读 cpuinfo_cur_freq 时 cpufreq 按时钟框架纠正。最低一档也锁不上（PLL 坏了）时 pr_crit 写明框架与硬件哪里不一致：CPU 原在 PLL 上的留在过渡父时钟上（框架仍记 PLL，此后 CPU 一直停在过渡频率），原不在 PLL 上的接着被时钟框架切到未锁的 PLL 上。锁定等待沿用原来的忙等（50 jiffies），超时退档时最坏在 prepare_lock 下忙等两次。
+过渡父时钟：改写 PLL 前照旧先把 CPU 挪到第 6 路 clk416m（cnjn 的实现，注释说原厂的时钟通知者这样做；原厂内核加密，未与原厂核对），但 clk416m 现在可写，改写前按寄存器现算它的频率，高于 900 MHz（过渡期间核电压只保证够用到 PLL 的最低一档）时改挪到定值的 clk500m（第 4 路）。
+
+类别（逐处）：
+- clk416m 的时钟模型：长远可用方案；根因在我方（补丁 100 把可写分频建成定值），已确定（亲验字节：原厂运行时设备树与原厂现场寄存器读数）；范围内通用（中兴微 ZX279133 的 TOPCRM），只在 F7615MV3 上实测；边界：“写入只取偶数分频”按原厂设备树的 even-divider 推断，原厂时钟驱动在加密的内核里、未核对。
+- a53_mclk 只经 PLL 改频：长远可用方案；根因在我方（clk416m 可写之后，通用 mux 的 CLK_SET_RATE_PARENT 会把 NPPT 的时钟当调频手段），已确定（读 6.18 的 clk 核心与 clk-mux 源码，加原厂现场 688 MHz 那次的读数）；范围内通用；边界：没给 NPPT 加速率独占（clk_rate_exclusive_get），别的消费者改 clk416m 仍会带动 NPPT。
+- CPU PLL 锁定超时：长远可用方案；根因在我方（锁不上时 CPU 留在过渡父时钟，clk_change_rate() 不看返回值、按寄存器重算），已确定（读源码）；范围内通用；边界：超时、退档与改用 clk500m 过渡的分支在真机上造不出、没触发过；两次都锁不上时框架与硬件仍不一致（pr_crit 报出）；锁定等待沿用忙等。
+
+验证：真机（F7615MV3，2026-11-29 07:59–08:04，试验 thermal-pvt 的构建，zte-f7615mv3 的 captures/20261129-thermal/）：probe 记下交接时 TOPCRM+0x58 = 0x00282929、分频 6、416666667 Hz（这次开机的上一个系统是 07:54 由原厂系统交接来的组主分支构建，组主分支与此前我们的内核都不写这一字，所以推定是原厂开机后留下的值：/6，与上面 688 MHz 那次只差 bits[24:19]）；clk_summary 里 clk416m、pon_nppt_wclk_mux、pon_woe1_wclk 都是 416666667；userspace 逐档 900→1200→1100→1000→1200→900→1200 MHz，clk_summary 的 pll-cpu 依次 1.8/2.4/2.2/2.0/2.4/1.8/2.4 GHz、scaling_cur_freq 与请求相同，dmesg 没有 no lock、fell back；降到 500 MHz 时 a53_mclk 在 clk500m；网口照常（全程 ssh 经 LAN）。超时退档、clk500m 过渡与 a53_mclk 不改 clk416m 只在主机侧（编译、读源码）验过。
+
+--- a/drivers/clk/clk-zx279133.c
++++ b/drivers/clk/clk-zx279133.c
+@@ -28,11 +28,15 @@
+ #define ZX279133_CPU_MUX_MASK		GENMASK(2, 0)
+ #define ZX279133_CPU_PLL_PARENT		7
+ #define ZX279133_CPU_PLL_SAFE_PARENT	6
++#define ZX279133_CPU_PLL_ALT_SAFE_PARENT	4
+ #define ZX279133_TOPCRM_PON_NPPT_WCLK_MUX_CTRL	0x0c
+ #define ZX279133_TOPCRM_UNI_SERDES_GATE_CTRL	0x44
+ #define ZX279133_TOPCRM_PON_GATE_CTRL	0x48
+ #define ZX279133_TOPCRM_BUS_DIV_CTRL	0x5c
+-#define ZX279133_TOPCRM_NUM_CLKS	(ZX279133_TOPCRM_CLK_UNI_SERDES_50M + 1)
++#define ZX279133_TOPCRM_CLK416M_DIV_CTRL	0x58
++#define ZX279133_TOPCRM_CLK416M_DIV_SHIFT	19
++#define ZX279133_TOPCRM_CLK416M_DIV_WIDTH	6
++#define ZX279133_TOPCRM_NUM_CLKS	(ZX279133_TOPCRM_CLK_CLK416M + 1)
+ #define ZX279133_UART0_CLK_CTRL	0x24
+ #define ZX279133_UART_PCLK_GATE	0
+ #define ZX279133_UART_WCLK_GATE	1
+@@ -120,6 +124,8 @@ struct zx279133_topcrm_clk {
+ 	void __iomem *cpu_pll_base;
+ 	struct clk_hw cpu_pll_hw;
+ 	struct clk_init_data cpu_pll_init;
++	struct clk_divider clk416m;
++	struct clk_mux a53_mux;
+ 	struct clk_hw *parents[ZX279133_PARENT_COUNT];
+ 	struct clk_hw_onecell_data data;
+ };
+@@ -179,9 +185,7 @@ static const struct zx279133_topcrm_factor_desc topcrm_factors[] = {
+ 	[ZX279133_PARENT_CLK400M] = {
+ 		.name = "clk400m", .fw_name = "pll-lsp", .mult = 1, .div = 5,
+ 	},
+-	[ZX279133_PARENT_CLK416M] = {
+-		.name = "clk416m", .fw_name = "pll-fpp", .mult = 1, .div = 6,
+-	},
++	/* clk416m 不是定值分频，见下面的 zx279133_clk416m_ops。 */
+ 	[ZX279133_PARENT_CLK500M] = {
+ 		.name = "clk500m", .fw_name = "pll-lsp", .mult = 1, .div = 4,
+ 	},
+@@ -210,6 +214,65 @@ static const struct clk_div_table topcrm_even_div_table[] = {
+ 	{ }
+ };
+ 
++/*
++ * clk416m：pll-fpp（2.5 GHz）经 TOPCRM+0x58 bits[24:19] 的分频，寄存器存“分频值减一”。依据原厂运行时设备树 top_clk_div0（runtime-dts:182–190：clk416m 那一路 bit-shift 0x13、bit-width 6、even-divider 1）与原厂现场读数：原厂 cpufreq 请求 688 MHz 后该寄存器是 0x00182929，bits[24:19] = 3，clk_summary 报 clk416m 625000000 = 2.5 GHz/4（zte-f7615mv3 的 captures/20261129-usbboot/stock-cpufreq.log）；同一字的 bits[5:0] = 41、bits[12:8] = 9、bits[18:13] = 1 也按“值加一”分别得出原厂报的 clk1m22、clk40m、clk1376m_div。
++ * 原厂的 a53_mclk 带 set-rate-parent，cpufreq 会改这一路的分频；它同时是 a53_mclk 第 6 路与 pon_nppt_wclk_mux 第 6 路的父时钟。写入照原厂 even-divider 只取偶数分频；读出不受此限，引导程序留下的奇数分频照实算出频率。
++ */
++#define ZX279133_CLK416M_EVEN_DIV(n)	{ .val = (n) - 1, .div = (n) }
++static const struct clk_div_table zx279133_clk416m_div_table[] = {
++	ZX279133_CLK416M_EVEN_DIV(2), ZX279133_CLK416M_EVEN_DIV(4),
++	ZX279133_CLK416M_EVEN_DIV(6), ZX279133_CLK416M_EVEN_DIV(8),
++	ZX279133_CLK416M_EVEN_DIV(10), ZX279133_CLK416M_EVEN_DIV(12),
++	ZX279133_CLK416M_EVEN_DIV(14), ZX279133_CLK416M_EVEN_DIV(16),
++	ZX279133_CLK416M_EVEN_DIV(18), ZX279133_CLK416M_EVEN_DIV(20),
++	ZX279133_CLK416M_EVEN_DIV(22), ZX279133_CLK416M_EVEN_DIV(24),
++	ZX279133_CLK416M_EVEN_DIV(26), ZX279133_CLK416M_EVEN_DIV(28),
++	ZX279133_CLK416M_EVEN_DIV(30), ZX279133_CLK416M_EVEN_DIV(32),
++	ZX279133_CLK416M_EVEN_DIV(34), ZX279133_CLK416M_EVEN_DIV(36),
++	ZX279133_CLK416M_EVEN_DIV(38), ZX279133_CLK416M_EVEN_DIV(40),
++	ZX279133_CLK416M_EVEN_DIV(42), ZX279133_CLK416M_EVEN_DIV(44),
++	ZX279133_CLK416M_EVEN_DIV(46), ZX279133_CLK416M_EVEN_DIV(48),
++	ZX279133_CLK416M_EVEN_DIV(50), ZX279133_CLK416M_EVEN_DIV(52),
++	ZX279133_CLK416M_EVEN_DIV(54), ZX279133_CLK416M_EVEN_DIV(56),
++	ZX279133_CLK416M_EVEN_DIV(58), ZX279133_CLK416M_EVEN_DIV(60),
++	ZX279133_CLK416M_EVEN_DIV(62), ZX279133_CLK416M_EVEN_DIV(64),
++	{ }
++};
++
++static unsigned int zx279133_clk416m_read_val(struct clk_divider *divider)
++{
++	return (readl(divider->reg) >> divider->shift) &
++	       clk_div_mask(divider->width);
++}
++
++static unsigned long zx279133_clk416m_recalc_rate(struct clk_hw *hw,
++						  unsigned long parent_rate)
++{
++	struct clk_divider *divider = to_clk_divider(hw);
++
++	return divider_recalc_rate(hw, parent_rate,
++				   zx279133_clk416m_read_val(divider), NULL,
++				   divider->flags, divider->width);
++}
++
++static int zx279133_clk416m_determine_rate(struct clk_hw *hw,
++					   struct clk_rate_request *req)
++{
++	return clk_divider_ops.determine_rate(hw, req);
++}
++
++static int zx279133_clk416m_set_rate(struct clk_hw *hw, unsigned long rate,
++				     unsigned long parent_rate)
++{
++	return clk_divider_ops.set_rate(hw, rate, parent_rate);
++}
++
++static const struct clk_ops zx279133_clk416m_ops = {
++	.recalc_rate = zx279133_clk416m_recalc_rate,
++	.determine_rate = zx279133_clk416m_determine_rate,
++	.set_rate = zx279133_clk416m_set_rate,
++};
++
+ /*
+  * 本驱动建了模的门控（TOPCRM 与下面 LSP0、LSP1 两组）一律标 CLK_IGNORE_UNUSED，clk_disable_unused 不关没人用的：依据是原厂运行内核的实测（2026-11-27 经 debugfs 读 /sys/kernel/debug/clk/<名>/clk_flags），原厂内核 105 路时钟都标了 CLK_IGNORE_UNUSED 或 CLK_IS_CRITICAL，本驱动建了模的门控全在其中；原厂驱动也不经时钟框架开关它们（enable、prepare 计数都是 0），靠的是固件留下的门控状态。原厂运行时设备树里 zx-clock,ignore-unused 那张表与内核实际的标志不一致，不作依据。
+  * 从原厂系统 kexec 进来时这些门控开着却没有驱动认领：lsp1_25m 是核电压 PWM（pwm_wclk）的父时钟，关掉它核电压就冻在当时的占空比；PON/SerDes 门控下原厂 NP 的 DMA 可能还在跑。
+@@ -437,47 +500,19 @@ static long zx279133_cpu_pll_round_rate(struct clk_hw *hw,
+ 	return best_rate;
+ }
+ 
+-static int zx279133_cpu_pll_set_rate(struct clk_hw *hw, unsigned long rate,
+-				      unsigned long parent_rate)
++/*
++ * 写入一档 CPU PLL 配置并等它锁定，调用者持 cpu_pll_lock。返回前 CONFIG0 与 CONFIG1 已是这一档的值，
++ * zx279133_cpu_pll_recalc_rate() 读出的就是它：时钟框架在 set_rate 之后按寄存器重算频率（clk_change_rate()
++ * 不看 set_rate 的返回值），所以寄存器里留下哪一档，框架记的就是哪一档。
++ */
++static int zx279133_cpu_pll_program(struct zx279133_topcrm_clk *priv,
++				    const struct zx279133_cpu_pll_rate *entry)
+ {
+-	struct zx279133_topcrm_clk *priv = zx279133_cpu_pll_to_topcrm(hw);
+-	const struct zx279133_cpu_pll_rate *entry = NULL;
+-	void __iomem *mux_reg = priv->base + ZX279133_TOPCRM_CPU_CCI_MUX_CTRL;
+ 	void __iomem *enable_reg = priv->cpu_pll_base + ZX279133_CPU_PLL_CONFIG1;
+ 	unsigned long flags, timeout;
+-	u32 mux, value;
+-	bool restore_pll_parent = false;
+-	unsigned int i;
+-	int ret = -ETIMEDOUT;
+-
+-	(void)parent_rate;
+-
+-	for (i = 0; i < ARRAY_SIZE(zx279133_cpu_pll_rates); i++) {
+-		if (zx279133_cpu_pll_rates[i].rate == rate) {
+-			entry = &zx279133_cpu_pll_rates[i];
+-			break;
+-		}
+-	}
+-	if (!entry)
+-		return -EINVAL;
++	u32 value;
+ 
+-	mutex_lock(&priv->cpu_pll_lock);
+ 	spin_lock_irqsave(&priv->lock, flags);
+-	mux = readl(mux_reg);
+-	if (FIELD_GET(ZX279133_CPU_MUX_MASK, mux) ==
+-	    ZX279133_CPU_PLL_PARENT) {
+-		/*
+-		 * The factory CPU clock notifier moves the CPU to the fixed
+-		 * parent immediately before the rate-parent PLL is reprogrammed.
+-		 * In this mux table that safe parent is FPP/6 (416 MHz).
+-		 */
+-		mux &= ~ZX279133_CPU_MUX_MASK;
+-		mux |= FIELD_PREP(ZX279133_CPU_MUX_MASK,
+-				  ZX279133_CPU_PLL_SAFE_PARENT);
+-		writel(mux, mux_reg);
+-		restore_pll_parent = true;
+-	}
+-
+ 	/*
+ 	 * Factory pll-en-bit = <60 1> is a linear bit index and an
+ 	 * active-low flag: CONFIG1 bit 28, not TOPCRM offset 0x3c.
+@@ -499,27 +534,160 @@ static int zx279133_cpu_pll_set_rate(struct clk_hw *hw, unsigned long rate,
+ 	timeout = jiffies + ZX279133_CPU_PLL_LOCK_TIMEOUT;
+ 	do {
+ 		if (readl(priv->cpu_pll_base + ZX279133_CPU_PLL_CONFIG0) &
+-		    ZX279133_CPU_PLL_LOCK) {
+-			ret = 0;
+-			break;
+-		}
++		    ZX279133_CPU_PLL_LOCK)
++			return 0;
+ 		cpu_relax();
+ 	} while (time_before(jiffies, timeout));
+ 
+-	if (!ret && restore_pll_parent) {
+-		spin_lock_irqsave(&priv->lock, flags);
+-		mux = readl(mux_reg);
+-		mux &= ~ZX279133_CPU_MUX_MASK;
+-		mux |= FIELD_PREP(ZX279133_CPU_MUX_MASK,
+-				  ZX279133_CPU_PLL_PARENT);
+-		writel(mux, mux_reg);
+-		spin_unlock_irqrestore(&priv->lock, flags);
++	return readl(priv->cpu_pll_base + ZX279133_CPU_PLL_CONFIG0) &
++	       ZX279133_CPU_PLL_LOCK ? 0 : -ETIMEDOUT;
++}
++
++static void zx279133_cpu_mux_select(struct zx279133_topcrm_clk *priv,
++				    u32 parent)
++{
++	void __iomem *mux_reg = priv->base + ZX279133_TOPCRM_CPU_CCI_MUX_CTRL;
++	unsigned long flags;
++	u32 mux;
++
++	spin_lock_irqsave(&priv->lock, flags);
++	mux = readl(mux_reg);
++	mux &= ~ZX279133_CPU_MUX_MASK;
++	mux |= FIELD_PREP(ZX279133_CPU_MUX_MASK, parent);
++	writel(mux, mux_reg);
++	spin_unlock_irqrestore(&priv->lock, flags);
++}
++
++static int zx279133_cpu_pll_set_rate(struct clk_hw *hw, unsigned long rate,
++				      unsigned long parent_rate)
++{
++	struct zx279133_topcrm_clk *priv = zx279133_cpu_pll_to_topcrm(hw);
++	/* 最低一档（a53_mclk 900 MHz）：任何用到 PLL 的 OPP 的电压都够它，锁不上时退到这一档。 */
++	const struct zx279133_cpu_pll_rate *fallback = &zx279133_cpu_pll_rates[0];
++	const struct zx279133_cpu_pll_rate *entry = NULL;
++	struct clk_hw *clk416m = &priv->clk416m.hw;
++	unsigned long safe_rate, safe_max;
++	bool on_pll;
++	unsigned int i;
++	int ret;
++
++	(void)parent_rate;
++
++	for (i = 0; i < ARRAY_SIZE(zx279133_cpu_pll_rates); i++) {
++		if (zx279133_cpu_pll_rates[i].rate == rate) {
++			entry = &zx279133_cpu_pll_rates[i];
++			break;
++		}
++	}
++	if (!entry)
++		return -EINVAL;
++
++	mutex_lock(&priv->cpu_pll_lock);
++	on_pll = FIELD_GET(ZX279133_CPU_MUX_MASK,
++			   readl(priv->base + ZX279133_TOPCRM_CPU_CCI_MUX_CTRL)) ==
++		 ZX279133_CPU_PLL_PARENT;
++	if (on_pll) {
++		/*
++		 * The factory CPU clock notifier moves the CPU to the fixed
++		 * parent immediately before the rate-parent PLL is reprogrammed.
++		 * In this mux table that safe parent is FPP/6 (416 MHz).
++		 * clk416m 是可写分频（zx279133_clk416m_ops）：改写 PLL 时核电压只保证够用到 PLL 的最低一档 OPP（900 MHz），按寄存器现算它的频率，高于 900 MHz 时改用定值的 clk500m（第 4 路）过渡。
++		 */
++		safe_rate = zx279133_clk416m_recalc_rate(clk416m,
++				clk_hw_get_rate(clk_hw_get_parent(clk416m)));
++		safe_max = fallback->rate /
++			   topcrm_factors[ZX279133_PARENT_CLK1000M_CPU].div;
++		zx279133_cpu_mux_select(priv, safe_rate <= safe_max ?
++					ZX279133_CPU_PLL_SAFE_PARENT :
++					ZX279133_CPU_PLL_ALT_SAFE_PARENT);
+ 	}
+ 
++	ret = zx279133_cpu_pll_program(priv, entry);
++	if (ret) {
++		/*
++		 * 锁不上时不把 CPU 留在过渡父时钟上：退到最低一档再锁一次，锁上就照常切回 PLL，寄存器与框架记的都是这一档。
++		 * 退到最低一档而不是改写前的那一档：调用者（OPP）此时的电压只保证够目标频率，改写前那一档可能更高。
++		 */
++		if (entry == fallback ||
++		    zx279133_cpu_pll_program(priv, fallback)) {
++			pr_crit("pll-cpu: no lock at %lu Hz%s; CPU %s\n",
++				rate,
++				entry == fallback ? "" : " nor at the fallback rate",
++				on_pll ? "stays on the transitional parent while the clock framework still lists pll-cpu as its parent" :
++					 "is switched onto the unlocked pll-cpu by the clock framework next");
++			goto out_unlock;
++		}
++		pr_err("pll-cpu: no lock at %lu Hz, fell back to %lu Hz\n",
++		       rate, fallback->rate);
++	}
++
++	if (on_pll)
++		zx279133_cpu_mux_select(priv, ZX279133_CPU_PLL_PARENT);
++
++out_unlock:
+ 	mutex_unlock(&priv->cpu_pll_lock);
+ 	return ret;
+ }
+ 
++static u8 zx279133_a53_mux_get_parent(struct clk_hw *hw)
++{
++	return clk_mux_ops.get_parent(hw);
++}
++
++static int zx279133_a53_mux_set_parent(struct clk_hw *hw, u8 index)
++{
++	return clk_mux_ops.set_parent(hw, index);
++}
++
++/*
++ * 与 clk_mux_determine_rate_flags() 一样取“不高于请求的最快一路”，但只经第 7 路（pll-cpu）向上改频，别的父时钟按当前频率参与选择、不被改写。
++ * 第 6 路 clk416m 是可写分频、同时给 NPPT 供工作时钟（pon_nppt_wclk_mux）：照通用做法带 CLK_SET_RATE_PARENT 时，请求一个只有它能给出的频率（如原厂表的标称 688000000，clk688m 是 688128000、高于请求）就会把它改成 /4、NPPT 跟着变到 625 MHz——原厂就是这样（captures/20261129-usbboot/stock-cpufreq.log：请求 688 MHz 后 mux 为 6、clk416m 625 MHz，而 TOPCRM+0xc 的 NPPT 选择也是第 6 路）。
++ */
++static int zx279133_a53_mux_determine_rate(struct clk_hw *hw,
++					   struct clk_rate_request *req)
++{
++	struct clk_hw *parent, *best_parent = NULL;
++	unsigned long parent_rate, best = 0;
++	unsigned int i;
++
++	for (i = 0; i < clk_hw_get_num_parents(hw); i++) {
++		parent = clk_hw_get_parent_by_index(hw, i);
++		if (!parent)
++			continue;
++
++		if (i == ZX279133_CPU_PLL_PARENT) {
++			struct clk_rate_request parent_req;
++
++			clk_hw_forward_rate_request(hw, req, parent, &parent_req,
++						    req->rate);
++			if (__clk_determine_rate(parent, &parent_req))
++				continue;
++			parent_rate = parent_req.rate;
++		} else {
++			parent_rate = clk_hw_get_rate(parent);
++		}
++
++		if (parent_rate <= req->rate && parent_rate > best) {
++			best_parent = parent;
++			best = parent_rate;
++		}
++	}
++
++	if (!best_parent)
++		return -EINVAL;
++
++	req->best_parent_hw = best_parent;
++	req->best_parent_rate = best;
++	req->rate = best;
++	return 0;
++}
++
++static const struct clk_ops zx279133_a53_mux_ops = {
++	.get_parent = zx279133_a53_mux_get_parent,
++	.set_parent = zx279133_a53_mux_set_parent,
++	.determine_rate = zx279133_a53_mux_determine_rate,
++};
++
+ static const struct clk_ops zx279133_cpu_pll_ops = {
+ 	.recalc_rate = zx279133_cpu_pll_recalc_rate,
+ 	.round_rate = zx279133_cpu_pll_round_rate,
+@@ -574,6 +742,9 @@ static int zx279133_topcrm_clk_probe(struct platform_device *pdev)
+ 		const struct zx279133_topcrm_factor_desc *desc =
+ 			&topcrm_factors[index];
+ 
++		if (!desc->name)
++			continue;
++
+ 		if (index == ZX279133_PARENT_CLK1000M_CPU)
+ 			hw = devm_clk_hw_register_fixed_factor(dev, desc->name,
+ 					"pll-cpu", CLK_SET_RATE_PARENT,
+@@ -588,6 +759,27 @@ static int zx279133_topcrm_clk_probe(struct platform_device *pdev)
+ 		priv->parents[index] = hw;
+ 	}
+ 
++	priv->clk416m.reg = base + ZX279133_TOPCRM_CLK416M_DIV_CTRL;
++	priv->clk416m.shift = ZX279133_TOPCRM_CLK416M_DIV_SHIFT;
++	priv->clk416m.width = ZX279133_TOPCRM_CLK416M_DIV_WIDTH;
++	/* 按最接近取分频：设备树按标称 416666666 要这一路时也落在 /6（实际 416666667），不退到 /8。 */
++	priv->clk416m.flags = CLK_DIVIDER_ROUND_CLOSEST;
++	priv->clk416m.table = zx279133_clk416m_div_table;
++	priv->clk416m.lock = &priv->lock;
++	priv->clk416m.hw.init = CLK_HW_INIT_FW_NAME("clk416m", "pll-fpp",
++						   &zx279133_clk416m_ops,
++						   CLK_GET_RATE_NOCACHE);
++	ret = devm_clk_hw_register(dev, &priv->clk416m.hw);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to register clk416m\n");
++	priv->parents[ZX279133_PARENT_CLK416M] = &priv->clk416m.hw;
++	priv->data.hws[ZX279133_TOPCRM_CLK_CLK416M] = &priv->clk416m.hw;
++	/* 交接时（引导程序或上一个内核留下）的分频值，NPPT 的 assigned-clocks 改写它之前记一行。 */
++	dev_info(dev, "clk416m: handoff TOPCRM+0x58 %#010x, divider %u, %lu Hz\n",
++		 readl(priv->clk416m.reg),
++		 zx279133_clk416m_read_val(&priv->clk416m) + 1,
++		 clk_hw_get_rate(&priv->clk416m.hw));
++
+ 	sys_aclk_parents[0].hw = priv->parents[ZX279133_PARENT_CLK25M];
+ 	sys_aclk_parents[1].hw = priv->parents[ZX279133_PARENT_CLK100M];
+ 	sys_aclk_parents[2].hw = priv->parents[ZX279133_PARENT_CLK200M];
+@@ -646,17 +838,23 @@ static int zx279133_topcrm_clk_probe(struct platform_device *pdev)
+ 	a53_mclk_parents[5].hw = priv->parents[ZX279133_PARENT_CLK688M];
+ 	a53_mclk_parents[6].hw = priv->parents[ZX279133_PARENT_CLK416M];
+ 	a53_mclk_parents[7].hw = priv->parents[ZX279133_PARENT_CLK1000M_CPU];
+-	hw = devm_clk_hw_register_mux_parent_data_table(dev, "a53_mclk",
+-						 a53_mclk_parents,
+-						 ARRAY_SIZE(a53_mclk_parents),
+-						 CLK_GET_RATE_NOCACHE |
+-						 (IS_ENABLED(CONFIG_ZTE_ZX279133_CPUFREQ_PROBE) ?
+-						  CLK_SET_RATE_PARENT : 0),
+-						 base + ZX279133_TOPCRM_CPU_CCI_MUX_CTRL,
+-						 0, 3,
+-						 IS_ENABLED(CONFIG_ZTE_ZX279133_CPUFREQ_PROBE) ?
+-						  0 : CLK_MUX_READ_ONLY,
+-						 NULL, &priv->lock);
++	if (IS_ENABLED(CONFIG_ZTE_ZX279133_CPUFREQ_PROBE)) {
++		priv->a53_mux.reg = base + ZX279133_TOPCRM_CPU_CCI_MUX_CTRL;
++		priv->a53_mux.shift = 0;
++		priv->a53_mux.mask = ZX279133_CPU_MUX_MASK;
++		priv->a53_mux.lock = &priv->lock;
++		priv->a53_mux.hw.init = CLK_HW_INIT_PARENTS_DATA("a53_mclk",
++				a53_mclk_parents, &zx279133_a53_mux_ops,
++				CLK_GET_RATE_NOCACHE | CLK_SET_RATE_PARENT);
++		ret = devm_clk_hw_register(dev, &priv->a53_mux.hw);
++		hw = ret ? ERR_PTR(ret) : &priv->a53_mux.hw;
++	} else {
++		hw = devm_clk_hw_register_mux_parent_data_table(dev, "a53_mclk",
++				a53_mclk_parents, ARRAY_SIZE(a53_mclk_parents),
++				CLK_GET_RATE_NOCACHE,
++				base + ZX279133_TOPCRM_CPU_CCI_MUX_CTRL, 0, 3,
++				CLK_MUX_READ_ONLY, NULL, &priv->lock);
++	}
+ 	if (IS_ERR(hw))
+ 		return dev_err_probe(dev, PTR_ERR(hw),
+ 				     "failed to register a53_mclk mux\n");
+@@ -683,7 +881,7 @@ static int zx279133_topcrm_clk_probe(struct platform_device *pdev)
+ 	/*
+ 	 * Writable: the boot loader leaves the network processor on 125 MHz,
+ 	 * the factory kernel runs it from clk416m, and the device tree asks for
+-	 * that rate.
++	 * that parent.
+ 	 */
+ 	hw = zx279133_register_mux(dev, "pon_nppt_wclk_mux",
+ 				   pon_nppt_wclk_parents,
+--- a/include/dt-bindings/clock/zte,zx279133-topcrm.h
++++ b/include/dt-bindings/clock/zte,zx279133-topcrm.h
+@@ -30,5 +30,6 @@
+ #define ZX279133_TOPCRM_CLK_PON_SMAC_WCLK	25
+ #define ZX279133_TOPCRM_CLK_PON_MAC_WCLK	26
+ #define ZX279133_TOPCRM_CLK_UNI_SERDES_50M	27
++#define ZX279133_TOPCRM_CLK_CLK416M	28
+ 
+ #endif
