@@ -1,0 +1,1245 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] net: ethernet: zte: zx279133: 发送超时只在软件侧处理，运行期不关 NPPT 时钟、不拆硬件
+
+F7615MV3 第十轮实机（zte-f7615mv3 的 captures/20261127-usbroot/ramoops-008）在发送超时恢复关硬件的那一段之后挂死整机：打出 "TX did not quiesce; shutting down hardware before release" 后无声、被看门狗复位，原始 ramoops 里没有任何锁死检测输出。那一段里具体哪一步挂住没有定论：候选是“NPPT 不空时关它的时钟”（H1）与“往仍在工作的 IDM/BMU 写回交接时的旧基址与使能”（H2），两者都只到推断（zte-f7615mv3 的 build/net-port/tx-recovery-analysis.md §4）。原厂不走这条路（本机 plat_132.ko、np.ko 反汇编）：
+- 发送超时 cpu_net_timeout()（0x9ec8）只唤醒队列并刷新 trans_start；
+- ndo_stop 的 cpu_net_stop()（0xa2b4）只关 NAPI、屏蔽 IDM 中断；
+- 运行期从不关 NPPT 的时钟，唯一关 NPPT 电与时钟的低功耗路径先用 low_power_api_judge_nppt_empty()（0xf81fc）判空；
+- 唯一运行中复位 IDM 的 woe_demo_tx_idm_ser()（0x264c0）撤复位后按读指针重建环；
+- tm_initial() 一开头 spic_set_rx_en(0)（0xdf690），整套 NP 初始化的末尾 sipc_init() 才 spic_set_rx_en(1)（0x1948）。
+
+这个补丁照原厂的行为把运行期路径从“拆硬件”上挪开。挂死的根因没有定，所以凡是为避开那一段而做的改动，最高只算临时补丁，关掉了能力的算绕行（AGENTS.md#fix-classification）。每条末尾写类别、根因归属、根因确定度与证据等级。两项统一说明：
+- 适用范围：证据只到板型（F7615MV3 本机原厂模块）。代码却放在中兴微 ZX279133 的 OpenWrt target `zte` 的共用 NPPT 驱动里（SoC 层），不按板子分支；docs/CONVENTIONS.md §1.5 要求根因未定的权宜做法放板级，这里按例外处理。理由：组里只有这一块板用这个驱动，按设备树属性分板子要多一套开关，眼下没有第二块板可受益。代码注释标了“权宜、范围待定”。退出条件：接入别的 ZX279133 板之前，先拿那块板的原厂模块重核；或者根因定下、改成有依据的修法时撤掉。
+- 验证层级：主机侧构建、外部模块编译与内容级验收；真机（F7615MV3，2026-11-28，试验构建 406 加只在试验里的 txrec 标记 407）：关 SIPC 收包 40 s 并发 60 路 ping，1.1 s 后内核发送看门狗报超时，每秒一次都按“软件侧处理、硬件不动”过去，重开后收发恢复、ssh 通、整机不挂；/etc/init.d/network restart 不挂；在 OpenWrt 内 kexec 换到同一内核（走 shutdown 路径）不挂。挂死那一段本身没有再触发过，类别仍是对设计的判断。
+
+- 发送超时只在软件侧处理：该队列有积压时补一次门铃、按完成计数回收、刷新两个逻辑设备的 trans_start、有空位就唤醒该队列，限速打一行各队列的 prod/cons/pending/done；没有积压时只刷新 trans_start。不再请求恢复、不停数据面；恢复工作只剩“发送环被判坏”（回收见到越界的完成计数）一种情形。
+  - 类别：绕行。碰硬件的动作与原厂 cpu_net_timeout() 一致，多出来的补门铃与读完成计数，原厂发包路径本来就做（net_get_next_txdesc() 经函数表读完成计数，idm_cpu_tx() 每帧敲门铃）。但这一改关掉了“发送停住后自动重启硬件数据面”这项能力，挂死的那一段仍原样留着，只是不再从这里进去。原厂没有这项能力，若要改判为设计边界（接受现状），须由用户本人定。
+  - 根因归属：我方（我们的拆硬件次序）。确定度：未确定，H1、H2 未分出，证据等级为推断。
+- WAN 口最后一个用户关口、LAN 侧最后一个用户释放，都照原厂只关 NAPI 与 IDM 中断、停发送。NPPT 的配置、IDM 的环与收包页、XPCS 的运行期引用都留给下一次打开，没走完的发送打开后由回收接着收；打开失败同样不拆硬件。
+  - 类别：绕行。碰硬件的动作与原厂 cpu_net_stop() 一致，但关掉了“关口时复位、还原数据面”这项能力：down/up 不再能把卡住的 IDM 带回初始状态。
+  - 根因归属与确定度：同上。
+- NPPT 的六路时钟（idm-aclk、tm-aclk、pclk、smac/woe1/mac-wclk）与 IDM CCI 只在第一次准备时打开，此后不再关；zx279133_hardware_unprepare() 与准备失败的还原都不关。第六轮（ramoops-002）准备失败的错误路径关了时钟，0.8 ms 后 probe 尾部读 NPPT+0xb8，整机无声。
+  - 类别：绕行。与原厂常态一致（原厂运行期从不关这几路），但关掉了“口全关时给 NPPT 停时钟”这项省电能力；关时钟会不会、在什么条件下把整机拖住，作为风险原样留着。
+  - 根因归属：我方（关时钟时有在途事务，或关后仍有访问）。确定度：未确定。第六轮“关时钟后读寄存器即无声”只是时间吻合，证据等级为推断。
+- 拆建 IDM 收发环一律拒绝。环一旦建成就留在硬件手里，从不交还，因此：
+  - XSK 换缓冲池与 RSS 改表在入口直接返回 -EOPNOTSUPP，不去停数据面；AF_XDP 没要求零拷贝时会退回拷贝模式。
+  - 发送环被判坏时，数据面停下、detach，down/up 也打不开，只有重启能恢复。拆了要重建，而 CRM 复位之后 IDM 的 CPU 收发环读写指针是否归零没有核实：原厂撤复位后按读指针重建 WOE 环（idm_woe_get_band_bp_ring_rd_ptr()，np.ko 0x26624），说明那组指针跨复位保留；CPU 环若同样保留，软件从 0 重建会让 IDM 从旧位置取缓冲指针。IDM 的基址与配置字也不再写回交接时读到的旧值（删 zx279133_idm_tx_deactivate()）。
+  - 类别：绕行。关掉了 XSK 换池、RSS 改表与环重建三项能力。
+  - 根因归属：我方。确定度：“往活着的 DMA 引擎写回不属于我们的地址”是缺陷，读我们自己的源码即可确认；复位后指针是否保留未核实，证据等级为推断。
+- 连 NP/TM 一起还原，只在 IDM 的环从没建成时才会走到。LAN 侧在建好环之后才登记为用户，所以交换驱动解绑实际上总是保留硬件；还原只在“建环失败之后又释放 LAN 或改 RSS”时出现。准备失败的还原同样先判空。次序是：先关 SIPC 收包（NPPT+0x4000 bit 0），再按原厂那 13 个状态字有上限地判空（100 次 msleep(10)，照 woe_demo_tx_idm_ser()）；空了才清 hardware_prepared 并还原，不空就不还原、告警。
+  - 类别：临时补丁。判据取自原厂的低功耗关电路径，原厂运行期没有同类的还原路径可对照。这 13 个字在本机、我们的配置下实测（2026-11-28，有广播流量）：0xbc=0x08080200、0xc0=0x00000008、0xc4=0x00100410、0x200e0=0x00010000、0x280200=0x00006000 五个判忙，其余为空闲值，整台按原厂判据从不“空”，判空不过就不还原的路径在本机实际上等于不还原；原厂运行中 0x190200e0 同样读到 0x00010000。
+  - 根因归属与确定度：同第一条。
+- SIPC 的收包使能只有一处打开：zx279133_np_reset_prepare() 写入的 SPA 值去掉 bit 0，IDM 的环就绪后由 zx279133_shared_idm_prepare() 打开。关只由还原（zx279133_np_reset_restore()、zx279133_sipc_final_restore() 写回时去掉 bit 0）、准备失败的还原与 shutdown 做。原先准备一步就把收包打开，比 IDM 的环早；tm_prepare 失败时，还原又会把它永久关掉。
+  - 类别：长远可用方案。关、开两点与原厂一致：tm_initial() 一开头关，sipc_init() 在 NP 初始化末尾才开（亲验字节，反汇编）。开的时刻比原厂更晚：原厂次序里看不出 plat_132 的 IDM 环那时是否已就绪，“等环就绪才开”是我们更严的选择。本驱动原来的缺陷为亲读源码。边界：这是 NP 驱动本身的次序，依据却只来自 F7615MV3 一块板的 np.ko，而代码作用于整个 SoC 层；开机时 SIPC 打开的时刻变了，没上机。现在不做最佳方案：要把范围证实到 SoC 层，需要另一块 ZX279133 板的原厂 np.ko 对照，眼下没有。升级做法：拿到第二块板的原厂模块后核对同一对调用。
+  - 根因归属：我方。确定度：已确定。
+- shutdown：关两个 XMAC 的收、停 NAPI、中断与发送、关 XMAC 的发，再关 SIPC 收包，有上限地等排空（等不到也往下走），然后用 CRM 复位 IDM。不再写回旧基址，也不再关 route。
+  - 类别：临时补丁。次序与交接时的 zx279133_np_quiesce() 相同。第十轮的 ramoops-008 第 177–183 行记着：原厂 NP 还在跑时关收包、复位 IDM，之后 NPPT 复位与初始化完成、起机正常（亲读日志）。“IDM 复位就停住了 DMA”是由交接后能起机推断的，shutdown 这条路径本身没上机。
+  - 根因归属：我方（原来写回旧基址）。确定度：缺陷已确定（亲读源码），新做法的效果为推断。
+- hardware_prepared 在还原 NP/TM 之前清，清时持 lan_mmio_lock 与 tx_lock，再 synchronize_net()。
+  - 类别：长远可用方案。“标志在关时钟之后才清”是我们代码里的次序缺陷，修法不依赖硬件假设。边界：
+    - 还原之前的关 SIPC 与判空仍在标志清之前；
+    - 调试控制台 "cnt" 之类只看标志、不取锁的读者仍有极短的窗口。时钟不再关，读到的只是正在还原的值，不会挂。
+  - 现在不做最佳方案：这些读者都是调试用途，收益不值得为它们改锁结构。升级做法：把所有直接读写 NPPT 的读者统一挪到 datapath_lock 下。
+  - 根因归属：我方。确定度：已确定，证据等级为亲读源码。
+- probe 尾部的原厂配置重写与寄存器快照只在硬件已准备时做。
+  - 类别：长远可用方案。硬件没准备时 NPPT 里没有本驱动的配置，重写原厂配置与打快照都没有意义，跳过即对。边界：交换驱动 probe 推迟、之后再成功时，“交换芯片复位之后再写一遍原厂配置”这一步仍然赶不上。这个问题在本补丁之前就有，原先的写法同样赶不上。现在不做最佳方案：要改到交换驱动就绪的回调里，牵动交换驱动。升级做法：挪到 datapath_set_ready(true) 那一步。
+  - 根因归属：我方。确定度：已确定，证据等级为亲读源码。
+- 调试控制台直接读写 NPPT 窗口的 reg/regw/regs/nr/nw/nd/nwp 在 datapath_lock 下执行，硬件未准备时返回 -ENODEV。
+  - 类别：临时补丁。只守了直接读写窗口的这七条，经 SPA、ERAM、RED 间接口访问 NPPT 的其它命令（含读调试节点时的 SPA 间接读）没有守，修得不完整。时钟不再关，那些命令不会把板子拖住，只可能读写到未准备的块。根因修法：所有碰 NPPT 的命令经一个持 datapath_lock、查 hardware_prepared 的入口分派。
+  - 根因归属：我方。确定度：已确定，证据等级为亲读源码。
+
+绕行与临时补丁按 AGENTS.md#temporary-workaround 登记在 zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件（tx-timeout-vendor）”，代码里各处注释标了“临时规避”并指向这一条。真正的修法排在“上机定出 H1/H2、本机空闲判据与复位后的环指针”之后：
+1. 用 407 的逐步标记与 idle 命令读出空闲判据；
+2. 再在一次专门的上机里核实 CRM 复位后 IDM 的 CPU 环指针；
+3. 照原厂 SER 的次序设计有硬件依据的拆建与恢复，把关掉的能力（自动恢复、关口复位、省电门控、XSK/RSS 重配、环重建）逐项接回。
+
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -2072,15 +2072,6 @@
+ 	writel(0x00003d00, idm + 0x040c);
+ }
+ 
+-static void zx279133_idm_tx_deconfigure(struct zx279133_eth *eth)
+-{
+-	void __iomem *idm = eth->base + ZX279133_IDM_BASE;
+-	int i;
+-
+-	for (i = 0; i < ARRAY_SIZE(zx279133_idm_cfg_offsets); i++)
+-		writel(eth->idm_cfg_saved[i], idm + zx279133_idm_cfg_offsets[i]);
+-}
+-
+ int zx279133_idm_tx_prepare(struct zx279133_eth *eth)
+ {
+ 	size_t size = sizeof(*eth->tx_descs) * ZX279133_IDM_TX_QUEUES *
+@@ -2123,13 +2114,6 @@
+ 	return 0;
+ }
+ 
+-void zx279133_idm_tx_deactivate(struct zx279133_eth *eth)
+-{
+-	writel(eth->idm_tx_base_saved,
+-	       eth->base + ZX279133_IDM_BASE + ZX279133_IDM_TX_BASE);
+-	zx279133_idm_tx_deconfigure(eth);
+-}
+-
+ static void zx279133_idm_tx_release_queue(struct zx279133_eth *eth,
+ 					  unsigned int queue)
+ {
+@@ -2200,7 +2184,8 @@
+ 		zx279133_idm_tx_release_queue(eth, i);
+ 	spin_unlock_bh(&eth->tx_lock);
+ 
+-	if (hardware_alive)
+-		zx279133_idm_tx_deactivate(eth);
++	/*
++	 * IDM 的基址与配置字不写回交接时的旧值：旧值是 0 或原厂内核的地址，IDM 再取一次描述符或缓冲指针就打到别处。眼下没有调用者：IDM 的环建成后不再交还（zx279133_idm_teardown()），等复位后环指针的行为核实、拆建重新接回时再用。
++	 */
+ 	eth->tx_prepared = false;
+ }
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -655,8 +655,29 @@
+ 	zx279133_red_gate_restore(eth, gate);
+ }
+ 
++/*
++ * 临时规避（临时补丁；权宜、范围待定），见 zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件（tx-timeout-vendor）”。
++ * 准备失败时的还原（probe 失败也走这里）：先关 SIPC 收包、有上限地等 NPPT 空（zx279133_nppt_wait_idle()），空了才把 NP/TM 的配置还原；不空就不动并告警，各块的配置与 *_prepared 标志留着，下一次准备从现状重来。时钟与 CCI 不关。
++ */
++static void zx279133_hardware_prepare_unwind(struct zx279133_eth *eth,
++					     bool np_prepared)
++{
++	zx279133_sipc_rx_set(eth, false);
++	if (!zx279133_nppt_wait_idle(eth, "failed prepare")) {
++		dev_warn(eth->dev,
++			 "the NPPT is busy after a failed prepare; its configuration is left in place\n");
++		return;
++	}
++	if (np_prepared) {
++		zx279133_route_set(eth, false);
++		zx279133_np_restore(eth);
++	}
++	zx279133_tm_restore(eth);
++}
++
+ int zx279133_hardware_prepare(struct zx279133_eth *eth)
+ {
++	bool np_prepared = false;
+ 	int ret;
+ 	u32 gate;
+ 
+@@ -684,13 +705,21 @@
+ 	if (READ_ONCE(eth->hardware_prepared))
+ 		return 0;
+ 
+-	ret = zx279133_idm_cci_enable(eth);
+-	if (ret)
+-		return ret;
+-
+-	ret = clk_bulk_prepare_enable(ARRAY_SIZE(eth->clocks), eth->clocks);
+-	if (ret)
+-		goto err_cci_restore;
++	/*
++	 * 临时规避（绕行；权宜、范围待定），见 zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件（tx-timeout-vendor）”。
++	 * 时钟与 IDM CCI 只在第一次准备时打开，之后不再关：原厂运行期从不关 NPPT 的这几路门控（plat_132.ko 的 pon_soc_pon_*_clk_init() 只置位；原厂运行内核里它们的 enable、prepare 计数都是 0，docs/07 ①），原厂唯一关 NPPT 电与时钟的低功耗路径也先判空再关。门控着的 NPPT 被访问会把整机拖住、不出任何打印（F7615MV3 第六轮 ramoops-002：准备失败的错误路径关了时钟，0.8 ms 后读 NPPT+0xb8，整机无声）。
++	 */
++	if (!eth->clocks_on) {
++		ret = zx279133_idm_cci_enable(eth);
++		if (ret)
++			return ret;
++		ret = clk_bulk_prepare_enable(ARRAY_SIZE(eth->clocks), eth->clocks);
++		if (ret) {
++			zx279133_idm_cci_restore(eth);
++			return ret;
++		}
++		eth->clocks_on = true;
++	}
+ 
+ 	ret = zx279133_tm_prepare(eth);
+ 	if (ret) {
+@@ -724,7 +753,7 @@
+ 	zx279133_red_gate_restore(eth, gate);
+ 	ret = zx279133_np_prepare(eth);
+ 	if (ret)
+-		goto err_tm_restore;
++		goto err_unwind;
+ 	/*
+ 	 * The NPPT now holds the 9132's configuration and the switch
+ 	 * driver has programmed the four port MACs into it.  A later
+@@ -768,23 +797,36 @@
+ 	return 0;
+ 
+ err_route_off:
+-	zx279133_route_set(eth, false);
+-	zx279133_np_restore(eth);
+-err_tm_restore:
+-	zx279133_tm_restore(eth);
+-	clk_bulk_disable_unprepare(ARRAY_SIZE(eth->clocks), eth->clocks);
+-err_cci_restore:
+-	zx279133_idm_cci_restore(eth);
++	np_prepared = true;
++err_unwind:
++	zx279133_hardware_prepare_unwind(eth, np_prepared);
+ 	return ret;
+ }
+ 
++/*
++ * 先让 hardware_prepared 变假、再动硬件，并与读者互斥：持 lan_mmio_lock 挡住交换驱动经 nppt_read/nppt_write 的访问，持 tx_lock 挡住发送、超时与回收，synchronize_net() 等已过检查的软中断读者走完。调用方持 datapath_lock（调试控制台、流卸载、wanid 等读者在它下面检查）。
++ */
++void zx279133_hardware_prepared_clear(struct zx279133_eth *eth)
++{
++	mutex_lock(&eth->lan_mmio_lock);
++	spin_lock_bh(&eth->tx_lock);
++	WRITE_ONCE(eth->hardware_prepared, false);
++	spin_unlock_bh(&eth->tx_lock);
++	mutex_unlock(&eth->lan_mmio_lock);
++	synchronize_net();
++}
++
++/*
++ * 还原 NP/TM 的配置。只由 zx279133_hardware_teardown() 在 IDM 的环不在、SIPC 收包已关、NPPT 已判空之后调用；时钟与 IDM CCI 不关（zx279133_hardware_prepare() 开头的说明）。
++ */
+ void zx279133_hardware_unprepare(struct zx279133_eth *eth)
+ {
+ 	int ret;
+ 
+-	if (!eth->hardware_prepared)
++	if (!READ_ONCE(eth->hardware_prepared))
+ 		return;
+ 
++	zx279133_hardware_prepared_clear(eth);
+ 	zx279133_ptp_stop(eth);
+ 	zx279133_xmac_set_enabled(eth, false);
+ 	zx279133_flow_offload_flush(eth);
+@@ -800,9 +842,6 @@
+ 	zx279133_route_set(eth, false);
+ 	zx279133_np_restore(eth);
+ 	zx279133_tm_restore(eth);
+-	clk_bulk_disable_unprepare(ARRAY_SIZE(eth->clocks), eth->clocks);
+-	zx279133_idm_cci_restore(eth);
+-	eth->hardware_prepared = false;
+ }
+ 
+ static void zx279133_rx_mode_work_cancel(void *data)
+@@ -1449,11 +1488,19 @@
+ 	 * they reset the chip's MACs on the way, which takes the traffic
+ 	 * manager's configuration with it.  So the vendor's configuration is
+ 	 * written again, here, after every driver has had its say.
++	 *
++	 * 只在硬件已准备时做：交换驱动拿不到数据面（准备失败）时 NPPT 没有本驱动的配置，这时读写它没有意义（F7615MV3 第六轮 ramoops-002 准备失败后在这里读 NPPT+0xb8，那时时钟已被关，整机无声）。
+ 	 */
+-	zx279133_nppt_vendor_reconfigure(eth);
++	mutex_lock(&eth->datapath_lock);
++	if (READ_ONCE(eth->hardware_prepared)) {
++		zx279133_nppt_vendor_reconfigure(eth);
+ 
+-	/* The register image, printed once, after every driver has had its say. */
+-	zx279133_diag_dump(eth);
++		/* The register image, printed once, after every driver has had its say. */
++		zx279133_diag_dump(eth);
++	} else {
++		dev_warn(dev, "the NPPT is not prepared (the switch did not get the datapath); its vendor reconfiguration and register image are skipped\n");
++	}
++	mutex_unlock(&eth->datapath_lock);
+ 
+ 	return 0;
+ }
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -36,6 +36,8 @@
+ 
+ static void zx279133_tx_recovery_work(struct work_struct *work);
+ static int zx279133_datapath_restore_failed_locked(struct zx279133_eth *eth);
++static bool zx279133_idm_teardown(struct zx279133_eth *eth);
++static void zx279133_shared_rx_stop(struct zx279133_eth *eth);
+ 
+ void zx279133_tx_recovery_init(struct zx279133_eth *eth)
+ {
+@@ -146,26 +148,39 @@
+ 		!eth->tx_recovery_disabled && !READ_ONCE(eth->datapath_failed);
+ }
+ 
++/*
++ * 打开数据面的软件一侧。IDM 的环还在硬件手里时（上一次关口只关了 NAPI 与中断，照原厂 cpu_net_stop()）原样接着用，不重建；环被判坏（tx_fault_queues）时要交还重建，zx279133_idm_teardown() 拒绝就不打开。环不在（从没建成）才建环。SIPC 的收包使能只在这里、环就绪之后打开（zx279133_np_reset_prepare() 上方的说明）。
++ */
+ static int zx279133_shared_idm_prepare(struct zx279133_eth *eth)
+ {
+ 	unsigned int i;
++	bool rearm;
+ 	int ret;
+ 
+-	ret = zx279133_idm_tx_prepare(eth);
+-	if (ret)
+-		return ret;
+-
+-	ret = zx279133_idm_rx_prepare(eth);
+-	if (ret) {
+-		zx279133_idm_tx_release(eth, true);
+-		return ret;
++	if (eth->tx_fault_queues && (eth->tx_prepared || eth->rx_prepared) &&
++	    !zx279133_idm_teardown(eth))
++		return -EBUSY;
++	if (!eth->tx_prepared) {
++		ret = zx279133_idm_tx_prepare(eth);
++		if (ret)
++			return ret;
+ 	}
++	if (!eth->rx_prepared) {
++		/* 建不成时发送环留着：IDM 仍指着本驱动的一致性内存，下一次只补建收包环 */
++		ret = zx279133_idm_rx_prepare(eth);
++		if (ret)
++			return ret;
++	}
++	zx279133_sipc_rx_set(eth, true);
+ 
+-	page_pool_enable_direct_recycling(eth->rx_page_pool, &eth->napi);
+-	page_pool_enable_direct_recycling(eth->lan_rx_page_pool, &eth->lan_napi);
+-	napi_enable(&eth->lan_napi);
+-	napi_enable(&eth->napi);
+-	WRITE_ONCE(eth->napi_enabled, true);
++	if (!eth->napi_enabled) {
++		page_pool_enable_direct_recycling(eth->rx_page_pool, &eth->napi);
++		page_pool_enable_direct_recycling(eth->lan_rx_page_pool,
++						  &eth->lan_napi);
++		napi_enable(&eth->lan_napi);
++		napi_enable(&eth->napi);
++		WRITE_ONCE(eth->napi_enabled, true);
++	}
+ 	spin_lock_bh(&eth->tx_lock);
+ 	eth->tx_epoch++;
+ 	eth->tx_recovery_queues = 0;
+@@ -173,23 +188,23 @@
+ 	for (i = 0; i < ZX279133_CPU_TX_QUEUES; i++)
+ 		eth->tx_recovery_baseline[i] = eth->tx[i].completed;
+ 	WRITE_ONCE(eth->tx_stopping, false);
++	/* 关口时没走完的发送仍在环里，由回收接着收 */
++	rearm = zx279133_idm_tx_pending(eth);
+ 	spin_unlock_bh(&eth->tx_lock);
++	if (rearm)
++		mod_delayed_work(system_wq, &eth->tx_reclaim_work,
++				 msecs_to_jiffies(ZX279133_TX_RECLAIM_DELAY_MS));
+ 
+ 	return 0;
+ }
+ 
++/* 打开失败时撤回软件一侧；硬件与 IDM 的环原样留着，同关口 */
+ static void zx279133_shared_idm_abort(struct zx279133_eth *eth)
+ {
+ 	spin_lock_bh(&eth->tx_lock);
+ 	WRITE_ONCE(eth->tx_stopping, true);
+ 	spin_unlock_bh(&eth->tx_lock);
+-	napi_disable(&eth->lan_napi);
+-	napi_disable(&eth->napi);
+-	WRITE_ONCE(eth->napi_enabled, false);
+-	page_pool_disable_direct_recycling(eth->rx_page_pool);
+-	page_pool_disable_direct_recycling(eth->lan_rx_page_pool);
+-	zx279133_idm_rx_release(eth);
+-	zx279133_idm_tx_release(eth, true);
++	zx279133_shared_rx_stop(eth);
+ }
+ 
+ static void zx279133_shared_rx_start(struct zx279133_eth *eth)
+@@ -201,10 +216,14 @@
+ 	WRITE_ONCE(eth->rx_running, true);
+ 	zx279133_idm_set_masked(eth, ZX279133_IDM_UNHANDLED_MASK, true);
+ 	spin_unlock_irq(&eth->irq_lock);
+-	enable_irq(eth->irqs[1]);
+-	eth->rx_irq_enabled = true;
+-	enable_irq(eth->irqs[4]);
+-	eth->idm_local_irq_enabled = true;
++	if (!eth->rx_irq_enabled) {
++		enable_irq(eth->irqs[1]);
++		eth->rx_irq_enabled = true;
++	}
++	if (!eth->idm_local_irq_enabled) {
++		enable_irq(eth->irqs[4]);
++		eth->idm_local_irq_enabled = true;
++	}
+ 	spin_lock_irq(&eth->irq_lock);
+ 	zx279133_idm_set_masked(eth, ZX279133_IDM_NAPI_MASK, false);
+ 	spin_unlock_irq(&eth->irq_lock);
+@@ -290,29 +309,56 @@
+ 	spin_unlock_bh(&eth->tx_lock);
+ }
+ 
+-static void zx279133_shared_idm_release(struct zx279133_eth *eth,
+-					struct net_device *ndev,
+-					bool tx_quiesced)
++/*
++ * 临时规避（绕行；权宜、范围待定），见 zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件（tx-timeout-vendor）”。
++ * 把 IDM 的收发环交还给软件（XSK 换缓冲池、RSS 改表、发送环被判坏后重建、LAN 侧最后一个用户释放）：环还在硬件手里时一律拒绝，什么都不动。交还之后要重建环，而 CRM 复位之后 IDM 的 CPU 收发环读写指针是否归零没有核实：原厂 woe_demo_tx_idm_ser() 撤复位之后按读指针（idm_woe_get_band_bp_ring_rd_ptr()，np.ko 0x26624）重建环，WOE 频段的指针跨复位保留；CPU 环若同样保留，软件从 0 重建会让 IDM 从旧位置取缓冲指针，DMA 打到地址 0 或已释放的页。环本来就不在（从没建成）时返回真。调用方先停 NAPI、中断与 CPU 发送。
++ */
++static bool zx279133_idm_teardown(struct zx279133_eth *eth)
++{
++	if (!eth->tx_prepared && !eth->rx_prepared)
++		return true;
++	netdev_warn(eth->ndev,
++		    "the IDM rings stay with the hardware: rebuilding them after an IDM reset is not verified, so nothing is torn down\n");
++	return false;
++}
++
++/*
++ * 连 NP/TM 一起还原（LAN 侧最后一个用户走了，即交换驱动解绑或 probe 失败；RSS 要重写微码）。环建成之后从不交还，所以实际只在“环从没建成”时走到还原；关 SIPC 后判空是临时规避（临时补丁；权宜、范围待定），见 zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件（tx-timeout-vendor）”。IDM 的环还在就整个不拆（zx279133_idm_teardown()）；环不在时先关 SIPC 收包、按原厂判空（zx279133_nppt_wait_idle()），空了才清 hardware_prepared、关 LAN 侧寄存器访问、还原 NP/TM（zx279133_hardware_unprepare()，时钟与 CCI 照原厂一直开着）、放开 XPCS 的运行期引用；不空就不还原、告警，SIPC 收包关着（没有环，开着也无处可收），下一次 zx279133_shared_idm_prepare() 建好环再开。调用方持 datapath_lock，先停 NAPI、中断与 CPU 发送；WAN 的 phylink 若在跑，调用方持 RTNL。
++ */
++static bool zx279133_hardware_teardown(struct zx279133_eth *eth)
+ {
+-	if (!ndev)
+-		ndev = eth->ndev;
++	if (!READ_ONCE(eth->hardware_prepared))
++		return true;
++	if (!zx279133_idm_teardown(eth))
++		return false;
++	zx279133_sipc_rx_set(eth, false);
++	if (!zx279133_nppt_wait_idle(eth, "hardware teardown")) {
++		netdev_warn(eth->ndev,
++			    "the NPPT is busy; its configuration is left in place\n");
++		return false;
++	}
+ 	zx279133_lan_mmio_set(eth, false);
+-	if (!tx_quiesced) {
+-		netdev_warn(ndev,
+-			    "TX did not quiesce; shutting down hardware before release\n");
+-		zx279133_xmac_set_enabled(eth, false);
+-		zx279133_route_set(eth, false);
+-		/* Stop future IDM fetches from the DMA-coherent descriptor ring
+-		 * while its clocks are still available. Pending payload mappings are
+-		 * released only after the remaining NPPT pipeline is shut down.
+-		 */
+-		zx279133_idm_tx_deactivate(eth);
+-		zx279133_hardware_unprepare(eth);
++	zx279133_wan_phylink_stop(eth);
++	zx279133_hardware_unprepare(eth);
++	if (eth->xpcs_runtime_held) {
++		pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
++		eth->xpcs_runtime_held = false;
+ 	}
+-	zx279133_idm_tx_release(eth, tx_quiesced);
+-	if (tx_quiesced)
+-		zx279133_hardware_unprepare(eth);
+-	zx279133_idm_rx_release(eth);
++	return true;
++}
++
++/* 拿 XPCS 的运行期引用：它随硬件的生命期，由 zx279133_hardware_teardown() 放开 */
++static int zx279133_xpcs_runtime_get(struct zx279133_eth *eth)
++{
++	int ret;
++
++	if (eth->xpcs_runtime_held)
++		return 0;
++	ret = pm_runtime_resume_and_get(eth->xpcs_mdiodev->bus->parent);
++	if (ret < 0)
++		return ret;
++	eth->xpcs_runtime_held = true;
++	return 0;
+ }
+ 
+ /* Caller holds datapath_lock; never attach a quarantined ring. */
+@@ -349,6 +395,7 @@
+ 	}
+ 
+ 	if (first_user) {
++		/* 硬件与 IDM 的环在上一次关口后仍留着时，这两步只补软件一侧 */
+ 		ret = zx279133_hardware_prepare(eth);
+ 		if (ret)
+ 			goto out_unlock;
+@@ -357,14 +404,13 @@
+ 		 * hardware lifetime. hardware_unprepare() clears PCS bypass and
+ 		 * must run before the last reference is dropped.
+ 		 */
+-		ret = pm_runtime_resume_and_get(eth->xpcs_mdiodev->bus->parent);
++		ret = zx279133_xpcs_runtime_get(eth);
+ 		if (ret < 0)
+-			goto err_hardware_unprepare;
+-		eth->xpcs_runtime_held = true;
++			goto out_unlock;
+ 
+ 		ret = zx279133_shared_idm_prepare(eth);
+ 		if (ret)
+-			goto err_hardware_unprepare;
++			goto out_unlock;
+ 	}
+ 
+ 	ret = phylink_of_phy_connect(eth->phylink, ndev->dev.parent->of_node, 0);
+@@ -389,17 +435,10 @@
+ 
+ 	return 0;
+ 
++	/* 打开失败不拆硬件：硬件与 IDM 的环留着，同关口 */
+ err_idm_abort:
+ 	if (first_user)
+ 		zx279133_shared_idm_abort(eth);
+-err_hardware_unprepare:
+-	if (first_user) {
+-		zx279133_hardware_unprepare(eth);
+-		if (eth->xpcs_runtime_held) {
+-			pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
+-			eth->xpcs_runtime_held = false;
+-		}
+-	}
+ out_unlock:
+ 	mutex_unlock(&eth->datapath_lock);
+ 	return ret;
+@@ -413,14 +452,8 @@
+ }
+ 
+ /*
+- * Leave the NPPT quiet for whatever runs next. Nothing else stops it on
+- * reboot or kexec: the LAN switch keeps its share of the datapath until it
+- * is removed, so frames still arriving would be written by DMA into memory
+- * that a kexec'ed kernel already uses. Close both MACs so that nothing more
+- * comes in, then stop the interrupts and the IDM descriptor fetches, and
+- * leave the rest as it is: undoing the whole setup here with
+- * zx279133_hardware_unprepare() was followed by a reset of the board about
+- * a second later, every time.
++ * 临时规避（临时补丁；权宜、范围待定），见 zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件（tx-timeout-vendor）”。
++ * 重启或 kexec 之前让 NPPT 停下来：LAN 交换一直占着数据面，不停的话还在进来的帧会经 DMA 写进下一个内核已经在用的内存。先关两个 XMAC 的收、停 NAPI 与中断、停 CPU 发送，再关 XMAC 的发；然后关 SIPC 收包、有上限地等 NPPT 排空（zx279133_nppt_wait_idle()，等不到也往下走），再用 CRM 复位 IDM，IDM 就不再取描述符、不再写缓冲。次序与交接时的 zx279133_np_quiesce() 相同：那里关收包后只等 10 ms 就复位 IDM，F7615MV3 第八轮起每次交接都在原厂 NP 还在收发时这样做过，没有出事；本内核之后不再用这些环，复位后不必重建。NP 的其它配置不还原：cnjn 在 SR1010 上记过，在这里整套 zx279133_hardware_unprepare()（当时还会关 NPPT 的时钟）之后约 1 s 整板复位，每次都是。
+  */
+ void zx279133_shutdown(struct zx279133_eth *eth)
+ {
+@@ -442,8 +475,9 @@
+ 		zx279133_xmac_close(eth, zx279133_xmac_base(),
+ 				    ZX279133_XMAC_TX_CTRL);
+ 		mutex_unlock(&eth->xmac_lock);
+-		zx279133_route_set(eth, false);
+-		zx279133_idm_tx_deactivate(eth);
++		zx279133_sipc_rx_set(eth, false);
++		zx279133_nppt_wait_idle(eth, "shutdown");
++		zx279133_idm_crm_reset(eth);
+ 	}
+ 	mutex_unlock(&eth->datapath_lock);
+ }
+@@ -462,27 +496,22 @@
+ 		zx279133_wan_phylink_stop(eth);
+ 		phylink_disconnect_phy(eth->phylink);
+ 		eth->datapath_users &= ~ZX279133_DATAPATH_USER_WAN;
+-		goto put_runtime;
++		goto out_unlock;
+ 	}
++	/*
++	 * 最后一个用户也照原厂 cpu_net_stop() 只关 NAPI 与 IDM 中断、停发送：NPPT 的配置、IDM 的环与收包页、时钟、XPCS 的运行期引用都留给下一次打开。没走完的发送留在环里，打开后由回收接着收。临时规避（绕行；权宜、范围待定），见 zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件（tx-timeout-vendor）”。
++	 */
+ 	if (last_user)
+ 		zx279133_shared_rx_stop(eth);
+ 	tx_quiesced = zx279133_shared_tx_pause(eth);
+ 	zx279133_wan_phylink_stop(eth);
+ 	phylink_disconnect_phy(eth->phylink);
+ 	eth->datapath_users &= ~ZX279133_DATAPATH_USER_WAN;
+-	if (last_user) {
+-		zx279133_shared_idm_release(eth, ndev, tx_quiesced);
+-	} else {
+-		if (!tx_quiesced)
+-			netdev_warn(ndev,
+-				    "shared TX did not quiesce while LAN remains active\n");
++	if (!tx_quiesced)
++		netdev_warn(ndev,
++			    "shared TX still owned by the IDM at stop; it stays with the hardware\n");
++	if (!last_user)
+ 		zx279133_shared_tx_resume(eth);
+-	}
+-put_runtime:
+-	if (last_user && eth->xpcs_runtime_held) {
+-		pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
+-		eth->xpcs_runtime_held = false;
+-	}
+ out_unlock:
+ 	mutex_unlock(&eth->datapath_lock);
+ 
+@@ -987,40 +1016,46 @@
+ 	return nxmit ?: ret;
+ }
+ 
+-/* Caller holds datapath_lock across suspend, configuration and resume. */
+-static void zx279133_datapath_suspend(struct zx279133_eth *eth)
++/*
++ * Caller holds datapath_lock across suspend, configuration and resume.
++ *
++ * 停下数据面并交还 IDM 的环（full 时连 NP/TM 一起还原），给 XSK 换缓冲池、RSS 改表、发送环被判坏时用。IDM 的环还在就一律交还不了（zx279133_idm_teardown()），所以眼下只有“环从没建成”时才真的拆；拆不了就什么都不动、返回 -EBUSY，数据面这时停着（detach、NAPI 与中断关、发送停），由调用方 zx279133_datapath_resume() 原样再跑起来，或留着等重启。
++ */
++static int zx279133_datapath_suspend(struct zx279133_eth *eth, bool full)
+ {
+-	bool tx_quiesced;
++	bool done;
+ 
+-	zx279133_lan_mmio_set(eth, false);
+ 	netif_device_detach(eth->ndev);
+ 	if (eth->lan_ndev) {
+ 		netif_device_detach(eth->lan_ndev);
+ 		netif_carrier_off(eth->lan_ndev);
+ 	}
+-	if (!eth->hardware_prepared) {
+-		WRITE_ONCE(eth->datapath_failed, true);
+-		return;
+-	}
+-	zx279133_shared_rx_stop(eth);
+-	tx_quiesced = zx279133_shared_tx_pause(eth);
+-	zx279133_wan_phylink_stop(eth);
+-	zx279133_shared_idm_release(eth, eth->ndev, tx_quiesced);
+ 	WRITE_ONCE(eth->datapath_failed, true);
++	if (!eth->hardware_prepared)
++		return 0;
++	zx279133_shared_rx_stop(eth);
++	zx279133_shared_tx_pause(eth);
++	done = full ? zx279133_hardware_teardown(eth) :
++		      zx279133_idm_teardown(eth);
++	return done ? 0 : -EBUSY;
+ }
+ 
++/*
++ * 重新跑起数据面：硬件没准备就准备，IDM 的环交还过就重建（重建好再开 SIPC 收包），其余只补软件一侧。失败不拆硬件，数据面留在停着的状态（datapath_failed），等下一次关口再开。
++ */
+ static int zx279133_datapath_resume(struct zx279133_eth *eth, bool require_hash)
+ {
+-	int ret;
++	int ret = 0;
+ 
+-	ret = zx279133_hardware_prepare(eth);
++	if (!READ_ONCE(eth->hardware_prepared))
++		ret = zx279133_hardware_prepare(eth);
++	if (!ret)
++		ret = zx279133_xpcs_runtime_get(eth);
+ 	if (!ret && require_hash && !eth->rx_hash_active)
+ 		ret = -EOPNOTSUPP;
+ 	if (!ret)
+ 		ret = zx279133_shared_idm_prepare(eth);
+ 	if (ret) {
+-		if (READ_ONCE(eth->hardware_prepared))
+-			zx279133_hardware_unprepare(eth);
+ 		WRITE_ONCE(eth->datapath_failed, true);
+ 		spin_lock_bh(&eth->tx_lock);
+ 		WRITE_ONCE(eth->tx_stopping, true);
+@@ -1058,7 +1093,7 @@
+ 		container_of(to_delayed_work(work), struct zx279133_eth,
+ 			     tx_recovery_work);
+ 	unsigned long queues;
+-	bool restart, needed = false;
++	bool restart;
+ 	unsigned int i;
+ 	int ret;
+ 
+@@ -1083,29 +1118,16 @@
+ 		eth->tx_recovery_queues = 0;
+ 		goto out_tx_unlock;
+ 	}
+-	eth->tx_recovery_active = true;
+-	for (i = 0; i < ZX279133_CPU_TX_QUEUES; i++) {
+-		if (!(queues & BIT(i)))
+-			continue;
+-		if (!(eth->tx_fault_queues & BIT(i))) {
+-			zx279133_idm_tx_flush_queue_locked(eth, i);
+-			zx279133_idm_tx_reclaim_queue_locked(eth, i);
+-		}
+-		if ((eth->tx_fault_queues & BIT(i)) ||
+-		    (eth->tx[i].pending &&
+-		     eth->tx[i].done == eth->tx_recovery_done[i]))
+-			needed = true;
+-	}
+ 	eth->tx_recovery_queues = 0;
+-	if (!needed) {
+-		eth->tx_recovery_active = false;
++	/*
++	 * 只有发送环被判坏（回收见到越界的完成计数，tx_fault_queues）才重建环。发送超时与积压不来这里：照原厂 cpu_net_timeout()，它们只在软件侧处理（zx279133_tx_timeout_common()），硬件接着跑。
++	 */
++	if (!(eth->tx_fault_queues & queues)) {
+ 		spin_unlock_bh(&eth->tx_lock);
+-		/* A failed LAN quiesce may have requested recovery while paused.
+-		 * Progress can make a restart unnecessary, but WAN still needs TX.
+-		 */
+ 		zx279133_shared_tx_resume(eth);
+ 		goto out_unlock;
+ 	}
++	eth->tx_recovery_active = true;
+ 	if (eth->tx_recovery_attempted)
+ 		for (i = 0; i < ZX279133_CPU_TX_QUEUES; i++)
+ 			if (eth->tx[i].completed != eth->tx_recovery_baseline[i]) {
+@@ -1116,11 +1138,12 @@
+ 	eth->tx_recovery_attempted = true;
+ 	spin_unlock_bh(&eth->tx_lock);
+ 
+-	zx279133_datapath_suspend(eth);
+-	/* Without a valid completion since the previous restart, stop safely
+-	 * instead of turning repeated watchdog notifications into a reset loop.
++	/*
++	 * 环被判坏要交还重建，而 zx279133_idm_teardown() 在环还在时一律拒绝：这里停下数据面、detach，之后 down/up 的打开同样被拒，只有重启能恢复（临时规避，见 zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件（tx-timeout-vendor）”）。
+ 	 */
+-	ret = restart ? zx279133_datapath_resume(eth, false) : -EIO;
++	ret = zx279133_datapath_suspend(eth, false);
++	if (!ret)
++		ret = restart ? zx279133_datapath_resume(eth, false) : -EIO;
+ 	spin_lock_bh(&eth->tx_lock);
+ 	if (ret)
+ 		eth->tx_recovery_failures++;
+@@ -1133,10 +1156,10 @@
+ 	spin_unlock_bh(&eth->tx_lock);
+ 	if (ret)
+ 		netdev_err(eth->ndev,
+-			   "shared TX recovery failed (%d); datapath detached until down/up\n",
++			   "shared TX ring fault (%d): the IDM rings are not rebuilt; datapath detached until reboot\n",
+ 			   ret);
+ 	else
+-		netdev_warn(eth->ndev, "shared TX datapath restarted\n");
++		netdev_warn(eth->ndev, "shared TX rings rebuilt after a ring fault\n");
+ 	goto out_unlock;
+ 
+ out_tx_unlock:
+@@ -1170,6 +1193,15 @@
+ 	}
+ 
+ 	mutex_lock(&eth->datapath_lock);
++	/*
++	 * 换池要交还、重建 IDM 的收包环，而环一旦建成就留在硬件手里（关口只关 NAPI 与中断）、zx279133_idm_teardown() 不拆：环在就直接拒绝，不去停数据面（临时规避，见 zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件（tx-timeout-vendor）”）。AF_XDP 没要求零拷贝时会退回拷贝模式。
++	 */
++	if (eth->tx_prepared || eth->rx_prepared) {
++		mutex_unlock(&eth->datapath_lock);
++		if (pool)
++			xsk_pool_dma_unmap(pool, DMA_ATTR_SKIP_CPU_SYNC);
++		return -EOPNOTSUPP;
++	}
+ 	if (!eth->datapath_users) {
+ 		WRITE_ONCE(eth->xsk_pool, pool);
+ 		idle = true;
+@@ -1177,7 +1209,19 @@
+ 		goto out_unmap_old;
+ 	}
+ 
+-	zx279133_datapath_suspend(eth);
++	ret = zx279133_datapath_suspend(eth, false);
++	if (ret) {
++		/* 没有拆：数据面原样跑下去，换池失败 */
++		restore = zx279133_datapath_resume(eth, false);
++		if (restore)
++			netdev_err(eth->ndev,
++				   "failed to restart the datapath after a refused XSK pool change: %d\n",
++				   restore);
++		mutex_unlock(&eth->datapath_lock);
++		if (pool)
++			xsk_pool_dma_unmap(pool, DMA_ATTR_SKIP_CPU_SYNC);
++		return ret;
++	}
+ 	WRITE_ONCE(eth->xsk_pool, pool);
+ 	ret = zx279133_datapath_resume(eth, false);
+ 	if (!ret) {
+@@ -1247,83 +1291,70 @@
+ 	return 0;
+ }
+ 
++/*
++ * 临时规避（绕行；权宜、范围待定），见 zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件（tx-timeout-vendor）”：发送超时只在软件侧处理，不再自动重启硬件数据面。照原厂 plat_132.ko 的 cpu_net_timeout()（0x9ec8：netif_tx_wake_queue() 并把 trans_start 刷成 jiffies，不碰硬件）：补一次门铃、按完成计数回收、刷新两个逻辑设备的 trans_start、有空位就唤醒这个队列，打一行各队列的 prod/cons/done。不停数据面、不复位、不拆硬件：积压的原因（例如 SIPC 收包被关、NP 反压）一解除，IDM 接着取，回收（zx279133_idm_tx_reclaim_work()）与 BQL 的完成通知就把队列放开。拆硬件挂死过整机（F7615MV3 第十轮 ramoops-008），原厂也从不在这里拆。
++ */
+ static void zx279133_tx_timeout_common(struct zx279133_eth *eth,
+ 				       struct net_device *ndev,
+ 				       unsigned int txqueue)
+ {
+-	struct zx279133_tx_ring *tx;
+-	u16 done_before = 0, done_after = 0;
+-	u16 pending_before = 0, pending_after = 0;
+-	u16 producer = 0, consumer = 0, notify = 0;
+-	unsigned int reclaimed = 0;
+-	u32 int_mask = 0;
+-	bool prepared, stopping;
++	char line[192];
++	unsigned int reclaimed = 0, len = 0, i;
++	bool prepared, stopping, wake = false;
+ 
+ 	if (txqueue >= ZX279133_CPU_TX_QUEUES)
+ 		return;
+-	tx = &eth->tx[txqueue];
+ 
+ 	spin_lock_bh(&eth->tx_lock);
+-	if (!tx->pending) {
++	if (!eth->tx[txqueue].pending) {
++		/* 这个队列没有积压：只刷新 trans_start，不计错、不打印 */
+ 		spin_unlock_bh(&eth->tx_lock);
++		txq_trans_update(ndev, netdev_get_tx_queue(ndev, txqueue));
+ 		return;
+ 	}
+ 	eth->tx_timeouts++;
+-	prepared = READ_ONCE(eth->hardware_prepared);
++	prepared = READ_ONCE(eth->hardware_prepared) && eth->tx_prepared;
+ 	stopping = READ_ONCE(eth->tx_stopping);
+ 	if (prepared && !stopping) {
+-		void __iomem *idm = eth->base + ZX279133_IDM_BASE;
+-
+-		done_before = readl(idm +
+-				    zx279133_idm_tx_done_reg(ZX279133_IDM_CPU_TX_FIRST + txqueue)) &
+-			      0xffff;
+-		pending_before = tx->pending;
+-		producer = tx->producer;
+-		consumer = tx->consumer;
+-		notify = tx->notify_pending;
+-		int_mask = readl(idm + ZX279133_IDM_INT_MASK);
+ 		zx279133_idm_tx_flush_queue_locked(eth, txqueue);
+ 		reclaimed = zx279133_idm_tx_reclaim_queue_locked(eth, txqueue);
+-		done_after = tx->done;
+-		pending_after = tx->pending;
+ 		if (reclaimed)
+ 			eth->tx_timeout_recoveries++;
+-		else if (pending_after) {
++		else if (eth->tx[txqueue].pending)
+ 			eth->tx_timeout_stalls++;
+-			zx279133_tx_recovery_request_locked(eth, txqueue, false);
+-		}
++		wake = zx279133_tx_available_locked(eth) &&
++		       eth->tx[txqueue].pending < ZX279133_IDM_TX_DEPTH - 1;
++	}
++	for (i = 0; i < ZX279133_CPU_TX_QUEUES; i++) {
++		const struct zx279133_tx_ring *tx = &eth->tx[i];
++		/* 停发期间（关口、shutdown）不读 IDM，用上次回收记下的完成计数 */
++		u32 done = prepared && !stopping ?
++			readl(eth->base + ZX279133_IDM_BASE +
++			      zx279133_idm_tx_done_reg(ZX279133_IDM_CPU_TX_FIRST + i)) & 0xffff :
++			tx->done;
++
++		len += scnprintf(line + len, sizeof(line) - len,
++				 " q%u prod=%u cons=%u pending=%u done=%#x",
++				 i, tx->producer, tx->consumer, tx->pending, done);
+ 	}
+ 	spin_unlock_bh(&eth->tx_lock);
+ 
+ 	zx279133_stats_tx_error(eth, ndev);
+-	/* Both logical devices share each physical ring. Keep either watchdog
+-	 * from immediately retriggering after the common recovery attempt.
++	/* Both logical devices share each physical ring: refresh trans_start
++	 * on both, as the vendor's handler does for its own queue.
+ 	 */
+ 	txq_trans_update(eth->ndev, netdev_get_tx_queue(eth->ndev, txqueue));
+ 	if (eth->lan_ndev)
+ 		txq_trans_update(eth->lan_ndev,
+ 				 netdev_get_tx_queue(eth->lan_ndev, txqueue));
++	if (wake)
++		netif_tx_wake_queue(netdev_get_tx_queue(ndev, txqueue));
+ 
+-	if (!prepared || stopping) {
++	/* 积压一直不解除时看门狗每 watchdog_timeo 触发一次，告警限速 */
++	if (net_ratelimit())
+ 		netdev_warn(ndev,
+-			    "TX timeout while datapath unavailable (prepared=%u stopping=%u)\n",
+-			    prepared, stopping);
+-		return;
+-	}
+-
+-	if (reclaimed || !pending_after) {
+-		netdev_warn(ndev,
+-			    "TX timeout recovered: reclaimed=%u pending=%u->%u done=%#x->%#x prod=%u cons=%u notify=%u mask=%#x\n",
+-			    reclaimed, pending_before, pending_after,
+-			    done_before, done_after, producer, consumer, notify,
+-			    int_mask);
+-		return;
+-	}
+-
+-	netdev_err(ndev,
+-		   "TX timeout stalled: pending=%u done=%#x prod=%u cons=%u notify=%u mask=%#x\n",
+-		   pending_after, done_after, producer, consumer, notify,
+-		   int_mask);
++			    "TX timeout on queue %u, handled in software (reclaimed %u, hardware left running):%s\n",
++			    txqueue, reclaimed, line);
+ }
+ 
+ static void zx279133_tx_timeout(struct net_device *ndev,
+@@ -1931,8 +1962,22 @@
+ 		ret = -EBUSY;
+ 		goto out;
+ 	}
++	/* 改表要还原并重新准备 NP，IDM 的环在就不拆（临时规避，见 zx279133_xsk_pool_cycle() 的同一说明） */
++	if (eth->tx_prepared || eth->rx_prepared) {
++		NL_SET_ERR_MSG_MOD(extack, "The IDM rings are not torn down at run time; RSS left unchanged");
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
+ 
+-	zx279133_datapath_suspend(eth);
++	ret = zx279133_datapath_suspend(eth, true);
++	if (ret) {
++		NL_SET_ERR_MSG_MOD(extack, "The hardware was not torn down; RSS left unchanged");
++		restore = zx279133_datapath_resume(eth, false);
++		if (restore)
++			netdev_err(eth->ndev, "failed to restart the datapath after a refused RSS change: %d\n",
++				   restore);
++		goto out;
++	}
+ 	eth->rx_rss_map[port] = map;
+ 	ret = zx279133_datapath_resume(eth, true);
+ 	if (!ret)
+@@ -2360,18 +2405,18 @@
+ 			goto out_unlock;
+ 	}
+ 	if (first_user) {
++		/* 失败不拆硬件，同 zx279133_open() */
+ 		ret = zx279133_hardware_prepare(eth);
+ 		if (ret)
+ 			goto out_unlock;
+ 
+-		ret = pm_runtime_resume_and_get(eth->xpcs_mdiodev->bus->parent);
++		ret = zx279133_xpcs_runtime_get(eth);
+ 		if (ret < 0)
+-			goto err_hardware_unprepare;
+-		eth->xpcs_runtime_held = true;
++			goto out_unlock;
+ 
+ 		ret = zx279133_shared_idm_prepare(eth);
+ 		if (ret)
+-			goto err_hardware_unprepare;
++			goto out_unlock;
+ 		zx279133_shared_rx_start(eth);
+ 	}
+ 	eth->datapath_users |= ZX279133_DATAPATH_USER_LAN;
+@@ -2385,12 +2430,6 @@
+ 
+ 	return 0;
+ 
+-err_hardware_unprepare:
+-	zx279133_hardware_unprepare(eth);
+-	if (eth->xpcs_runtime_held) {
+-		pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
+-		eth->xpcs_runtime_held = false;
+-	}
+ out_unlock:
+ 	mutex_unlock(&eth->datapath_lock);
+ 	return ret;
+@@ -2424,8 +2463,6 @@
+ zx279133_lan_datapath_quiesce(struct zx279133_lan_service *service)
+ {
+ 	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
+-	unsigned long queues;
+-	unsigned int i;
+ 	bool tx_quiesced;
+ 	int ret = 0;
+ 
+@@ -2439,27 +2476,10 @@
+ 		goto out_unlock;
+ 	tx_quiesced = zx279133_shared_tx_pause(eth);
+ 	if (!tx_quiesced) {
++		/* 积压只在软件侧处理：发送照常恢复，IDM 接着取 */
+ 		netdev_err(eth->lan_ndev ?: eth->ndev,
+ 			   "shared TX did not quiesce before LAN teardown\n");
+-		/* Teardown may abort here while WAN remains open. Keep DMA owners
+-		 * intact and hand the paused shared datapath to the RTNL worker.
+-		 */
+-		if (eth->datapath_users & ZX279133_DATAPATH_USER_WAN) {
+-			queues = 0;
+-			spin_lock_bh(&eth->tx_lock);
+-			if (!eth->tx_recovery_disabled && !eth->tx_recovery_active) {
+-				queues = eth->tx_fault_queues;
+-				for (i = 0; i < ZX279133_CPU_TX_QUEUES; i++)
+-					if (eth->tx[i].pending)
+-						queues |= BIT(i);
+-				zx279133_tx_recovery_queue_locked(eth, queues);
+-			}
+-			spin_unlock_bh(&eth->tx_lock);
+-			if (!queues)
+-				zx279133_shared_tx_resume(eth);
+-		}
+ 		ret = -ETIMEDOUT;
+-		goto out_unlock;
+ 	}
+ 	zx279133_shared_tx_resume(eth);
+ 
+@@ -2481,26 +2501,27 @@
+ 	eth->lan_datapath_ready = false;
+ 	if (eth->datapath_failed || !eth->hardware_prepared) {
+ 		eth->datapath_users &= ~ZX279133_DATAPATH_USER_LAN;
+-		goto put_runtime;
++		goto out_unlock;
+ 	}
+-	if (last_user)
+-		zx279133_shared_rx_stop(eth);
+-	tx_quiesced = zx279133_shared_tx_pause(eth);
+-	eth->datapath_users &= ~ZX279133_DATAPATH_USER_LAN;
+ 	if (last_user) {
+-		zx279133_shared_idm_release(eth, eth->lan_ndev, tx_quiesced);
+-	} else {
+-		if (!tx_quiesced)
++		/*
++		 * 交换驱动解绑或 probe 失败，数据面最后一个用户走了：先照原厂 cpu_net_stop() 关 NAPI、中断与发送，再试着连 NP/TM 一起还原（zx279133_hardware_teardown()）；IDM 的环还在或 NPPT 不空就不拆、告警，硬件原样留着，下一次 datapath_get 或 WAN 打开接着用。
++		 */
++		zx279133_shared_rx_stop(eth);
++		tx_quiesced = zx279133_shared_tx_pause(eth);
++		eth->datapath_users &= ~ZX279133_DATAPATH_USER_LAN;
++		if (!zx279133_hardware_teardown(eth))
+ 			netdev_warn(eth->lan_ndev ?: eth->ndev,
+-				    "shared TX did not quiesce while WAN remains active\n");
+-		zx279133_shared_tx_resume(eth);
++				    "the hardware is left configured at LAN release\n");
++		goto out_unlock;
+ 	}
++	tx_quiesced = zx279133_shared_tx_pause(eth);
++	eth->datapath_users &= ~ZX279133_DATAPATH_USER_LAN;
++	if (!tx_quiesced)
++		netdev_warn(eth->lan_ndev ?: eth->ndev,
++			    "shared TX did not quiesce while WAN remains active\n");
++	zx279133_shared_tx_resume(eth);
+ 
+-put_runtime:
+-	if (last_user && eth->xpcs_runtime_held) {
+-		pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
+-		eth->xpcs_runtime_held = false;
+-	}
+ out_unlock:
+ 	mutex_unlock(&eth->datapath_lock);
+ }
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -2723,6 +2723,21 @@
+ 	return -EINVAL;
+ }
+ 
++static bool zx279133_9132_cmd_is_nppt_window(const char *buf)
++{
++	static const char * const cmds[] = {
++		"reg", "regw", "regs", "nr", "nw", "nd", "nwp",
++	};
++	const char *s = skip_spaces(buf);
++	size_t len = strcspn(s, " \t\r\n");
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(cmds); i++)
++		if (len == strlen(cmds[i]) && !strncmp(s, cmds[i], len))
++			return true;
++	return false;
++}
++
+ static ssize_t zx279133_9132_write(struct file *file, const char __user *ubuf,
+ 				   size_t count, loff_t *ppos)
+ {
+@@ -2738,7 +2753,20 @@
+ 	buf = memdup_user_nul(ubuf, count);
+ 	if (IS_ERR(buf))
+ 		return PTR_ERR(buf);
+-	ret = zx279133_9132_cmd(eth, buf, count);
++	/*
++	 * 临时规避（临时补丁：只守了这七条），见 zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件（tx-timeout-vendor）”。
++	 * 直接读写 NPPT 窗口的几条命令只在硬件已准备时执行，并在 datapath_lock 下与拆硬件的路径互斥：未准备时 NPPT 可能正被还原，读写拿到的不是驱动的配置。
++	 */
++	if (zx279133_9132_cmd_is_nppt_window(buf)) {
++		mutex_lock(&eth->datapath_lock);
++		if (READ_ONCE(eth->hardware_prepared))
++			ret = zx279133_9132_cmd(eth, buf, count);
++		else
++			ret = -ENODEV;
++		mutex_unlock(&eth->datapath_lock);
++	} else {
++		ret = zx279133_9132_cmd(eth, buf, count);
++	}
+ 	kfree(buf);
+ 	return ret;
+ }
+@@ -4825,7 +4853,9 @@
+ 	if (!eth->sipc_final_prepared)
+ 		return;
+ 
+-	writel(eth->sipc_saved[0], eth->base + ZX279133_SIPC_CFG);
++	/* 收包使能保持关着，同 zx279133_np_reset_restore() */
++	writel(eth->sipc_saved[0] & ~ZX279133_SIPC_RX_EN,
++	       eth->base + ZX279133_SIPC_CFG);
+ 	eth->sipc_final_prepared = false;
+ }
+ 
+--- a/drivers/net/ethernet/zte/zx279133-tm.c
++++ b/drivers/net/ethernet/zte/zx279133-tm.c
+@@ -16,20 +16,118 @@
+  */
+ #define ZX279133_CRM_IDM_RST		0x2c0010
+ #define ZX279133_CRM_IDM_RST_N		GENMASK(30, 25)
+-#define ZX279133_SIPC_RX_EN		BIT(0)
+ 
+-static void zx279133_np_quiesce(struct zx279133_eth *eth)
++void zx279133_sipc_rx_set(struct zx279133_eth *eth, bool enabled)
+ {
+-	u32 crm = readl(eth->base + ZX279133_CRM_IDM_RST);
++	u32 value = readl(eth->base + ZX279133_SIPC_CFG);
+ 
+-	writel(readl(eth->base + ZX279133_SIPC_CFG) & ~ZX279133_SIPC_RX_EN,
++	writel(enabled ? value | ZX279133_SIPC_RX_EN :
++			 value & ~ZX279133_SIPC_RX_EN,
+ 	       eth->base + ZX279133_SIPC_CFG);
+-	usleep_range(10000, 11000);
++}
++
++/* 第 3 步：调用方先停输入、确认 IDM 不再有在途的 DMA（交接时以定时代替，运行期用 zx279133_nppt_wait_idle()） */
++void zx279133_idm_crm_reset(struct zx279133_eth *eth)
++{
++	u32 crm = readl(eth->base + ZX279133_CRM_IDM_RST);
++
+ 	writel(crm & ~ZX279133_CRM_IDM_RST_N, eth->base + ZX279133_CRM_IDM_RST);
+ 	usleep_range(10000, 11000);
+ 	writel(crm | ZX279133_CRM_IDM_RST_N, eth->base + ZX279133_CRM_IDM_RST);
+ }
+ 
++static void zx279133_np_quiesce(struct zx279133_eth *eth)
++{
++	zx279133_sipc_rx_set(eth, false);
++	usleep_range(10000, 11000);
++	zx279133_idm_crm_reset(eth);
++}
++
++/*
++ * NPPT 是否已空，照原厂 np.ko 的 low_power_api_judge_nppt_empty()（0xf81fc）：它经 fpga_nppt_read_reg(字号) 读 NPPT+4×字号的 13 个字，全部满足、隔 1 µs 再读一遍仍全部满足才算空。原厂在低功耗路径里关 NPPT 的电与时钟之前用它（lp_set_low_power_en()、low_power_api_debug_info_show() 的次序都是先判空再关）；本驱动在任何拆 IDM 的环、还原 NP 配置之前用它，不空就不拆。原厂没有给这些字起名：前三个在全局区，中间七个在 RED 区，后三个在 IDM（+0x35c、+0x200 与 +0x3fc 的高两位）。原厂运行中的现场 0x190200e0 读到过 0x00010000（captures/20261127-usbroot/vendor-np-regs.txt），即原厂系统收发着时这一判据并不成立；本机我们的配置下空闲时各字的读数待上机用调试控制台的 "idle" 核对。
++ */
++static const struct zx279133_nppt_idle_word {
++	u32 offset;
++	u32 mask;
++	u32 want;
++} zx279133_nppt_idle_words[] = {
++	{ 0x0000bc, 0x7fffffff, 0 },
++	{ 0x0000c0, 0xffff7f7f, 0 },
++	{ 0x0000c4, 0xffffffff, 0 },
++	{ 0x0200d0, 0xffffffff, 0 },
++	{ 0x0200d4, 0xffffffff, 0 },
++	{ 0x0200d8, 0xffffffff, 0 },
++	{ 0x0200dc, 0xffffffff, 0 },
++	{ 0x0200e0, 0xffffffff, 0 },
++	{ 0x0200e4, 0xffffffff, 0 },
++	{ 0x0200e8, 0xffffffff, 0 },
++	{ 0x28035c, 0xffffffff, 0 },
++	{ 0x280200, 0xffffffff, 0x00014000 },
++	{ 0x2803fc, 0xc0000000, 0 },
++};
++
++/* 等空的上限照原厂 woe_demo_tx_idm_ser()：最多 100 次、每次 msleep(10) */
++#define ZX279133_NPPT_IDLE_TRIES	100
++
++static int zx279133_nppt_idle_pass(struct zx279133_eth *eth)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(zx279133_nppt_idle_words); i++) {
++		const struct zx279133_nppt_idle_word *w = &zx279133_nppt_idle_words[i];
++
++		if ((readl(eth->base + w->offset) & w->mask) != w->want)
++			return i;
++	}
++	return -1;
++}
++
++bool zx279133_nppt_idle(struct zx279133_eth *eth)
++{
++	if (zx279133_nppt_idle_pass(eth) >= 0)
++		return false;
++	udelay(1);
++	return zx279133_nppt_idle_pass(eth) < 0;
++}
++
++void zx279133_nppt_idle_report(struct zx279133_eth *eth, const char *why)
++{
++	unsigned int i;
++
++	dev_info(eth->dev, "%s: SIPC_CFG = 0x%08x, NPPT idle words (vendor low_power_api_judge_nppt_empty):\n",
++		 why, readl(eth->base + ZX279133_SIPC_CFG));
++	for (i = 0; i < ARRAY_SIZE(zx279133_nppt_idle_words); i++) {
++		const struct zx279133_nppt_idle_word *w = &zx279133_nppt_idle_words[i];
++		u32 value = readl(eth->base + w->offset);
++
++		dev_info(eth->dev, "  nppt+0x%06x = 0x%08x (mask 0x%08x, idle 0x%08x) %s\n",
++			 w->offset, value, w->mask, w->want,
++			 (value & w->mask) == w->want ? "idle" : "BUSY");
++	}
++}
++
++/* 有上限地等 NPPT 空；调用方先停输入（SIPC 收包、CPU 发送）。睡眠，只在进程上下文里用 */
++bool zx279133_nppt_wait_idle(struct zx279133_eth *eth, const char *why)
++{
++	unsigned long start = jiffies;
++	unsigned int i;
++
++	for (i = 0; i < ZX279133_NPPT_IDLE_TRIES; i++) {
++		if (zx279133_nppt_idle(eth))
++			return true;
++		msleep(10);
++	}
++	if (zx279133_nppt_idle(eth))
++		return true;
++	dev_warn(eth->dev, "%s: the NPPT did not go idle in %u ms (%u polls)\n",
++		 why, jiffies_to_msecs(jiffies - start), ZX279133_NPPT_IDLE_TRIES);
++	zx279133_nppt_idle_report(eth, why);
++	return false;
++}
++
++/*
++ * SIPC 的收包使能（RX_SPA_VALUE 的 bit 0）这里一律不开：照原厂 np.ko，tm_initial() 先 spic_set_rx_en(0)（0xdf690），整套 NP 初始化的末尾 sipc_init() 才 spic_set_rx_en(1)（0x1948）；本驱动在 IDM 的环建好之后由 zx279133_shared_idm_prepare() 打开，关只由拆硬件、准备失败的还原与 shutdown 做。
++ */
+ static int zx279133_np_reset_prepare(struct zx279133_eth *eth)
+ {
+ 	u32 value, done;
+@@ -53,8 +151,9 @@
+ 		eth->sipc_saved[0] = readl(eth->base + ZX279133_SIPC_CFG);
+ 		eth->sipc_saved[1] = readl(eth->base + ZX279133_SIPC_RX_GAP);
+ 		eth->np_reset_prepared = true;
+-		writel((eth->sipc_saved[0] & ~ZX279133_SIPC_RX_SPA_MASK) |
+-		       ZX279133_SIPC_RX_SPA_VALUE, eth->base + ZX279133_SIPC_CFG);
++		writel(((eth->sipc_saved[0] & ~ZX279133_SIPC_RX_SPA_MASK) |
++			ZX279133_SIPC_RX_SPA_VALUE) & ~ZX279133_SIPC_RX_EN,
++		       eth->base + ZX279133_SIPC_CFG);
+ 		writel(ZX279133_SIPC_RX_GAP_VALUE, eth->base + ZX279133_SIPC_RX_GAP);
+ 		return 0;
+ 	}
+@@ -74,8 +173,9 @@
+ 	eth->sipc_saved[0] = readl(eth->base + ZX279133_SIPC_CFG);
+ 	eth->sipc_saved[1] = readl(eth->base + ZX279133_SIPC_RX_GAP);
+ 	eth->np_reset_prepared = true;
+-	writel((eth->sipc_saved[0] & ~ZX279133_SIPC_RX_SPA_MASK) |
+-	       ZX279133_SIPC_RX_SPA_VALUE, eth->base + ZX279133_SIPC_CFG);
++	writel(((eth->sipc_saved[0] & ~ZX279133_SIPC_RX_SPA_MASK) |
++		ZX279133_SIPC_RX_SPA_VALUE) & ~ZX279133_SIPC_RX_EN,
++	       eth->base + ZX279133_SIPC_CFG);
+ 	writel(ZX279133_SIPC_RX_GAP_VALUE, eth->base + ZX279133_SIPC_RX_GAP);
+ 
+ 	ret = readl_poll_timeout_atomic(eth->base + ZX279133_GLOBAL_INIT_DONE,
+@@ -100,7 +200,9 @@
+ 	if (!eth->np_reset_prepared)
+ 		return;
+ 
+-	writel(eth->sipc_saved[0], eth->base + ZX279133_SIPC_CFG);
++	/* 还原后的 NP 不收包：收包使能只由 zx279133_shared_idm_prepare() 打开（zx279133_np_reset_prepare() 上方的说明） */
++	writel(eth->sipc_saved[0] & ~ZX279133_SIPC_RX_EN,
++	       eth->base + ZX279133_SIPC_CFG);
+ 	writel(eth->sipc_saved[1], eth->base + ZX279133_SIPC_RX_GAP);
+ 	eth->np_reset_prepared = false;
+ }
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -256,6 +256,8 @@
+ #define ZX279133_SIPC_CFG		0x4000
+ #define ZX279133_SIPC_RX_SPA_MASK	GENMASK(2, 0)
+ #define ZX279133_SIPC_RX_SPA_VALUE	0x3
++/* SIPC 的收包使能（np.ko 寄存器表 sipc 第 0 项）：清掉后不再有帧从各 MAC 与 IDM 发送方向进 NP */
++#define ZX279133_SIPC_RX_EN		BIT(0)
+ /* np.ko sipc_set_sch_mode_sw(0): scheduler handoff mode must be zero. */
+ #define ZX279133_SIPC_SCH_MODE_SW	BIT(2)
+ #define ZX279133_SIPC_RX_GAP		0x4010
+@@ -1558,6 +1560,8 @@
+ 	bool sipc_final_prepared;
+ 	bool tx_prepared;
+ 	bool rx_prepared;
++	/* NPPT 的六路时钟与 IDM CCI 在第一次准备时打开，此后一直开着（原厂运行期从不关它们） */
++	bool clocks_on;
+ 	bool rx_running;
+ 	bool rx_irq_enabled;
+ 	bool idm_local_irq_enabled;
+@@ -1615,6 +1619,11 @@
+ 
+ int zx279133_tm_prepare(struct zx279133_eth *eth);
+ void zx279133_tm_restore(struct zx279133_eth *eth);
++void zx279133_sipc_rx_set(struct zx279133_eth *eth, bool enabled);
++void zx279133_idm_crm_reset(struct zx279133_eth *eth);
++bool zx279133_nppt_idle(struct zx279133_eth *eth);
++bool zx279133_nppt_wait_idle(struct zx279133_eth *eth, const char *why);
++void zx279133_nppt_idle_report(struct zx279133_eth *eth, const char *why);
+ void zx279133_red_ram_write(struct zx279133_eth *eth, u32 ram_id, u32 addr,
+ 			    const u32 *data, unsigned int count);
+ void zx279133_red_ram_read(struct zx279133_eth *eth, u32 ram_id, u32 addr,
+@@ -1683,7 +1692,6 @@
+ 					 bool invalid_completion);
+ bool zx279133_idm_tx_drain(struct zx279133_eth *eth);
+ int zx279133_idm_tx_prepare(struct zx279133_eth *eth);
+-void zx279133_idm_tx_deactivate(struct zx279133_eth *eth);
+ void zx279133_idm_tx_release(struct zx279133_eth *eth, bool hardware_alive);
+ void zx279133_idm_tx_flush_queue_locked(struct zx279133_eth *eth,
+ 					unsigned int queue);
+@@ -1721,6 +1729,7 @@
+ 
+ int zx279133_hardware_prepare(struct zx279133_eth *eth);
+ void zx279133_hardware_unprepare(struct zx279133_eth *eth);
++void zx279133_hardware_prepared_clear(struct zx279133_eth *eth);
+ void zx279133_nppt_vendor_reconfigure(struct zx279133_eth *eth);
+ void zx279133_shutdown(struct zx279133_eth *eth);
+ extern const struct ethtool_ops zx279133_ethtool_ops;
