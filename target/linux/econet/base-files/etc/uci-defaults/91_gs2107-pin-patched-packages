@@ -15,7 +15,7 @@ chinamobile,gs2107)
 	fi
 	pin_rc=0
 	pins=""
-	for pkg in firewall4 uboot-envtools kmod-econet-eth busybox kmod-mt76-core kmod-mt76-connac kmod-mt7603 kmod-mt7615-common kmod-mt7615e; do
+	for pkg in firewall4 uboot-envtools kmod-econet-eth busybox odhcpd-ipv6only kmod-mt76-core kmod-mt76-connac kmod-mt7603 kmod-mt7615-common kmod-mt7615e; do
 		rom="$(awk -v p="$pkg" '/^P:/ { n = substr($0, 3) } /^V:/ && n == p { print substr($0, 3); exit }' "$rom_db")"
 		cur="$(awk -v p="$pkg" '/^P:/ { n = substr($0, 3) } /^V:/ && n == p { print substr($0, 3); exit }' /lib/apk/db/installed)"
 		if [ -z "$rom" ] || [ "$cur" != "$rom" ]; then
