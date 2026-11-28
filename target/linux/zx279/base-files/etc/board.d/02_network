@@ -1,5 +1,5 @@
 #!/bin/sh
-# 中兴微 ZX279133 各板的默认网口：首次生成 /etc/config/network 时由 board_detect 执行。
+# 中兴微 ZX279133、ZX279131 各板的默认网口：首次生成 /etc/config/network 时由 board_detect 执行（F7610M 的第一版内核没有网口驱动，不在这里）。
 
 . /lib/functions/uci-defaults.sh
 

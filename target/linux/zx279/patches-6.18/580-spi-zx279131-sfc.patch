@@ -1,0 +1,439 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] spi: zx279133-sfc: support the ZX279131 flash controller
+
+给 440 的 SPIFC 驱动（cnjn 的驱动加只读与指令计数，由 zte-f7615mv3 引入）加 ZX279131（compatible zte,zx279131-sfc）。两颗 SoC 的 SPIFC 是同一个 IP：ZX279131 原厂 4.1.25 内核的 spifc_start/enable/clear_fifo/clear_int/cmd_end/read_fifo/write_fifo/config_cmd/config_mode 访问的寄存器偏移与位——CTRL 0x04 bit0、TRIGGER 0x08、CFG 0x0c 置 0x1c440、MODE 0x10、FORMAT 0x14、LENGTH 0x18、ADDRESS 0x1c、COMMAND 0x20、STATUS 0x2c、IRQ_STATUS 0x30、FIFO_STATUS 0x34 的 [12:8]/[20:16]、FIFO 0x38——与本驱动逐项相同；MODE、FORMAT 的编码也相同：原厂 spifc_config_cmd 按命令表填寄存器（表在 0xffffffc0006efa58 起，每项 68 字节），spinand 在单线下用到的几条——READ ID 9Fh（MODE 0x12、FORMAT 0）、GET FEATURE 0Fh（0x12、0）、PAGE READ 13h（0x10、0x40）、READ FROM CACHE 03h（0x16、0x1020）、RESET FFh（0、0）——与本驱动按 spi_mem_op 算出的逐项相同，双线、四线的数据宽度位（FORMAT 的 4、5）与 spifc_config_mode（0xffffffc000373cc0）相同（反汇编与命令表字节亲验）。原厂读缓存用 03h，主线 spinand 单线时选 0Bh，数据手册里两者是同一条（Read from Cache x1 IO，2 字节列地址加 1 字节空闲周期），编码相同。
+
+ZX279131 与 ZX279133 的不同按每个 compatible 的 soc 数据区分，ZX279133 的行为与 440 逐条不变：
+
+1. 时钟、复位与片选沿用引导程序留下的状态：原厂 zte_spifc_dt_probe 只做 of_iomap 与 platform_get_irq，不取时钟、不复位控制器、不 request_irq；spifcnand_nand_select_chip 是只有 ret 的空函数（0xffffffc000372da0），不碰片选。ZX279131 上 LSP0 的 0x3c 是原厂叫 spi_wclk/spi_pclk 的门控与分频（clk-zx279131 的 500 补丁），但它是不是 SPIFC 的时钟、片选在哪一位都没与原厂核对，驱动不去动它们：设备树给了 pclk/wclk 时只打开、不改速率，没给就不取；没有时钟可读，spi-max-frequency 作控制器速率的声明（绑定里对 ZX279131 必填）。
+2. 每条指令照原厂的命令序列走（zx_sfc_exec_vendor_polled()，nand_get_feature 0xffffffc0003738a0、spi_read_nand 0xffffffc000373ba8、nand_page_load 0xffffffc0003755e0 三处同序）：TRIGGER 的 bit1 为 0 时把 bit0 置 1、从不写回 0（spifc_enable 0xffffffc0003732f0）；依次写 FORMAT、LENGTH、ADDRESS、COMMAND、MODE；CFG 只把 0x1c440 置位、保留引导程序写好的其余位（spifc_clear_fifo 0xffffffc000373328，另有 spifc_clkpause_en 单独改 bit16）；STATUS 的 bit1 置着时报一声、IRQ_STATUS 写 0x3f（spifc_clear_int 0xffffffc000373348）；写数据时启动前先把 FIFO 填到没空位；CTRL 读改写置 START（spifc_start 0xffffffc000373310）；数据段经 FIFO 逐字收发，FIFO_STATUS 的计数字段不为 0 就搬一个字（spifc_read_fifo 0xffffffc000373398、spifc_write_fifo 0xffffffc000373560）；最后轮询 STATUS 的 bit0 等指令结束（spifc_cmd_end 0xffffffc000373388）。不用中断：原厂 spifc 的代码里没有 request_irq，原厂运行期的 /proc/interrupts 里也没有 GIC 46（SPI 14；zte-f7610m captures/20261129-kexec-preflight/run-20261129-001552/interrupts.txt），这条中断在本机从没被用过、送不送得到未知；ZX279133 那条“等中断、指令前轮询 CTRL.START、结束时 TRIGGER 写 0、按计数成批搬 FIFO”的路径 ZX279131 不走。
+
+与原厂仍不同的一处：原厂等 FIFO 超时只打印、继续死等，等指令结束不设期限；这里都设期限（每个字 100 ms、指令结束 1 s），到期返回 -ETIMEDOUT。未与原厂核对：STATUS 除 bit0、bit1 以外各位的含义（原厂不看，这条路径也不看）；CTRL.START 会不会自己清零（这条路径不依赖它）。
+
+zte,read-only（只放行读指令、从不带数据输出段）与 debugfs 的指令计数两颗 SoC 一样，由设备树决定开不开；ZX279131 的计数同样在交给控制器之前记。
+
+层：芯片层（ZX279131）。依据：原厂内核 build/vendor-kernel/vmlinux.elf（带符号，zte-f7610m 设备目录下）反汇编亲验，地址见上。验证：主机侧编译（-Wextra 无告警）；未上机。上机时核：SPI NAND 识别（READ ID 读回 0xc9 0x52）、读回与原厂归档相同、/proc/interrupts 里 SPI 14 没有计数（本驱动不申请它）。
+
+--- a/Documentation/devicetree/bindings/spi/zte,zx279133-sfc.yaml
++++ b/Documentation/devicetree/bindings/spi/zte,zx279133-sfc.yaml
+@@ -4,7 +4,7 @@
+ $id: http://devicetree.org/schemas/spi/zte,zx279133-sfc.yaml#
+ $schema: http://devicetree.org/meta-schemas/core.yaml#
+ 
+-title: ZTE ZX279133 SPI flash controller
++title: ZTE ZX279133 and ZX279131 SPI flash controller
+ 
+ maintainers:
+   - cnjn <1779895255@qq.com>
+@@ -15,12 +15,33 @@
+   and supports single-bit command phases with single, dual, or quad address
+   and data phases.
+ 
++  On ZX279131 the controller keeps the clock, reset and chip-select state
++  left by the boot loader, as the vendor kernel does, so those properties are
++  optional and only the clocks are enabled when given; spi-max-frequency then
++  declares the controller rate.
++
+ allOf:
+   - $ref: spi-controller.yaml#
++  - if:
++      properties:
++        compatible:
++          contains:
++            const: zte,zx279133-sfc
++    then:
++      required:
++        - clocks
++        - clock-names
++        - resets
++        - zte,spi-chipselect
++    else:
++      required:
++        - spi-max-frequency
+ 
+ properties:
+   compatible:
+-    const: zte,zx279133-sfc
++    enum:
++      - zte,zx279131-sfc
++      - zte,zx279133-sfc
+ 
+   reg:
+     maxItems: 1
+@@ -53,7 +74,7 @@
+           - description: chip-select mask
+ 
+   spi-max-frequency:
+-    description: 控制器 SPI 时钟的上限（Hz）。驱动沿用固件设好的频率，不去设置。
++    description: 控制器 SPI 时钟的上限（Hz）。驱动沿用固件设好的频率，不去设置；ZX279131 不取时钟，以它作控制器速率的声明。
+     $ref: /schemas/types.yaml#/definitions/uint32
+ 
+   zte,read-only:
+@@ -64,10 +85,6 @@
+   - compatible
+   - reg
+   - interrupts
+-  - clocks
+-  - clock-names
+-  - resets
+-  - zte,spi-chipselect
+ 
+ unevaluatedProperties: false
+ 
+--- a/drivers/spi/spi-zx279133-sfc.c
++++ b/drivers/spi/spi-zx279133-sfc.c
+@@ -6,6 +6,8 @@
+  *
+  * - SPI 时钟保持固件设好的样子，不调 clk_set_rate()：LSP 的 SPIFC 时钟寄存器里分频位在哪还没定（时钟驱动按 bit6 起，ZXHN F7615MV3 原厂设备树写的是 bit11 起），写错位会改到别的位；不写就沿用原厂内核或 U-Boot 留下的、原厂自己读闪存用的频率。
+  * - 带 zte,read-only 属性时，控制器是 SPI-NAND 严格只读的最后一道：只放行读的指令（zx_sfc_read_only_opcode()），从不带数据输出段，所以不论上层要什么，WRITE ENABLE、PROGRAM LOAD/EXECUTE、BLOCK ERASE、SET FEATURE 都到不了芯片。驱动交给控制器启动的每条指令按操作码计数、被拒的另计，debugfs 的 zx279133-sfc/opcodes 可读：这是驱动侧的记录（驱动放行过什么），不是总线上的实测。
++ *
++ * ZX279131（zte,zx279131-sfc）的控制器寄存器与 ZX279133 相同，按 compatible 的 zx_sfc_soc_data 照它的原厂 4.1.25 内核另做两处：时钟、复位与片选沿用引导程序留下的状态；每条指令照原厂的命令序列走（zx_sfc_exec_vendor_polled()：不用中断、轮询 STATUS 的 bit0 等结束，TRIGGER、CTRL、CFG 读改写，FIFO 逐字收发）。只读与指令计数两种 SoC 一样。
+  */
+ 
+ #include <linux/bitfield.h>
+@@ -23,6 +25,7 @@
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/property.h>
+ #include <linux/regmap.h>
+ #include <linux/reset.h>
+ #include <linux/seq_file.h>
+@@ -59,8 +62,32 @@
+ #define ZX_SFC_TIMEOUT_US		100000
+ #define ZX_SFC_DONE_TIMEOUT_MS		1000
+ 
++/*
++ * 各 SoC 的差异。ZX279133 照 cnjn 的做法：驱动自己开总线与工作时钟、
++ * 复位控制器、经 syscon 选片选（频率沿用固件的，见文件头），指令靠中断收尾。
++ * ZX279131 照本机原厂 4.1.25 内核（反汇编亲验，地址见 zx_sfc_exec_vendor_polled()）：
++ * zte_spifc_dt_probe 只做 of_iomap 与取中断号，不取时钟、不复位、不 request_irq，
++ * spifcnand_nand_select_chip 是空函数（不碰片选），所以这三样都沿用引导程序留下的状态；
++ * 指令照原厂的命令序列走、轮询收尾。
++ */
++struct zx_sfc_soc_data {
++	bool own_clock_reset_cs;	/* 自己管时钟、复位与片选 */
++	bool vendor_polled;		/* 照原厂命令序列、轮询收尾，不用中断 */
++};
++
++static const struct zx_sfc_soc_data zx279133_sfc_data = {
++	.own_clock_reset_cs = true,
++	.vendor_polled = false,
++};
++
++static const struct zx_sfc_soc_data zx279131_sfc_data = {
++	.own_clock_reset_cs = false,
++	.vendor_polled = true,
++};
++
+ struct zx279133_sfc {
+ 	struct device *dev;
++	const struct zx_sfc_soc_data *soc;
+ 	void __iomem *base;
+ 	struct clk *pclk;
+ 	struct clk *clk;
+@@ -172,6 +199,10 @@
+ {
+ 	u32 max_select;
+ 
++	/* 不管片选的 SoC（ZX279131）只有引导程序选好的那一路 0 号片选 */
++	if (!sfc->chipselect_map)
++		return chip_select ? -EINVAL : 0;
++
+ 	max_select = sfc->chipselect_mask >> __ffs(sfc->chipselect_mask);
+ 	if (chip_select > max_select || chip_select)
+ 		return -EINVAL;
+@@ -296,6 +327,146 @@
+ 	return 0;
+ }
+ 
++/* 按 spi_mem_op 算 MODE 与 FORMAT（原厂 spifc_config_cmd 0xffffffc000373640 与 spifc_config_mode 0xffffffc000373cc0 用同样的位） */
++static void zx_sfc_op_regs(const struct spi_mem_op *op, u32 *mode, u32 *format)
++{
++	*mode = 0;
++	*format = 0;
++
++	if (op->addr.nbytes) {
++		*format |= (op->addr.nbytes - 1) << 5;
++		*mode |= ZX_SFC_MODE_ADDRESS;
++		if (op->addr.buswidth >= 2)
++			*format |= BIT(4);
++	}
++
++	if (op->dummy.nbytes) {
++		unsigned int width = op->dummy.buswidth ?: 1;
++		unsigned int whole = op->dummy.nbytes / width;
++		unsigned int remainder = op->dummy.nbytes - whole;
++
++		/* Split-byte dummy encoding reconstructed from the vendor ELF. */
++		*mode |= ZX_SFC_MODE_DUMMY;
++		*format |= (whole << 12) |
++			   (((remainder << 3) / width) << 8);
++	}
++
++	if (op->data.buswidth == 2)
++		*format |= 4;
++	else if (op->data.buswidth == 4)
++		*format |= 5;
++
++	if (op->data.dir == SPI_MEM_DATA_IN)
++		*mode |= ZX_SFC_MODE_DATA_IN;
++	else if (op->data.dir == SPI_MEM_DATA_OUT)
++		*mode |= ZX_SFC_MODE_DATA_OUT;
++}
++
++/*
++ * 等 FIFO_STATUS 的计数字段不为 0（原厂只判非 0、不当个数用）。忙等：50 MHz 单线
++ * 每 0.64 µs 来一个字，睡眠式轮询每醒一次至少几十微秒，一页 2 KiB 会拖到几十毫秒。
++ */
++static int zx_sfc_wait_fifo_word(struct zx279133_sfc *sfc, u32 mask)
++{
++	u32 value;
++
++	return readl_poll_timeout_atomic(sfc->base + ZX_SFC_FIFO_STATUS, value,
++					 value & mask, 1, ZX_SFC_TIMEOUT_US);
++}
++
++static void zx_sfc_put_word(struct zx279133_sfc *sfc, const u8 **buf,
++			    unsigned int *len)
++{
++	unsigned int count = min_t(unsigned int, *len, sizeof(u32));
++	u32 value = 0;
++
++	memcpy(&value, *buf, count);
++	zx_sfc_write(sfc, ZX_SFC_FIFO, value);
++	*buf += count;
++	*len -= count;
++}
++
++/*
++ * ZX279131 的一条指令，照原厂 4.1.25 内核的命令序列（nand_get_feature
++ * 0xffffffc0003738a0、spi_read_nand 0xffffffc000373ba8、nand_page_load
++ * 0xffffffc0003755e0 三处同序，反汇编亲验）：
++ *   1. spifc_enable（0xffffffc0003732f0）：TRIGGER 的 bit1 为 0 时把 bit0 置 1，从不写回 0；
++ *   2. spifc_config_cmd（0xffffffc000373640）：依次写 FORMAT、LENGTH、ADDRESS、COMMAND、MODE；
++ *   3. spifc_clear_fifo（0xffffffc000373328）：CFG 只把 0x1c440 置位，保留其余位；
++ *   4. spifc_clear_int（0xffffffc000373348）：STATUS 的 bit1 置着时报一声，IRQ_STATUS 写 0x3f；
++ *   5. 写数据时先把 FIFO 填到没有空位（nand_page_load 在启动前先调一次 spifc_write_fifo）；
++ *   6. spifc_start（0xffffffc000373310）：CTRL 读改写置 START；
++ *   7. 收发数据：FIFO_STATUS 的计数字段（收 [12:8]、发 [20:16]）不为 0 就搬一个字
++ *      （spifc_read_fifo 0xffffffc000373398、spifc_write_fifo 0xffffffc000373560）；
++ *   8. spifc_cmd_end（0xffffffc000373388）：轮询 STATUS 的 bit0 等指令结束。
++ * 原厂不开中断、不在指令前轮询 CTRL 的 START、不看 STATUS 的其余位。与原厂的不同只有一处：
++ * 原厂等 FIFO 超时只打印、继续死等，等指令结束不设期限；这里都设期限，到期返回 -ETIMEDOUT。
++ */
++static int zx_sfc_exec_vendor_polled(struct zx279133_sfc *sfc,
++				     const struct spi_mem_op *op,
++				     u32 mode, u32 format)
++{
++	unsigned int len = op->data.nbytes;
++	const u8 *out = op->data.buf.out;
++	u8 *in = op->data.buf.in;
++	u32 value;
++	int ret;
++
++	value = zx_sfc_read(sfc, ZX_SFC_TRIGGER);
++	if (!(value & BIT(1)))
++		zx_sfc_write(sfc, ZX_SFC_TRIGGER, value | BIT(0));
++
++	zx_sfc_write(sfc, ZX_SFC_FORMAT, format);
++	zx_sfc_write(sfc, ZX_SFC_LENGTH, len ? len - 1 : 0);
++	zx_sfc_write(sfc, ZX_SFC_ADDRESS, op->addr.val);
++	zx_sfc_write(sfc, ZX_SFC_COMMAND, op->cmd.opcode);
++	zx_sfc_write(sfc, ZX_SFC_MODE, mode);
++
++	zx_sfc_write(sfc, ZX_SFC_CFG,
++		     zx_sfc_read(sfc, ZX_SFC_CFG) | ZX_SFC_CFG_DEFAULT);
++
++	if (zx_sfc_read(sfc, ZX_SFC_STATUS) & BIT(1))
++		dev_warn_ratelimited(sfc->dev,
++				     "status bit1 set before opcode 0x%02x\n",
++				     op->cmd.opcode);
++	zx_sfc_write(sfc, ZX_SFC_IRQ_STATUS, 0x3f);
++
++	if (op->data.dir == SPI_MEM_DATA_OUT)
++		while (len && (zx_sfc_read(sfc, ZX_SFC_FIFO_STATUS) &
++			       ZX_SFC_FIFO_TX_SPACE))
++			zx_sfc_put_word(sfc, &out, &len);
++
++	zx_sfc_write(sfc, ZX_SFC_CTRL,
++		     zx_sfc_read(sfc, ZX_SFC_CTRL) | ZX_SFC_CTRL_START);
++
++	if (op->data.dir == SPI_MEM_DATA_OUT) {
++		while (len) {
++			ret = zx_sfc_wait_fifo_word(sfc, ZX_SFC_FIFO_TX_SPACE);
++			if (ret)
++				return ret;
++			zx_sfc_put_word(sfc, &out, &len);
++		}
++	} else if (op->data.dir == SPI_MEM_DATA_IN) {
++		while (len) {
++			unsigned int count = min_t(unsigned int, len,
++						   sizeof(value));
++
++			ret = zx_sfc_wait_fifo_word(sfc, ZX_SFC_FIFO_RX_COUNT);
++			if (ret)
++				return ret;
++			value = zx_sfc_read(sfc, ZX_SFC_FIFO);
++			memcpy(in, &value, count);
++			in += count;
++			len -= count;
++		}
++	}
++
++	/* 数据段收发完之后指令随即结束，忙等即可（原厂同样忙等） */
++	return readl_poll_timeout_atomic(sfc->base + ZX_SFC_STATUS, value,
++					 value & BIT(0), 1,
++					 ZX_SFC_DONE_TIMEOUT_MS * USEC_PER_MSEC);
++}
++
+ static int zx_sfc_exec_op(struct spi_mem *mem, const struct spi_mem_op *op)
+ {
+ 	struct zx279133_sfc *sfc = spi_controller_get_devdata(mem->spi->controller);
+@@ -319,6 +490,15 @@
+ 		ret = -EROFS;
+ 		goto out_unlock;
+ 	}
++	if (sfc->soc->vendor_polled) {
++		ret = zx_sfc_select_chip(sfc, spi_get_chipselect(mem->spi, 0));
++		if (ret)
++			goto out_unlock;
++		zx_sfc_op_regs(op, &mode, &format);
++		sfc->issued[op->cmd.opcode]++;
++		ret = zx_sfc_exec_vendor_polled(sfc, op, mode, format);
++		goto out_unlock;
++	}
+ 	ret = zx_sfc_wait_idle(sfc);
+ 	if (ret) {
+ 		int stop_ret = zx_sfc_stop(sfc);
+@@ -331,33 +511,7 @@
+ 	if (ret)
+ 		goto out_unlock;
+ 
+-	if (op->addr.nbytes) {
+-		format |= (op->addr.nbytes - 1) << 5;
+-		mode |= ZX_SFC_MODE_ADDRESS;
+-		if (op->addr.buswidth >= 2)
+-			format |= BIT(4);
+-	}
+-
+-	if (op->dummy.nbytes) {
+-		unsigned int width = op->dummy.buswidth ?: 1;
+-		unsigned int whole = op->dummy.nbytes / width;
+-		unsigned int remainder = op->dummy.nbytes - whole;
+-
+-		/* Split-byte dummy encoding reconstructed from the vendor ELF. */
+-		mode |= ZX_SFC_MODE_DUMMY;
+-		format |= (whole << 12) |
+-			  (((remainder << 3) / width) << 8);
+-	}
+-
+-	if (op->data.buswidth == 2)
+-		format |= 4;
+-	else if (op->data.buswidth == 4)
+-		format |= 5;
+-
+-	if (op->data.dir == SPI_MEM_DATA_IN)
+-		mode |= ZX_SFC_MODE_DATA_IN;
+-	else if (op->data.dir == SPI_MEM_DATA_OUT)
+-		mode |= ZX_SFC_MODE_DATA_OUT;
++	zx_sfc_op_regs(op, &mode, &format);
+ 
+ 	reinit_completion(&sfc->done);
+ 	sfc->irq_status = 0;
+@@ -459,6 +613,9 @@
+ 
+ 	sfc = spi_controller_get_devdata(ctlr);
+ 	sfc->dev = dev;
++	sfc->soc = device_get_match_data(dev);
++	if (!sfc->soc)
++		return -ENODEV;
+ 	mutex_init(&sfc->lock);
+ 	init_completion(&sfc->done);
+ 
+@@ -466,6 +623,34 @@
+ 	if (IS_ERR(sfc->base))
+ 		return PTR_ERR(sfc->base);
+ 
++	if (!sfc->soc->own_clock_reset_cs) {
++		u32 max_freq;
++
++		/*
++		 * 时钟、复位与片选沿用引导程序留下的状态（见 zx_sfc_soc_data）。
++		 * 设备树给了时钟就只打开、不改速率；没有时钟可读，
++		 * spi-max-frequency 作控制器速率的声明（上限）。
++		 */
++		ret = device_property_read_u32(dev, "spi-max-frequency",
++					       &max_freq);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "missing spi-max-frequency\n");
++		if (!max_freq)
++			return dev_err_probe(dev, -EINVAL,
++					     "invalid spi-max-frequency\n");
++		sfc->pclk = devm_clk_get_optional_enabled(dev, "pclk");
++		if (IS_ERR(sfc->pclk))
++			return dev_err_probe(dev, PTR_ERR(sfc->pclk),
++					     "failed to enable bus clock\n");
++		sfc->clk = devm_clk_get_optional_enabled(dev, "wclk");
++		if (IS_ERR(sfc->clk))
++			return dev_err_probe(dev, PTR_ERR(sfc->clk),
++					     "failed to enable clock\n");
++		rate = max_freq;
++		goto resources_done;
++	}
++
+ 	sfc->chipselect_map =
+ 		syscon_regmap_lookup_by_phandle_args(dev->of_node,
+ 						     "zte,spi-chipselect",
+@@ -502,15 +687,21 @@
+ 
+ 	/* 沿用固件设好的频率，见文件头 */
+ 	rate = clk_get_rate(sfc->clk);
++resources_done:
+ 	sfc->read_only = device_property_read_bool(dev, "zte,read-only");
+ 
+-	irq = platform_get_irq(pdev, 0);
+-	if (irq < 0)
+-		return irq;
+-	sfc->irq = irq;
+-	ret = devm_request_irq(dev, irq, zx_sfc_irq, 0, dev_name(dev), sfc);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "failed to request IRQ\n");
++	/* 照原厂的序列走的 SoC 轮询收尾，不要中断（原厂同样不 request_irq） */
++	if (!sfc->soc->vendor_polled) {
++		irq = platform_get_irq(pdev, 0);
++		if (irq < 0)
++			return irq;
++		sfc->irq = irq;
++		ret = devm_request_irq(dev, irq, zx_sfc_irq, 0, dev_name(dev),
++				       sfc);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "failed to request IRQ\n");
++	}
+ 
+ 	ctlr->mem_ops = &zx_sfc_mem_ops;
+ 	ctlr->num_chipselect = 1;
+@@ -534,13 +725,18 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	dev_info(dev, "SPI flash controller, clock %lu Hz as left by firmware (PIO)%s\n",
+-		 rate, sfc->read_only ? ", read-only opcodes" : "");
++	if (sfc->soc->own_clock_reset_cs)
++		dev_info(dev, "SPI flash controller, clock %lu Hz as left by firmware (PIO)%s\n",
++			 rate, sfc->read_only ? ", read-only opcodes" : "");
++	else
++		dev_info(dev, "SPI flash controller (PIO, polled vendor sequence), clock, reset and chip select as left by the boot loader%s\n",
++			 sfc->read_only ? ", read-only opcodes" : "");
+ 	return 0;
+ }
+ 
+ static const struct of_device_id zx_sfc_of_match[] = {
+-	{ .compatible = "zte,zx279133-sfc" },
++	{ .compatible = "zte,zx279133-sfc", .data = &zx279133_sfc_data },
++	{ .compatible = "zte,zx279131-sfc", .data = &zx279131_sfc_data },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, zx_sfc_of_match);

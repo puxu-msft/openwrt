@@ -1,0 +1,62 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] serial: pl011: support the ZX279131 UART
+
+ZX279131 的 UART（0x10d0d000）与 ZX279133 一样是中兴寄存器布局的 PL011：原厂 4.1.25 内核的早期输出 pl011_printch 往 base+0x04 写字符、轮询 base+0x14 的 bit5（TXFF）（0xffffffc0000926e0 起，反汇编亲验），即 ZX_UART011_DR/ZX_UART011_FR，与 220 的 vendor_zte 和 zteuart earlycon 用的偏移相同；原厂控制台驱动同样经一张寄存器偏移表访问（pl011_console_putchar）。驱动仍按设备树给的 arm,primecell-periphid 0x001feffe 选 vendor_zte。
+
+改动：compatible 加 zte,zx279131-uart（绑定里同样要求 periphid，不要求 resets）；zteuart 的 OF earlycon 加这个 compatible（命令行的 earlycon=zteuart,mmio32,0x10d0d000 本来就能用）；vendor_zte 取复位改成可选（devm_reset_control_get_optional_shared_deasserted）：ZX279131 原厂内核不建模这一路复位，引导程序已经放开它，设备树不给 resets；ZX279133 的设备树照旧给 resets，行为不变。
+
+层：芯片层（ZX279131）。验证：主机侧编译；未上机。
+
+--- a/Documentation/devicetree/bindings/serial/pl011.yaml
++++ b/Documentation/devicetree/bindings/serial/pl011.yaml
+@@ -24,6 +24,17 @@
+       required:
+         - arm,primecell-periphid
+         - resets
++  - if:
++      properties:
++        compatible:
++          contains:
++            const: zte,zx279131-uart
++    then:
++      properties:
++        arm,primecell-periphid:
++          const: 0x001feffe
++      required:
++        - arm,primecell-periphid
+ 
+ # Need a custom select here or 'arm,primecell' will match on lots of nodes
+ select:
+@@ -42,7 +53,9 @@
+           - const: arm,pl011
+           - const: arm,primecell
+       - items:
+-          - const: zte,zx279133-uart
++          - enum:
++              - zte,zx279131-uart
++              - zte,zx279133-uart
+           - const: arm,pl011
+           - const: arm,primecell
+ 
+--- a/drivers/tty/serial/amba-pl011.c
++++ b/drivers/tty/serial/amba-pl011.c
+@@ -2796,6 +2796,7 @@
+ 
+ /* Keep this after the fallbacks: this object emits the table in reverse order. */
+ OF_EARLYCON_DECLARE(zteuart, "zte,zx279133-uart", zte_pl011_early_console_setup);
++OF_EARLYCON_DECLARE(zteuart, "zte,zx279131-uart", zte_pl011_early_console_setup);
+ 
+ /*
+  * Name without a trailing digit: earlycon derives the console index from
+@@ -2983,9 +2984,10 @@
+ 	/*
+ 	 * ZX279133 supplies arm,primecell-periphid, bypassing
+ 	 * amba_read_periphid() and its shared-reset deassertion.
++	 * ZX279131 不给 resets：原厂内核不建模这一路复位，引导程序已经放开它，所以是可选的。
+ 	 */
+ 	if (vendor == &vendor_zte) {
+-		rst = devm_reset_control_get_shared_deasserted(&dev->dev, NULL);
++		rst = devm_reset_control_get_optional_shared_deasserted(&dev->dev, NULL);
+ 		if (IS_ERR(rst))
+ 			return dev_err_probe(&dev->dev, PTR_ERR(rst),
+ 					     "failed to deassert reset\n");
