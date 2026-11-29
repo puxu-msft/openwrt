@@ -99,16 +99,14 @@ zte,read-only（只放行读指令、从不带数据输出段）与 debugfs 的�
  #include <linux/regmap.h>
  #include <linux/reset.h>
  #include <linux/seq_file.h>
-@@ -59,8 +62,32 @@
+@@ -59,8 +62,30 @@
  #define ZX_SFC_TIMEOUT_US		100000
  #define ZX_SFC_DONE_TIMEOUT_MS		1000
  
 +/*
-+ * 各 SoC 的差异。ZX279133 照 cnjn 的做法：驱动自己开总线与工作时钟、
-+ * 复位控制器、经 syscon 选片选（频率沿用固件的，见文件头），指令靠中断收尾。
++ * 各 SoC 的差异。ZX279133 照 cnjn 的做法：驱动自己开总线与工作时钟、复位控制器、经 syscon 选片选（频率沿用固件的，见文件头），指令靠中断收尾。
 + * ZX279131 照本机原厂 4.1.25 内核（反汇编亲验，地址见 zx_sfc_exec_vendor_polled()）：
-+ * zte_spifc_dt_probe 只做 of_iomap 与取中断号，不取时钟、不复位、不 request_irq，
-+ * spifcnand_nand_select_chip 是空函数（不碰片选），所以这三样都沿用引导程序留下的状态；
++ * zte_spifc_dt_probe 只做 of_iomap 与取中断号，不取时钟、不复位、不 request_irq，spifcnand_nand_select_chip 是空函数（不碰片选），所以这三样都沿用引导程序留下的状态；
 + * 指令照原厂的命令序列走、轮询收尾。
 + */
 +struct zx_sfc_soc_data {
@@ -132,7 +130,7 @@ zte,read-only（只放行读指令、从不带数据输出段）与 debugfs 的�
  	void __iomem *base;
  	struct clk *pclk;
  	struct clk *clk;
-@@ -172,6 +199,10 @@
+@@ -172,6 +197,10 @@
  {
  	u32 max_select;
  
@@ -143,7 +141,7 @@ zte,read-only（只放行读指令、从不带数据输出段）与 debugfs 的�
  	max_select = sfc->chipselect_mask >> __ffs(sfc->chipselect_mask);
  	if (chip_select > max_select || chip_select)
  		return -EINVAL;
-@@ -296,6 +327,146 @@
+@@ -296,6 +325,143 @@
  	return 0;
  }
  
@@ -183,8 +181,7 @@ zte,read-only（只放行读指令、从不带数据输出段）与 debugfs 的�
 +}
 +
 +/*
-+ * 等 FIFO_STATUS 的计数字段不为 0（原厂只判非 0、不当个数用）。忙等：50 MHz 单线
-+ * 每 0.64 µs 来一个字，睡眠式轮询每醒一次至少几十微秒，一页 2 KiB 会拖到几十毫秒。
++ * 等 FIFO_STATUS 的计数字段不为 0（原厂只判非 0、不当个数用）。忙等：50 MHz 单线每 0.64 µs 来一个字，睡眠式轮询每醒一次至少几十微秒，一页 2 KiB 会拖到几十毫秒。
 + */
 +static int zx_sfc_wait_fifo_word(struct zx279133_sfc *sfc, u32 mask)
 +{
@@ -207,9 +204,7 @@ zte,read-only（只放行读指令、从不带数据输出段）与 debugfs 的�
 +}
 +
 +/*
-+ * ZX279131 的一条指令，照原厂 4.1.25 内核的命令序列（nand_get_feature
-+ * 0xffffffc0003738a0、spi_read_nand 0xffffffc000373ba8、nand_page_load
-+ * 0xffffffc0003755e0 三处同序，反汇编亲验）：
++ * ZX279131 的一条指令，照原厂 4.1.25 内核的命令序列（nand_get_feature 0xffffffc0003738a0、spi_read_nand 0xffffffc000373ba8、nand_page_load 0xffffffc0003755e0 三处同序，反汇编亲验）：
 + *   1. spifc_enable（0xffffffc0003732f0）：TRIGGER 的 bit1 为 0 时把 bit0 置 1，从不写回 0；
 + *   2. spifc_config_cmd（0xffffffc000373640）：依次写 FORMAT、LENGTH、ADDRESS、COMMAND、MODE；
 + *   3. spifc_clear_fifo（0xffffffc000373328）：CFG 只把 0x1c440 置位，保留其余位；
@@ -290,7 +285,7 @@ zte,read-only（只放行读指令、从不带数据输出段）与 debugfs 的�
  static int zx_sfc_exec_op(struct spi_mem *mem, const struct spi_mem_op *op)
  {
  	struct zx279133_sfc *sfc = spi_controller_get_devdata(mem->spi->controller);
-@@ -319,6 +490,15 @@
+@@ -319,6 +485,15 @@
  		ret = -EROFS;
  		goto out_unlock;
  	}
@@ -306,7 +301,7 @@ zte,read-only（只放行读指令、从不带数据输出段）与 debugfs 的�
  	ret = zx_sfc_wait_idle(sfc);
  	if (ret) {
  		int stop_ret = zx_sfc_stop(sfc);
-@@ -331,33 +511,7 @@
+@@ -331,33 +506,7 @@
  	if (ret)
  		goto out_unlock;
  
@@ -341,7 +336,7 @@ zte,read-only（只放行读指令、从不带数据输出段）与 debugfs 的�
  
  	reinit_completion(&sfc->done);
  	sfc->irq_status = 0;
-@@ -459,6 +613,9 @@
+@@ -459,6 +608,9 @@
  
  	sfc = spi_controller_get_devdata(ctlr);
  	sfc->dev = dev;
@@ -351,7 +346,7 @@ zte,read-only（只放行读指令、从不带数据输出段）与 debugfs 的�
  	mutex_init(&sfc->lock);
  	init_completion(&sfc->done);
  
-@@ -466,6 +623,34 @@
+@@ -466,6 +618,33 @@
  	if (IS_ERR(sfc->base))
  		return PTR_ERR(sfc->base);
  
@@ -360,8 +355,7 @@ zte,read-only（只放行读指令、从不带数据输出段）与 debugfs 的�
 +
 +		/*
 +		 * 时钟、复位与片选沿用引导程序留下的状态（见 zx_sfc_soc_data）。
-+		 * 设备树给了时钟就只打开、不改速率；没有时钟可读，
-+		 * spi-max-frequency 作控制器速率的声明（上限）。
++		 * 设备树给了时钟就只打开、不改速率；没有时钟可读，spi-max-frequency 作控制器速率的声明（上限）。
 +		 */
 +		ret = device_property_read_u32(dev, "spi-max-frequency",
 +					       &max_freq);
@@ -386,7 +380,7 @@ zte,read-only（只放行读指令、从不带数据输出段）与 debugfs 的�
  	sfc->chipselect_map =
  		syscon_regmap_lookup_by_phandle_args(dev->of_node,
  						     "zte,spi-chipselect",
-@@ -502,15 +687,21 @@
+@@ -502,15 +681,21 @@
  
  	/* 沿用固件设好的频率，见文件头 */
  	rate = clk_get_rate(sfc->clk);
@@ -415,7 +409,7 @@ zte,read-only（只放行读指令、从不带数据输出段）与 debugfs 的�
  
  	ctlr->mem_ops = &zx_sfc_mem_ops;
  	ctlr->num_chipselect = 1;
-@@ -534,13 +725,18 @@
+@@ -534,13 +719,18 @@
  	if (ret)
  		return ret;
  
