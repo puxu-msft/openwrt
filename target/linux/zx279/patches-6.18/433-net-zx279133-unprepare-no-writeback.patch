@@ -1,0 +1,524 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] net: ethernet: zte: zx279133: 拆硬件只停 MAC 一侧、NP/TM 不写回交接值，再准备时只把 MAC 一侧带回来
+
+zx279133_hardware_unprepare() 原来停 MAC 一侧之后还调 zx279133_np_restore()、zx279133_tm_restore()，把 NP 与 TM 的几十个字写回第一次准备时读到的值（交接值）；再准备的 zx279133_hardware_prepare() 又从 zx279133_tm_prepare() 起整套重做（NPPT 已配置过时跳过全局软复位）。现在：
+
+- 拆硬件只停 MAC 一侧：清 hardware_prepared（与读者互斥）、停 PTP、关 XMAC、清流卸载、放开 XPCS 旁路、给 PON SerDes 断电、关 route。NP/TM 的配置、IDM 的环、时钟与 IDM CCI 都不动。清流卸载改为连硬件里的表项一起清（zx279133_flow_offload_reset()：ZCAM 流表与主机项、DDR 散列桶、ikey）：再准备不再重做 SE 散列表，原来只清软件一侧的 zx279133_flow_offload_flush() 留下的硬件表项会让重开后仍按旧流表转发；它没有别的调用者了，删掉。
+- NP/TM 的整套配置（TM、原厂取值的补写、NP）挪进 zx279133_np_tm_configure()，只在 nppt_ready 假时做一次，开头先清 SE 的软件状态（散列 id 位图、multi 下标、老化表已写标志：上一次做到一半失败时留下的，全局软复位已抹掉硬件里的对应配置）；拆过之后再准备只带回 route、VLAN 表、XMAC 关、PON SerDes 与 PTP（XMAC 由 phylink 的 mac_link_up 打开）。zx279133_np_reset_prepare() 里 nppt_ready 为真时的那一支随之删掉。
+- 准备失败的回退只关 SIPC 收包、route 开过的再关 route，不再按 13 字判空后写回 NP/TM；NP 没准备完时 nppt_ready 仍是假，下一次准备从 NPPT 全局软复位重来。
+- zx279133_hardware_teardown()（数据面最后一个用户走了）不再按 13 字判空把门：那道门是为写回设的，而这个判据在本机从不成立。IDM 的环在就整个不动，同前。
+- RSS 改表要重写 NP 的微码，而 NP/TM 写好之后不再重写：拒绝条件由“IDM 的环在”改为“NP 已配置过（nppt_ready）”；第一次准备之前 rx_hash_active 还没成立、本来就拒绝，所以 RSS 改表眼下整个不可用（原来只在“硬件准备好、建环失败”这个失败角落里能改）；datapath_suspend() 的 full 参数随之去掉。
+- 没有调用者了的 zx279133_np_restore()、zx279133_tm_restore() 与只由后者调用的 zx279133_se_hash_restore() 删掉；各块准备函数自己出错时的局部回退照旧。
+
+依据（F7615MV3 上机，zte-f7615mv3 的 docs/07 ⑤“排期 ② 的上机”与 captures/20261129-txrec2/）：
+- 406 之前的拆硬件路径重放过四次走过 PON SerDes 断电（T2、T3a、tv、to，2026-11-29 02:47–04:45），重新准备时 TM prepare 都返回 -ETIMEDOUT，出处都是 “UOPC tcont command timed out: 0x8”：zx279133_uopc_prepare() 末尾发的 tcont 命令（NPPT+0x30000 bit 3）1 ms 内没清（亲手实测，原始控制台在 captures/20261129-txrec/）。
+- 判别（2026-11-29 06:51–06:55，试验 txrec2-diag：本补丁、434 与只在试验里的诊断 439；我们交接来的与原厂交接来的开机各一次）：运行中发这条命令 0 µs 就完成；拆硬件之前（XMAC 与 route 已关、SerDes 开着）同样 0 µs 完成；拆硬件之后命令位 248 ms 不清、再过 20 ms 仍是 0x8；重新准备（SerDes 上电）之后命令位自己清了，再发 0 µs 完成。两种开机读数相同。再逐步判别（07:28，试验 txrec2-diag2：拆硬件拆开逐步做，每步之后发一次）：停收发与 SIPC 收包、停 PTP、关 XMAC 并清流卸载、关 XPCS 旁路、关 route 之后都 0 µs 完成，只有给 PON SerDes 断电之后命令位 255 ms 不清，重新准备之后自己清了（亲手实测，单变量）。即 TM prepare 返回 -110 是 406 之前的再准备（TM 在前、SerDes 上电在后）在 PON SerDes 断着电时重发了这条命令；与写回 NP/TM 无关（这次没写回，命令照样不完成）。
+- 原厂（本机 np.ko 反汇编，亲验字节）：tm_uopc_initial()（0xdb058）只由 np_tm_init() ← tm_initial() ← init_module 调一次；发命令的 uopc_set_tcont_mode()（0x67f20）与 uopc_set_init_tcont_req()（0x681a0）写完不等命令完成；整个模块没有重新初始化 TM 或写回 NP/TM 交接值的路径，plat_132.ko 里复位 TM、NPPU 的 nppt_tm_reset()、nppt_nppu_reset() 没有调用者。本补丁照这个模型：NP/TM 只配置一次，此后不写回。
+- 本补丁下按 406 之前的次序重放四次（每种开机各两次，每次先关 SIPC 收包 3 s 再拆；其中三次拆时 IDM 压着 2、2、5 个没取走的发送描述符，完成字高 16 位与软件在途数相同，即第十轮的“发送停住”）：拆硬件、再准备都返回 0，IDM 的环照用，压着的发送在再准备、开 SIPC 收包之后全部完成；之后主机发 300 个 1400 字节、内容花样核对的 ping 全收、不丢不错，整机不挂；拆前拆后 IDM 整段寄存器除中断屏蔽与 route 两字外不变（亲手实测）。再准备时 PON SerDes 已是以太网设置下重新上电（432 留的边界）六次都锁定（"SGMII SerDes ready"）。
+- 独立评审后改过的本补丁（试验 txrec2-diag3，07:46–07:55，我们交接来的开机）再重放一次：同样重新收发、不挂；重放前后主机各打 5 s 1472 B UDP（np2 的 bench.sh，主机发送速率每次不同），收到 59.7% 与 64.5%（208669/349660、254207/394046），重放之后不差于之前（这次开机的基线低于验收时的线速，原因在另查的收包退化，与本补丁无关：重放之前就是这样）。
+
+类别：长远可用方案。根因在我方（406 之前的再准备在 PON SerDes 上电之前重跑 TM prepare、重发 UOPC 命令；原厂只在模块加载时发一次），已确定（同一开机里拆前、拆后、重新准备之后三点对照，两种开机各一次，另有逐步判别，亲手实测）；不写回 NP/TM 交接值是照原厂模型的做法，写回本身有没有害没有单独判过。适用范围：范围内通用（ZX279133 共用网口驱动的拆建次序，SoC 层；证据只在 F7615MV3 上，同 406 按 CONVENTIONS §1.5 的例外，接别的 ZX279133 板前重核）。验证到真机（四次重放、两种开机）。没标最佳方案的原因：NP/TM 写好之后运行中不再重写，RSS 改表因此整个不可用，运行中只重写 NP 表另排（zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件”排期 ② (e)）；交换驱动解绑时仍把交接时的 XMAC0 配置与软复位字写回仍在跑的 NPPT（zx279133-switch.c 的 release），与本补丁去掉的写回同一类，另登记；“发送超时与拆硬件”的其余临时规避（拆建只在环从没建成时做、关口不拆硬件）不在本补丁里。
+
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1553,13 +1553,7 @@
+ 	bool lan_dsa_active;
+ 	bool serdes_powered;
+ 	bool np_reset_prepared;
+-	/*
+-	 * Set once the NPPT has been brought up and the 9132 has been
+-	 * configured in it.  A second prepare must not reset the NPPT
+-	 * again: the reset wipes the 9132's tables and the four port MACs
+-	 * the switch driver programmed, and the switch driver does not run
+-	 * a second time.
+-	 */
++	/* NP/TM 的配置已写进 NPPT 并一直在用，此后不再复位、不再重写、不写回（zx279133_hardware_prepare() 上方的说明） */
+ 	bool nppt_ready;
+ 	bool greg_prepared;
+ 	bool dma_prepared;
+@@ -1659,7 +1653,6 @@
+ }
+ 
+ int zx279133_tm_prepare(struct zx279133_eth *eth);
+-void zx279133_tm_restore(struct zx279133_eth *eth);
+ void zx279133_sipc_rx_set(struct zx279133_eth *eth, bool enabled);
+ void zx279133_idm_crm_reset(struct zx279133_eth *eth);
+ bool zx279133_nppt_idle(struct zx279133_eth *eth);
+@@ -1670,7 +1663,6 @@
+ void zx279133_red_ram_read(struct zx279133_eth *eth, u32 ram_id, u32 addr,
+ 			   u32 *data, unsigned int count);
+ int zx279133_np_prepare(struct zx279133_eth *eth);
+-void zx279133_np_restore(struct zx279133_eth *eth);
+ void zx279133_route_set(struct zx279133_eth *eth, bool enabled);
+ int zx279133_vlan_runtime_prepare(struct zx279133_eth *eth);
+ int zx279133_wan_port_bringup(struct zx279133_eth *eth);
+@@ -1704,7 +1696,6 @@
+ int zx279133_fast_age_read_clear(struct zx279133_eth *eth, u32 age,
+ 				 bool *used);
+ int zx279133_flow_offload_init(struct zx279133_eth *eth);
+-void zx279133_flow_offload_flush(struct zx279133_eth *eth);
+ void zx279133_flow_offload_reset(struct zx279133_eth *eth);
+ bool zx279133_flow_offload_active(struct zx279133_eth *eth);
+ int zx279133_flow_offload_setup_tc(struct zx279133_eth *eth,
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -638,70 +638,28 @@
+ }
+ 
+ /*
+- * 临时规避（临时补丁；权宜、范围待定），见 zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件（tx-timeout-vendor）”。
+- * 准备失败时的还原（probe 失败也走这里）：先关 SIPC 收包、有上限地等 NPPT 空（zx279133_nppt_wait_idle()），空了才把 NP/TM 的配置还原；不空就不动并告警，各块的配置与 *_prepared 标志留着，下一次准备从现状重来。时钟与 CCI 不关。
++ * 准备失败时（probe 失败也走这里）只关 SIPC 收包，route 开过的再关 route；NP/TM 的配置不写回交接时的值（zx279133_hardware_unprepare() 上方的说明）。NP 没准备完时 nppt_ready 还是假，下一次准备从 NPPT 全局软复位重来；准备完之后的失败（VLAN、SerDes）留着配置，下一次只重做 MAC 一侧。时钟与 CCI 不关。
+  */
+ static void zx279133_hardware_prepare_unwind(struct zx279133_eth *eth,
+-					     bool np_prepared)
++					     bool route_on)
+ {
+ 	zx279133_sipc_rx_set(eth, false);
+-	if (!zx279133_nppt_wait_idle(eth, "failed prepare")) {
+-		dev_warn(eth->dev,
+-			 "the NPPT is busy after a failed prepare; its configuration is left in place\n");
+-		return;
+-	}
+-	if (np_prepared) {
++	if (route_on)
+ 		zx279133_route_set(eth, false);
+-		zx279133_np_restore(eth);
+-	}
+-	zx279133_tm_restore(eth);
+ }
+ 
+-int zx279133_hardware_prepare(struct zx279133_eth *eth)
++/*
++ * NP/TM 的整套配置：TM（开头是 NPPT 全局软复位）、原厂取值的补写、NP（SE 表、PPU 微码、9132 的口与 PHY）。只在 NPPT 还没配置过（nppt_ready 假）时做一次。
++ */
++static int zx279133_np_tm_configure(struct zx279133_eth *eth)
+ {
+-	bool np_prepared = false;
+ 	int ret;
+ 	u32 gate;
+ 
+-	/*
+-	 * The tree's zx279133_tm_prepare() begins by resetting the whole
+-	 * NPPT - it clears SDET_RESET_N and PON_RESET_N - and the 9132's
+-	 * configuration lives inside that NPPT: the protocol action table,
+-	 * the outport map, the trap's own words, the isolation matrix.  So a
+-	 * second prepare that fails anywhere after that reset leaves the
+-	 * chip with no configuration at all, and no frame ever reaches the
+-	 * CPU.
+-	 *
+-	 * Run 133 measured exactly that.  The driver printed the whole 9132
+-	 * set-up once, at probe time, and the board's own diagnostic dump -
+-	 * printed at the end of the same probe - read the RED's
+-	 * configuration word as the vendor's 0x9e.  Thirty-four seconds
+-	 * later the board read back the tree's 0x7e, which only
+-	 * zx279133_red_prepare() ever writes, and not one counter in the
+-	 * chip moved while the PC pinged for six minutes.
+-	 *
+-	 * So the prepare has to be the one that already ran.  A prepare
+-	 * after an unprepare is still a full one, because
+-	 * zx279133_hardware_unprepare() clears the flag.
+-	 */
+-	if (READ_ONCE(eth->hardware_prepared))
+-		return 0;
+-
+-	/*
+-	 * 临时规避（绕行；权宜、范围待定），见 zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件（tx-timeout-vendor）”。
+-	 * 时钟与 IDM CCI 只在第一次准备时打开，之后不再关：原厂运行期从不关 NPPT 的这几路门控（plat_132.ko 的 pon_soc_pon_*_clk_init() 只置位；原厂运行内核里它们的 enable、prepare 计数都是 0，docs/07 ①），原厂的自动低功耗路径也不关 NPPT（只轮询 PPU 空），整块断电只能经 sysfs 调试属性 nppt_power_off 手动做（zx279133_nppt_idle_words[] 上方的说明）。门控着的 NPPT 被访问会把整机拖住、不出任何打印（F7615MV3 第六轮 ramoops-002：准备失败的错误路径关了时钟，0.8 ms 后读 NPPT+0xb8，整机无声）。
+-	 */
+-	if (!eth->clocks_on) {
+-		ret = zx279133_idm_cci_enable(eth);
+-		if (ret)
+-			return ret;
+-		ret = clk_bulk_prepare_enable(ARRAY_SIZE(eth->clocks), eth->clocks);
+-		if (ret) {
+-			zx279133_idm_cci_restore(eth);
+-			return ret;
+-		}
+-		eth->clocks_on = true;
+-	}
++	/* 上一次配置做到一半失败时留下的 SE 软件状态：下面的全局软复位抹掉了硬件里的对应表项与老化表 */
++	memset(eth->se_hash_id_map, 0, sizeof(eth->se_hash_id_map));
++	eth->se_multi_idx_map = 0;
++	eth->se_age_done = false;
+ 
+ 	ret = zx279133_tm_prepare(eth);
+ 	if (ret) {
+@@ -709,11 +667,7 @@
+ 		 * The tree's zx279133_tm_prepare() resets the NPPT on the way
+ 		 * in, so a failure here leaves the chip reset - and the 9132
+ 		 * lives in that NPPT.  Giving up at this point leaves the
+-		 * board with no switch configuration at all, which is what
+-		 * run 133 did: the second prepare, the one the RSS and XSK
+-		 * paths ask for when they resume the data path, failed after
+-		 * the reset, and from then on no frame from a jack reached
+-		 * the CPU.
++		 * board with no switch configuration at all.
+ 		 *
+ 		 * So the vendor's configuration and the 9132's own set-up
+ 		 * are written anyway.  They are what the chip needs to move a
+@@ -733,22 +687,47 @@
+ 	zx279133_red_vendor_fixup(eth);
+ 	zx279133_tm_vendor_fixup(eth);
+ 	zx279133_red_gate_restore(eth, gate);
+-	ret = zx279133_np_prepare(eth);
+-	if (ret)
+-		goto err_unwind;
++	return zx279133_np_prepare(eth);
++}
++
++/*
++ * 准备硬件。NP/TM 的配置只写一次（zx279133_np_tm_configure()，之后 nppt_ready 真）：它开头的 NPPT 全局软复位会抹掉 NPPT 里 9132 的全部配置（协议动作表、出口映射、隔离矩阵、交换驱动写的四个口 MAC），交换驱动又只在 probe 时写一次。拆硬件（zx279133_hardware_unprepare()）只停 MAC 一侧、配置不写回，所以拆过之后再准备只把 MAC 一侧带回来：route、VLAN 表、XMAC、PON SerDes、PTP。
++ */
++int zx279133_hardware_prepare(struct zx279133_eth *eth)
++{
++	bool route_on = false;
++	int ret;
++
++	if (READ_ONCE(eth->hardware_prepared))
++		return 0;
++
+ 	/*
+-	 * The NPPT now holds the 9132's configuration and the switch
+-	 * driver has programmed the four port MACs into it.  A later
+-	 * prepare - the datapath suspend and resume that the RSS and the
+-	 * XSK paths ask for - must not reset the NPPT again, because the
+-	 * reset would wipe all of that and the switch driver does not run
+-	 * a second time.
++	 * 临时规避（绕行；权宜、范围待定），见 zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件（tx-timeout-vendor）”。
++	 * 时钟与 IDM CCI 只在第一次准备时打开，之后不再关：原厂运行期从不关 NPPT 的这几路门控（plat_132.ko 的 pon_soc_pon_*_clk_init() 只置位；原厂运行内核里它们的 enable、prepare 计数都是 0，docs/07 ①），原厂的自动低功耗路径也不关 NPPT（只轮询 PPU 空），整块断电只能经 sysfs 调试属性 nppt_power_off 手动做（zx279133_nppt_idle_words[] 上方的说明）。门控着的 NPPT 被访问会把整机拖住、不出任何打印（F7615MV3 第六轮 ramoops-002：准备失败的错误路径关了时钟，0.8 ms 后读 NPPT+0xb8，整机无声）。
+ 	 */
+-	eth->nppt_ready = true;
++	if (!eth->clocks_on) {
++		ret = zx279133_idm_cci_enable(eth);
++		if (ret)
++			return ret;
++		ret = clk_bulk_prepare_enable(ARRAY_SIZE(eth->clocks), eth->clocks);
++		if (ret) {
++			zx279133_idm_cci_restore(eth);
++			return ret;
++		}
++		eth->clocks_on = true;
++	}
++
++	if (!eth->nppt_ready) {
++		ret = zx279133_np_tm_configure(eth);
++		if (ret)
++			goto err_unwind;
++		eth->nppt_ready = true;
++	}
+ 	zx279133_route_set(eth, true);
++	route_on = true;
+ 	ret = zx279133_vlan_runtime_prepare(eth);
+ 	if (ret)
+-		goto err_route_off;
++		goto err_unwind;
+ 	zx279133_xmac_set_enabled(eth, false);
+ 
+ 	/* A failed stop may leave the generic PHY power reference held. Retry
+@@ -758,18 +737,18 @@
+ 	if (eth->serdes_powered) {
+ 		ret = phy_power_off(eth->serdes);
+ 		if (ret)
+-			goto err_route_off;
++			goto err_unwind;
+ 		eth->serdes_powered = false;
+ 	}
+ 
+ 	ret = phy_set_mode_ext(eth->serdes, PHY_MODE_ETHERNET,
+ 			       eth->host_interface);
+ 	if (ret)
+-		goto err_route_off;
++		goto err_unwind;
+ 
+ 	ret = phy_power_on(eth->serdes);
+ 	if (ret)
+-		goto err_route_off;
++		goto err_unwind;
+ 	eth->serdes_powered = true;
+ 	eth->serdes_interface = eth->host_interface;
+ 	usleep_range(2000, 2500);
+@@ -778,10 +757,8 @@
+ 
+ 	return 0;
+ 
+-err_route_off:
+-	np_prepared = true;
+ err_unwind:
+-	zx279133_hardware_prepare_unwind(eth, np_prepared);
++	zx279133_hardware_prepare_unwind(eth, route_on);
+ 	return ret;
+ }
+ 
+@@ -799,7 +776,7 @@
+ }
+ 
+ /*
+- * 还原 NP/TM 的配置。只由 zx279133_hardware_teardown() 在 IDM 的环不在、SIPC 收包已关、NPPT 已判空之后调用；时钟与 IDM CCI 不关（zx279133_hardware_prepare() 开头的说明）。
++ * 拆硬件只停 MAC 一侧：清 hardware_prepared（与读者互斥）、停 PTP、关 XMAC、清流卸载（连硬件里的表项）、放开 XPCS 旁路、给 PON SerDes 断电、关 route。NP/TM 的配置、IDM 的环、时钟与 IDM CCI 都原样留着，不写回交接时的值（原厂没有写回的路径，与 432 去掉的 PLL 写回同一类），再准备时 zx279133_hardware_prepare() 只把这几步带回来、不重做 TM/NP：406 之前的再准备重跑 TM prepare，在 PON SerDes 上电之前重发 UOPC 的 tcont 命令，而 SerDes 断电时这条命令不完成，F7615MV3 上重放的四次都因此返回 -ETIMEDOUT（逐步判别：拆硬件的各步里只有给 SerDes 断电之后命令不完成，上电后自己完成；zte-f7615mv3 的 docs/07 ⑤）。原厂也只在模块加载时发这条命令。调用方持 datapath_lock，先停 NAPI、中断与 CPU 发送，关 SIPC 收包。
+  */
+ void zx279133_hardware_unprepare(struct zx279133_eth *eth)
+ {
+@@ -811,7 +788,7 @@
+ 	zx279133_hardware_prepared_clear(eth);
+ 	zx279133_ptp_stop(eth);
+ 	zx279133_xmac_set_enabled(eth, false);
+-	zx279133_flow_offload_flush(eth);
++	zx279133_flow_offload_reset(eth);
+ 	if (eth->xpcs_runtime_held)
+ 		zx279133_xpcs_set_bypass(eth, false);
+ 	ret = phy_power_off(eth->serdes);
+@@ -822,8 +799,6 @@
+ 		eth->serdes_interface = PHY_INTERFACE_MODE_NA;
+ 	}
+ 	zx279133_route_set(eth, false);
+-	zx279133_np_restore(eth);
+-	zx279133_tm_restore(eth);
+ }
+ 
+ static void zx279133_rx_mode_work_cancel(void *data)
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -323,7 +323,7 @@
+ }
+ 
+ /*
+- * 连 NP/TM 一起还原（LAN 侧最后一个用户走了，即交换驱动解绑或 probe 失败；RSS 要重写微码）。环建成之后从不交还，所以实际只在“环从没建成”时走到还原；关 SIPC 后判空是临时规避（临时补丁；权宜、范围待定），见 zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件（tx-timeout-vendor）”。IDM 的环还在就整个不拆（zx279133_idm_teardown()）；环不在时先关 SIPC 收包、按原厂判空（zx279133_nppt_wait_idle()），空了才清 hardware_prepared、关 LAN 侧寄存器访问、还原 NP/TM（zx279133_hardware_unprepare()，时钟与 CCI 照原厂一直开着）、放开 XPCS 的运行期引用；不空就不还原、告警，SIPC 收包关着（没有环，开着也无处可收），下一次 zx279133_shared_idm_prepare() 建好环再开。调用方持 datapath_lock，先停 NAPI、中断与 CPU 发送；WAN 的 phylink 若在跑，调用方持 RTNL。
++ * 数据面最后一个用户走了（交换驱动解绑或 probe 失败，WAN 也关着）。IDM 的环还在就整个不动（zx279133_idm_teardown()），硬件与环留给下一次 datapath_get 或 WAN 打开接着用；环不在（从没建成）时关 SIPC 收包、关 LAN 侧寄存器访问、停 MAC 一侧（zx279133_hardware_unprepare()：NP/TM 的配置不写回，时钟与 CCI 照原厂一直开着）、放开 XPCS 的运行期引用。调用方持 datapath_lock，先停 NAPI、中断与 CPU 发送；WAN 的 phylink 若在跑，调用方持 RTNL。
+  */
+ static bool zx279133_hardware_teardown(struct zx279133_eth *eth)
+ {
+@@ -332,11 +332,6 @@
+ 	if (!zx279133_idm_teardown(eth))
+ 		return false;
+ 	zx279133_sipc_rx_set(eth, false);
+-	if (!zx279133_nppt_wait_idle(eth, "hardware teardown")) {
+-		netdev_warn(eth->ndev,
+-			    "the NPPT is busy; its configuration is left in place\n");
+-		return false;
+-	}
+ 	zx279133_lan_mmio_set(eth, false);
+ 	zx279133_wan_phylink_stop(eth);
+ 	zx279133_hardware_unprepare(eth);
+@@ -1019,12 +1014,10 @@
+ /*
+  * Caller holds datapath_lock across suspend, configuration and resume.
+  *
+- * 停下数据面并交还 IDM 的环（full 时连 NP/TM 一起还原），给 XSK 换缓冲池、RSS 改表、发送环被判坏时用。IDM 的环还在就一律交还不了（zx279133_idm_teardown()），所以眼下只有“环从没建成”时才真的拆；拆不了就什么都不动、返回 -EBUSY，数据面这时停着（detach、NAPI 与中断关、发送停），由调用方 zx279133_datapath_resume() 原样再跑起来，或留着等重启。
++ * 停下数据面并交还 IDM 的环，给 XSK 换缓冲池、RSS 改表、发送环被判坏时用。IDM 的环还在就一律交还不了（zx279133_idm_teardown()），所以眼下只有“环从没建成”时才真的拆；拆不了就什么都不动、返回 -EBUSY，数据面这时停着（detach、NAPI 与中断关、发送停），由调用方 zx279133_datapath_resume() 原样再跑起来，或留着等重启。
+  */
+-static int zx279133_datapath_suspend(struct zx279133_eth *eth, bool full)
++static int zx279133_datapath_suspend(struct zx279133_eth *eth)
+ {
+-	bool done;
+-
+ 	netif_device_detach(eth->ndev);
+ 	if (eth->lan_ndev) {
+ 		netif_device_detach(eth->lan_ndev);
+@@ -1035,9 +1028,7 @@
+ 		return 0;
+ 	zx279133_shared_rx_stop(eth);
+ 	zx279133_shared_tx_pause(eth);
+-	done = full ? zx279133_hardware_teardown(eth) :
+-		      zx279133_idm_teardown(eth);
+-	return done ? 0 : -EBUSY;
++	return zx279133_idm_teardown(eth) ? 0 : -EBUSY;
+ }
+ 
+ /*
+@@ -1141,7 +1132,7 @@
+ 	/*
+ 	 * 环被判坏要交还重建，而 zx279133_idm_teardown() 在环还在时一律拒绝：这里停下数据面、detach，之后 down/up 的打开同样被拒，只有重启能恢复（临时规避，见 zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件（tx-timeout-vendor）”）。
+ 	 */
+-	ret = zx279133_datapath_suspend(eth, false);
++	ret = zx279133_datapath_suspend(eth);
+ 	if (!ret)
+ 		ret = restart ? zx279133_datapath_resume(eth, false) : -EIO;
+ 	spin_lock_bh(&eth->tx_lock);
+@@ -1209,7 +1200,7 @@
+ 		goto out_unmap_old;
+ 	}
+ 
+-	ret = zx279133_datapath_suspend(eth, false);
++	ret = zx279133_datapath_suspend(eth);
+ 	if (ret) {
+ 		/* 没有拆：数据面原样跑下去，换池失败 */
+ 		restore = zx279133_datapath_resume(eth, false);
+@@ -1962,14 +1953,17 @@
+ 		ret = -EBUSY;
+ 		goto out;
+ 	}
+-	/* 改表要还原并重新准备 NP，IDM 的环在就不拆（临时规避，见 zx279133_xsk_pool_cycle() 的同一说明） */
+-	if (eth->tx_prepared || eth->rx_prepared) {
+-		NL_SET_ERR_MSG_MOD(extack, "The IDM rings are not torn down at run time; RSS left unchanged");
++	/*
++	 * 临时规避（绕行；权宜、范围待定），见 zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件（tx-timeout-vendor）”。
++	 * 改表要重写 NP 的微码，而 NP/TM 的配置写好之后不再重写（zx279133_hardware_prepare() 上方的说明），硬件准备过就拒绝；第一次准备之前 rx_hash_active 还没成立、上面已拒绝，所以 RSS 改表眼下整个不可用，运行中只重写 NP 表另排（zte-f7615mv3 的 docs/TASKS.md 同一条排期 ② (e)）。
++	 */
++	if (eth->nppt_ready) {
++		NL_SET_ERR_MSG_MOD(extack, "The NP is not reprogrammed at run time; RSS left unchanged");
+ 		ret = -EOPNOTSUPP;
+ 		goto out;
+ 	}
+ 
+-	ret = zx279133_datapath_suspend(eth, true);
++	ret = zx279133_datapath_suspend(eth);
+ 	if (ret) {
+ 		NL_SET_ERR_MSG_MOD(extack, "The hardware was not torn down; RSS left unchanged");
+ 		restore = zx279133_datapath_resume(eth, false);
+@@ -2509,7 +2503,7 @@
+ 	}
+ 	if (last_user) {
+ 		/*
+-		 * 交换驱动解绑或 probe 失败，数据面最后一个用户走了：先照原厂 cpu_net_stop() 关 NAPI、中断与发送，再试着连 NP/TM 一起还原（zx279133_hardware_teardown()）；IDM 的环还在或 NPPT 不空就不拆、告警，硬件原样留着，下一次 datapath_get 或 WAN 打开接着用。
++		 * 交换驱动解绑或 probe 失败，数据面最后一个用户走了：先照原厂 cpu_net_stop() 关 NAPI、中断与发送，再试着拆硬件（zx279133_hardware_teardown()）；IDM 的环还在就不拆、告警，硬件原样留着，下一次 datapath_get 或 WAN 打开接着用。
+ 		 */
+ 		zx279133_shared_rx_stop(eth);
+ 		tx_quiesced = zx279133_shared_tx_pause(eth);
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -2755,7 +2755,7 @@
+ 		return PTR_ERR(buf);
+ 	/*
+ 	 * 临时规避（临时补丁：只守了这七条），见 zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件（tx-timeout-vendor）”。
+-	 * 直接读写 NPPT 窗口的几条命令只在硬件已准备时执行，并在 datapath_lock 下与拆硬件的路径互斥：未准备时 NPPT 可能正被还原，读写拿到的不是驱动的配置。
++	 * 直接读写 NPPT 窗口的几条命令只在硬件已准备时执行，并在 datapath_lock 下与拆硬件的路径互斥：未准备时 MAC 一侧已拆，读写拿到的不是驱动的配置。
+ 	 */
+ 	if (zx279133_9132_cmd_is_nppt_window(buf)) {
+ 		mutex_lock(&eth->datapath_lock);
+@@ -5012,15 +5012,3 @@
+ 	zx279133_ppu_mcode_restore(eth);
+ 	return ret;
+ }
+-
+-void zx279133_np_restore(struct zx279133_eth *eth)
+-{
+-	zx279133_sipc_final_restore(eth);
+-	zx279133_sdet_restore(eth);
+-	zx279133_nppu_late_restore(eth);
+-	zx279133_smct_restore(eth);
+-	zx279133_nppu_early_restore(eth);
+-	zx279133_spa_restore(eth);
+-	zx279133_ppu_cluster_runtime_restore(eth);
+-	zx279133_ppu_mcode_restore(eth);
+-}
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -1533,11 +1533,6 @@
+ 	return active;
+ }
+ 
+-void zx279133_flow_offload_flush(struct zx279133_eth *eth)
+-{
+-	zx279133_flow_entries_clear(eth->flow_offload, false);
+-}
+-
+ /* Take every flow out of the hardware too, which stays up. */
+ void zx279133_flow_offload_reset(struct zx279133_eth *eth)
+ {
+--- a/drivers/net/ethernet/zte/zx279133-tm.c
++++ b/drivers/net/ethernet/zte/zx279133-tm.c
+@@ -44,7 +44,7 @@
+ }
+ 
+ /*
+- * NPPT 是否已空，照原厂 np.ko 的 low_power_api_judge_nppt_empty()（0xf81fc）：它经 fpga_nppt_read_reg(字号) 读 NPPT+4×字号的 13 个字，全部满足、隔 1 µs 再读一遍仍全部满足才算空。原厂只在调试入口里调它：唯一的调用点在 sysfs 属性的读处理 low_power_api_debug_info_show()（0xc6938，按属性名分派，读 nppt_empty 属性时调）。原厂的自动低功耗路径（定时器 lp_scan_timer_event() → lp_switch_normal_p1_state(1)）只无上限地轮询 ppu_debug_get_empty()，不判这 13 个字，也不关 NPPT；low_power_api_nppt_poweroff() 只能经 sysfs 属性 nppt_power_off 调到，而且不判空。本驱动在拆 IDM 的环、还原 NP 配置之前用它，不空就不拆。各字：前三个（0xbc、0xc0、0xc4）是 nppt_glb_reg_table 第 113–179 项的只读单个位，紧挨着各块自动门控使能 0xb8（第 42–61 项），表里没有名字；中间七个在 RED 区，red_info_show() 打印的是：0x200d0 的 30:16 位上行出向队列、15:0 位上行出向共享空间计数，0x200d4 的 30:16 位 WOE 出向、15:0 位下行出向，0x200d8 的 30:16 位全部队列、15:0 位入向的共享空间计数，0x200dc 的 30:16 位上行入向、14:0 位下行入向，0x200e0 的 24:16 位入向活动队列数、8:0 位出向活动队列数；后三个在 IDM（+0x35c、+0x200 与 +0x3fc 的高两位），在原厂的寄存器表与 idm_stat() 里没找到名字。F7615MV3 我们的配置下空闲（有广播流量）时 0xbc=0x08080200、0xc0=0x00000008、0xc4=0x00100410、0x200e0=0x00010000（入向活动队列 1 个）、IDM+0x200=0x00006000 五个不满足，原厂运行中 0x200e0 同样是 0x00010000（captures/20261127-usbroot/vendor-np-regs.txt），各次实测这一判据都不成立，用它把门的路径在本机等于不拆。
++ * NPPT 是否已空，照原厂 np.ko 的 low_power_api_judge_nppt_empty()（0xf81fc）：它经 fpga_nppt_read_reg(字号) 读 NPPT+4×字号的 13 个字，全部满足、隔 1 µs 再读一遍仍全部满足才算空。原厂只在调试入口里调它：唯一的调用点在 sysfs 属性的读处理 low_power_api_debug_info_show()（0xc6938，按属性名分派，读 nppt_empty 属性时调）。原厂的自动低功耗路径（定时器 lp_scan_timer_event() → lp_switch_normal_p1_state(1)）只无上限地轮询 ppu_debug_get_empty()，不判这 13 个字，也不关 NPPT；low_power_api_nppt_poweroff() 只能经 sysfs 属性 nppt_power_off 调到，而且不判空。本驱动只在 shutdown 里有上限地等它（zx279133_shutdown()）。各字：前三个（0xbc、0xc0、0xc4）是 nppt_glb_reg_table 第 113–179 项的只读单个位，紧挨着各块自动门控使能 0xb8（第 42–61 项），表里没有名字；中间七个在 RED 区，red_info_show() 打印的是：0x200d0 的 30:16 位上行出向队列、15:0 位上行出向共享空间计数，0x200d4 的 30:16 位 WOE 出向、15:0 位下行出向，0x200d8 的 30:16 位全部队列、15:0 位入向的共享空间计数，0x200dc 的 30:16 位上行入向、14:0 位下行入向，0x200e0 的 24:16 位入向活动队列数、8:0 位出向活动队列数；后三个在 IDM（+0x35c、+0x200 与 +0x3fc 的高两位），在原厂的寄存器表与 idm_stat() 里没找到名字。F7615MV3 我们的配置下空闲（有广播流量）时 0xbc=0x08080200、0xc0=0x00000008、0xc4=0x00100410、0x200e0=0x00010000（入向活动队列 1 个）、IDM+0x200=0x00006000 五个不满足，原厂运行中 0x200e0 同样是 0x00010000（captures/20261127-usbroot/vendor-np-regs.txt），各次实测这一判据都不成立，shutdown 在本机每次等满上限。
+  */
+ static const struct zx279133_nppt_idle_word {
+ 	u32 offset;
+@@ -126,38 +126,15 @@
+ }
+ 
+ /*
+- * SIPC 的收包使能（RX_SPA_VALUE 的 bit 0）这里一律不开：照原厂 np.ko，tm_initial() 先 spic_set_rx_en(0)（0xdf690），整套 NP 初始化的末尾 sipc_init() 才 spic_set_rx_en(1)（0x1948）；本驱动在 IDM 的环建好之后由 zx279133_shared_idm_prepare() 打开，关只由拆硬件、准备失败的还原与 shutdown 做。
++ * SIPC 的收包使能（RX_SPA_VALUE 的 bit 0）这里一律不开：照原厂 np.ko，tm_initial() 先 spic_set_rx_en(0)（0xdf690），整套 NP 初始化的末尾 sipc_init() 才 spic_set_rx_en(1)（0x1948）；本驱动在 IDM 的环建好之后由 zx279133_shared_idm_prepare() 打开，关只由拆硬件、准备失败与 shutdown 做。
++ *
++ * 下面的 NPPT 全局软复位抹掉 NPPT 里 9132 的全部配置，而交换驱动只在 probe 时写一次：本函数只经 zx279133_np_tm_configure() 在 NPPT 还没配置过（nppt_ready 假）时调用。
+  */
+ static int zx279133_np_reset_prepare(struct zx279133_eth *eth)
+ {
+ 	u32 value, done;
+ 	int ret;
+ 
+-	/*
+-	 * The NPPT holds the 9132's whole configuration: its protocol
+-	 * action table, the outport map, the reason map, the isolation
+-	 * matrix, the trap's own words - and the four port MACs that the
+-	 * switch driver programs.  The reset below wipes every one of
+-	 * them, and the switch driver runs once, at probe: a second reset
+-	 * would leave the chip with no configuration and with no way to get
+-	 * it back.
+-	 *
+-	 * So the reset happens once.  After that the NPPT is already
+-	 * running with the configuration that this driver and the switch
+-	 * driver wrote into it, and a re-prepare only has to publish the
+-	 * words the traffic manager needs again.
+-	 */
+-	if (eth->nppt_ready) {
+-		eth->sipc_saved[0] = readl(eth->base + ZX279133_SIPC_CFG);
+-		eth->sipc_saved[1] = readl(eth->base + ZX279133_SIPC_RX_GAP);
+-		eth->np_reset_prepared = true;
+-		writel(((eth->sipc_saved[0] & ~ZX279133_SIPC_RX_SPA_MASK) |
+-			ZX279133_SIPC_RX_SPA_VALUE) & ~ZX279133_SIPC_RX_EN,
+-		       eth->base + ZX279133_SIPC_CFG);
+-		writel(ZX279133_SIPC_RX_GAP_VALUE, eth->base + ZX279133_SIPC_RX_GAP);
+-		return 0;
+-	}
+-
+ 	zx279133_np_quiesce(eth);
+ 	value = readl(eth->base + ZX279133_SYS_SOFT_RESET);
+ 	value &= ~ZX279133_SYS_SDET_RESET_N;
+@@ -956,30 +933,6 @@
+ 	return 0;
+ }
+ 
+-static void zx279133_se_hash_restore(struct zx279133_eth *eth)
+-{
+-	unsigned int i;
+-
+-	if (!eth->se_hash_prepared)
+-		return;
+-
+-	for (i = 0; i < ARRAY_SIZE(eth->se_hash_smmu1_saved); i++)
+-		writel(eth->se_hash_smmu1_saved[i], eth->pps_base +
+-		       ZX279133_SE_SMMU1_HASH_BASE + i * sizeof(u32));
+-	writel(eth->se_hash_alg_crc_saved, eth->pps_base +
+-	       ZX279133_SE_ALG_HASH_CRC);
+-	writel(eth->se_hash_alg_bulk_saved, eth->pps_base +
+-	       ZX279133_SE_ALG_HASH_BULK);
+-	writel(eth->se_hash_alg_depth_saved[0], eth->pps_base +
+-	       ZX279133_SE_ALG_HASH_DEPTH0);
+-	writel(eth->se_hash_alg_depth_saved[1], eth->pps_base +
+-	       ZX279133_SE_ALG_HASH_DEPTH1);
+-	memset(eth->se_hash_id_map, 0, sizeof(eth->se_hash_id_map));
+-	eth->se_multi_idx_map = 0;
+-	eth->se_age_done = false;
+-	eth->se_hash_prepared = false;
+-}
+-
+ int zx279133_tm_prepare(struct zx279133_eth *eth)
+ {
+ 	const char *step = "the NPPT reset";
+@@ -1039,21 +992,3 @@
+ 	zx279133_np_reset_restore(eth);
+ 	return ret;
+ }
+-
+-void zx279133_tm_restore(struct zx279133_eth *eth)
+-{
+-	zx279133_se_hash_restore(eth);
+-	zx279133_se_frontend_restore(eth);
+-	zx279133_uopc_restore(eth);
+-	zx279133_usch_restore(eth);
+-	zx279133_woe_sch_restore(eth);
+-	zx279133_wsch_restore(eth);
+-	zx279133_ssch_restore(eth);
+-	zx279133_red_restore(eth);
+-	zx279133_sopc_restore(eth);
+-	zx279133_qmg_restore(eth);
+-	zx279133_bmu_restore(eth);
+-	zx279133_dma_restore(eth);
+-	zx279133_greg_restore(eth);
+-	zx279133_np_reset_restore(eth);
+-}
