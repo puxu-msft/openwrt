@@ -117,6 +117,27 @@
 		};
 
 		/*
+		 * vendor-dts:190–205：LSP1 的两颗看门狗，寄存器块与 ZX279133 相同（补丁 140 加 141 的驱动）。复位路由由引导程序使能：原厂 4.1.25 的 zx_wdt_probe（0xffffffc000411e30）与 watchdog_enable（0xffffffc000411ce0）都不写 TOPCRM，到期动作实测为复位，所以不像 zx279133.dtsi 那样给 zte,reset-* 三项。时钟照原厂的两项（wdtclk、pclk）：原厂取的是 lsp1crpm 的 0x22/0x26（wdt0/1_wclk_sel，选中的是 clk_32k768，驱动要求计数时钟正好 32768 Hz），这里用它下游的门控 wdt0/1_wclk，驱动 probe 时连同门控一起打开；pclk 原厂没给，这里补上门控后的 wdt0/1_pclk。
+		 */
+		wdt0: watchdog@14f09000 {
+			compatible = "zte,zx279131-watchdog";
+			reg = <0x0 0x14f09000 0x0 0x1000>;
+			clocks = <&lsp1crpm ZX279131_LSP1_WDT0_PCLK>,
+				 <&lsp1crpm ZX279131_LSP1_WDT0_WCLK>;
+			clock-names = "pclk", "wdtclk";
+			status = "disabled";
+		};
+
+		wdt1: watchdog@14f0a000 {
+			compatible = "zte,zx279131-watchdog";
+			reg = <0x0 0x14f0a000 0x0 0x1000>;
+			clocks = <&lsp1crpm ZX279131_LSP1_WDT1_PCLK>,
+				 <&lsp1crpm ZX279131_LSP1_WDT1_WCLK>;
+			clock-names = "pclk", "wdtclk";
+			status = "disabled";
+		};
+
+		/*
 		 * vendor-dts:287–293：SPIFC，SPI 14。寄存器布局与 ZX279133 相同、驱动是 440 的那一份（核对见补丁 580 的说明）；ZX279131 的时钟、复位与片选沿用引导程序的状态（补丁 580，照原厂内核），所以不给 clocks、resets 与 zte,spi-chipselect，spi-max-frequency 作控制器速率的声明。原厂 reg 的长度写 0x40000，寄存器只用到 0x38，这里按页给 0x1000。
 		 */
 		spifc: spi@10d0f000 {
