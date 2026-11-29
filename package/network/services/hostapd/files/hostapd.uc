@@ -695,12 +695,26 @@ function bss_config_hash(config)
 	return hostapd.sha1(remove_file_fields(config) + bss_ifindex_list(config));
 }
 
+// 配置里的 BSSID 不进 bss.data，也就不进配置哈希；第一个 BSS 的网卡在接口启动时就定了地址，原地 set_config() 只把新地址拷进 hostapd 的 own_addr，网卡还是旧地址，之后探测应答发不出去（handle_probe_req: send failed）、空口的 Beacon 却已是新地址。所以配置地址变了的 BSS 不按哈希或原地改动留用、删掉重建；一个 BSS 都没留用时（第一个 BSS 在普通 BSS 与 MLD link 之间转换的除外），Step 2 对第一个 BSS 报“BSSID of first interface changed”、重启接口。非首 BSS 原地 set_config() 时网卡随停启重建，但留用的 BSS 在 set_bss_order() 之后可能成为第一个，所以不分首末一律不留用。缺省地址与两边都是随机的随机地址不在这里判，交给 Step 1：两边都是缺省或都是随机时沿用原来的地址，由别的种类变成缺省时重启接口；由别的种类变成随机时地址是新生成的，在这里算变了。新旧任一边是 MLD link 的也不在这里判，照旧。
+function bss_macaddr_changed(config, prev)
+{
+	if (config.default_macaddr || config.mld_ap || prev.mld_ap)
+		return false;
+	if (config.random_macaddr && prev.random_macaddr)
+		return false;
+
+	return config.bssid != prev.bssid;
+}
+
 function bss_find_existing(config, prev_config, prev_hash)
 {
 	let hash = bss_config_hash(config.data);
 
 	for (let i = 0; i < length(prev_config.bss); i++) {
 		if (!prev_hash[i] || hash != prev_hash[i])
+			continue;
+
+		if (bss_macaddr_changed(config, prev_config.bss[i]))
 			continue;
 
 		// An MLD BSS is identified by its netdev name, which is shared with
@@ -853,6 +867,10 @@ function bss_find_inplace(config, prev_config, prev_hash, bss)
 
 		let changed = [];
 		let changes = bss_inplace_changes(config, prev, bss, changed);
+		if (bss_macaddr_changed(config, prev)) {
+			push(changed, "bssid");
+			changes = null;
+		}
 		if (!changes) {
 			let reason = length(changed) ? join(", ", uniq(changed)) :
 				"line order or ifindex of a named interface";
@@ -1330,6 +1348,12 @@ function iface_reload_config(name, phydev, config, old_config)
 				inplace[i] = found.changes;
 			}
 		} else if (fullmac_first) {
+			// fullmac 的第一个 BSS 只能留用，地址变了只能重启接口
+			if (bss_macaddr_changed(config.bss[0], old_config.bss[0])) {
+				hostapd.printf(`BSSID of first interface changed: ${lc(old_config.bss[0].bssid)} -> ${lc(config.bss[0].bssid)}`);
+				return false;
+			}
+
 			prev = 0;
 			prev_bss_hash[0] = null;
 		} else {
