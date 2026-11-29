@@ -1,0 +1,324 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] net: ethernet: zte: zx279133: 数据面没有用户时可停 NPPT 时钟（模块参数 nppt_clock_gate，缺省关）
+
+新模块参数 zx279133.nppt_clock_gate（bool，0644，缺省 0）。打开时，数据面最后一个用户走了就停 NPPT 的六路时钟。交换驱动从 probe 到解绑一直占着 LAN 数据面，所以“最后一个用户走了”只在交换驱动解绑（或 probe 失败）且 WAN 关着时发生，只把各口 ifdown 不会停；口已经全关之后才打开参数，要等下一次这样的状态转换才生效。zx279133_hardware_teardown() 关 SIPC 收包、关 LAN 侧寄存器访问、停 MAC 一侧（433 的 zx279133_hardware_unprepare()）、放开 XPCS 的运行期引用，然后有上限地等 IDM 的 AXI 读写请求都有应答（新 zx279133_idm_wait_axi_idle()，读原厂 idm_stat() 的 IDM+0x198/0x19c 计数，上限同 13 字判空的 100 次 10 ms），等到了紧接着关时钟（新 zx279133_hardware_clocks_off()），等不到就不关时钟、告警（拆硬件照样算完成）。IDM 的环与收包页、NP/TM 的配置、IDM CCI 都原样留着。下一次打开由 zx279133_hardware_prepare() 先开时钟、带回 MAC 一侧，zx279133_shared_idm_prepare() 接着用原来的环、开 SIPC 收包。缺省（参数关）行为不变：时钟同原厂一直开着。
+
+另：时钟与 IDM CCI 分开记（idm_cci_on、clocks_on），CCI 只在第一次准备时打开、此后不动（只由 zx279133_idm_cci_restore() 调用的写回删掉）；调试控制台 zx279133-9132 的写处理把全部命令、读处理把整段读取（9132 字的 SPA 间接读、XMAC0 计数、VLAN 表）都挪到 datapath_lock 下，时钟关着时不碰 NPPT（原来只有 7 条窗口命令在锁下；读处理整段持锁是第二轮评审后改的，只编译核对，没再上机）；ndo_stop 最后一个用户、发送已排空、参数打开时也走同一个停时钟的路径；shutdown 时硬件拆着（停过时钟或等不到 AXI 空、环从没建成时拆过、准备到 MAC 一侧失败；MAC 一侧停着、PON SerDes 断着电）就先照常准备回来（XPCS 的运行期引用与旁路不带回）再按原来的次序停，让下一个内核（kexec）接手时 SerDes 上着电——它第一次准备时 TM 在 SerDes 上电之前，SerDes 断着电时 UOPC 的 tcont 命令不完成（433 的说明）。调试控制台整个在 datapath_lock 下之后，`xbasex` 这类慢命令（最多轮询约 400 ms）期间打开、关闭网口要等它。
+
+依据：
+- 406 关掉这项能力的理由是“门控着的 NPPT 被访问会挂死、第十轮挂在拆硬件那一段”；排期 ① 的重放已判定关时钟不是第十轮挂死的条件（T3a、tv、to 三次关时钟、还原 IDM CCI、重开都过了，挂死的触发是 PON SerDes 断电时写回 PLL，已由 432 去掉；zte-f7615mv3 的 docs/07 ⑤）。
+- 上机（2026-11-29 06:51、06:54，试验 txrec2-diag：433、本补丁与只在试验里的诊断 439；“txrec2 park 5” 在停收发、detach 之后直接调本补丁的 zx279133_hardware_teardown()，再经 zx279133_datapath_resume() 打开；我们交接来的与原厂交接来的开机各一次）：两次等 IDM 的 AXI 空都没超时（从开始拆到关完时钟 30–40 ms），关时钟 5 s，重新打开返回 0；关前关后 IDM 整段 169 个字里变了的 21–22 个都是计数与最近地址字（门铃、完成计数、缓冲池计数、统计、最近描述符地址），控制字、环基址与配置字都不变；之后主机发 300 个 1400 字节、内容花样核对的 ping 全收、不丢不错，整机不挂（亲手实测）。
+- 独立评审后改过的本补丁（试验 txrec2-diag3，07:49–07:51，我们交接来的开机）：park 5 一次，同上；前后各 5 s 1472 B UDP 收到 64.5% 与 65.2%（254207/394046、261164/400470），停着时钟 kexec 进下一个内核后 64.7%（258249/398964）。另做停着时钟时 kexec：设备侧留在停时钟的状态（这时读调试控制台只回一行 “the NPPT clocks are stopped”、不挂），再跑卡上的 boot.sh --exec，下一个内核 2.41 s 打出 “the traffic manager is prepared”、PON SerDes 锁定、网口收发（亲手实测；没有做不带 shutdown 重新准备的对照，只证明带这一改时不出事）。
+
+类别：长远可用方案（可选能力，缺省关）。缺省不停时钟同原厂（原厂运行期从不关 NPPT 这几路门控）。根因归属：我方（406 关掉这项能力的理由“门控着的 NPPT 被访问会挂死”不成立）；确定度：已确定，亲手实测（排期 ① 的 T3a、tv、to 三次关时钟、还原 IDM CCI、重开都不挂，挂死的触发是 PON SerDes 断电时写回 PLL；本补丁的三次停时钟与一次停着时钟时 kexec）。适用范围：范围内通用（ZX279133 共用网口驱动，SoC 层；证据只在 F7615MV3 上）。验证到真机（三次停时钟、一次停着时钟时 kexec），但只验到“同一个停时钟函数被直接触发”：真的口全关（交换驱动解绑、WAN 也关）这条触发路径没在真机上走过——交换驱动解绑另有已知边界（LAN 发送 100 ms 内没排空时回收可能碰到已释放的 lan_ndev，zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件”下的已知边界），先修那一条再验。其余边界：只判 IDM 的 AXI 在途，NPPT 里别的块（SE 的 DDR 散列表、交换驱动释放后仍在交换的 9132 口）此刻有没有在途访问没判；判空与关时钟之间只隔两次寄存器读。时钟关着时别的读者（PTP、ethtool 统计、rx_mode、wanid、流卸载、LAN 服务的寄存器访问、发送与中断）都已与拆硬件串行或被 hardware_prepared、lan_mmio、tx_stopping 挡住（独立评审逐个核过）。打开这个参数前先读 docs/07 ⑤“口全关停时钟”。
+
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -906,6 +906,9 @@
+ #define ZX279133_IDM_INT_CPU		0x0044
+ #define ZX279133_IDM_RX_RELEASE		0x0088
+ #define ZX279133_IDM_BP_REFILL		0x0100
++/* 原厂 idm_stat() 的 AXI 读、写请求与应答计数：高 16 位请求、低 16 位应答（zx279133_idm_axi_idle()） */
++#define ZX279133_IDM_AXI_RD_CNT		0x0198
++#define ZX279133_IDM_AXI_WR_CNT		0x019c
+ /*
+  * 驱动处理的 16 个收包源分两组，各由一个 NAPI 收：组 0（源 4..11，含原生 WAN 队列 8）归 eth->napi，组 1（源 0..3、12..15，含原生 LAN 队列 0）归 eth->lan_napi。两组各落在哪条中断线上、由哪颗 CPU 调度，随板级路由而定（ZX279133_IDM_IRQ_ROUTE_DEFAULT 上方的说明）：F7615MV3 的路由下线 3 只有源 9，收包实际都在线 0 那颗 CPU 上调度两个 NAPI。
+  */
+@@ -1585,7 +1588,9 @@
+ 	bool sipc_final_prepared;
+ 	bool tx_prepared;
+ 	bool rx_prepared;
+-	/* NPPT 的六路时钟与 IDM CCI 在第一次准备时打开，此后一直开着（原厂运行期从不关它们） */
++	/* IDM CCI 在第一次准备时打开，此后一直开着 */
++	bool idm_cci_on;
++	/* NPPT 的六路时钟开着；只有 nppt_clock_gate 打开时口全关才关（zx279133_hardware_teardown()），关着时 hardware_prepared 一定是假 */
+ 	bool clocks_on;
+ 	bool rx_running;
+ 	bool rx_irq_enabled;
+@@ -1762,7 +1767,10 @@
+ 
+ int zx279133_hardware_prepare(struct zx279133_eth *eth);
+ void zx279133_hardware_unprepare(struct zx279133_eth *eth);
++void zx279133_hardware_clocks_off(struct zx279133_eth *eth);
+ void zx279133_hardware_prepared_clear(struct zx279133_eth *eth);
++bool zx279133_idm_axi_idle(struct zx279133_eth *eth, u32 *rd, u32 *wr);
++bool zx279133_idm_wait_axi_idle(struct zx279133_eth *eth, const char *why);
+ void zx279133_nppt_vendor_reconfigure(struct zx279133_eth *eth);
+ void zx279133_shutdown(struct zx279133_eth *eth);
+ extern const struct ethtool_ops zx279133_ethtool_ops;
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -131,12 +131,6 @@
+ 	return ret;
+ }
+ 
+-static void zx279133_idm_cci_restore(struct zx279133_eth *eth)
+-{
+-	regmap_write(eth->idm_cci, 0, eth->idm_cci_saved[0]);
+-	regmap_write(eth->idm_cci, 4, eth->idm_cci_saved[1]);
+-}
+-
+ /*
+  * The BMU's BPPI threshold, put back the way the vendor has it.
+  *
+@@ -702,19 +696,19 @@
+ 		return 0;
+ 
+ 	/*
+-	 * 临时规避（绕行；权宜、范围待定），见 zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件（tx-timeout-vendor）”。
+-	 * 时钟与 IDM CCI 只在第一次准备时打开，之后不再关：原厂运行期从不关 NPPT 的这几路门控（plat_132.ko 的 pon_soc_pon_*_clk_init() 只置位；原厂运行内核里它们的 enable、prepare 计数都是 0，docs/07 ①），原厂的自动低功耗路径也不关 NPPT（只轮询 PPU 空），整块断电只能经 sysfs 调试属性 nppt_power_off 手动做（zx279133_nppt_idle_words[] 上方的说明）。门控着的 NPPT 被访问会把整机拖住、不出任何打印（F7615MV3 第六轮 ramoops-002：准备失败的错误路径关了时钟，0.8 ms 后读 NPPT+0xb8，整机无声）。
++	 * IDM CCI 在第一次准备时打开，之后一直开着。时钟在第一次准备时打开，缺省也一直开着，同原厂：原厂运行期从不关 NPPT 的这几路门控（plat_132.ko 的 pon_soc_pon_*_clk_init() 只置位；原厂运行内核里它们的 enable、prepare 计数都是 0，docs/07 ①），原厂的自动低功耗路径也不关 NPPT（只轮询 PPU 空）。模块参数 nppt_clock_gate 打开时，口全关时由 zx279133_hardware_teardown() 关时钟，这里再打开。门控着的 NPPT 被访问会把整机拖住、不出任何打印（F7615MV3 第六轮 ramoops-002：准备失败的错误路径关了时钟，0.8 ms 后读 NPPT+0xb8，整机无声），所以时钟关着时 hardware_prepared 一定是假。
+ 	 */
+-	if (!eth->clocks_on) {
++	if (!eth->idm_cci_on) {
+ 		ret = zx279133_idm_cci_enable(eth);
+ 		if (ret)
+ 			return ret;
++		eth->idm_cci_on = true;
++	}
++	if (!eth->clocks_on) {
+ 		ret = clk_bulk_prepare_enable(ARRAY_SIZE(eth->clocks), eth->clocks);
+-		if (ret) {
+-			zx279133_idm_cci_restore(eth);
++		if (ret)
+ 			return ret;
+-		}
+-		eth->clocks_on = true;
++		WRITE_ONCE(eth->clocks_on, true);
+ 	}
+ 
+ 	if (!eth->nppt_ready) {
+@@ -801,6 +795,17 @@
+ 	zx279133_route_set(eth, false);
+ }
+ 
++/*
++ * 关 NPPT 的六路时钟（nppt_clock_gate 打开时口全关，zx279133_hardware_teardown()）。调用方已拆硬件（hardware_prepared 假，读者都被挡在外面）、关了 SIPC 收包、等到 IDM 的 AXI 读写请求都有应答；IDM CCI、NP/TM 的配置与 IDM 的环都不动，下一次 zx279133_hardware_prepare() 先开时钟。
++ */
++void zx279133_hardware_clocks_off(struct zx279133_eth *eth)
++{
++	if (!eth->clocks_on || READ_ONCE(eth->hardware_prepared))
++		return;
++	WRITE_ONCE(eth->clocks_on, false);
++	clk_bulk_disable_unprepare(ARRAY_SIZE(eth->clocks), eth->clocks);
++}
++
+ static void zx279133_rx_mode_work_cancel(void *data)
+ {
+ 	struct zx279133_eth *eth = data;
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -34,6 +34,11 @@
+ module_param(zx279133_tx_port, ushort, 0644);
+ MODULE_PARM_DESC(zx279133_tx_port, "IDM TX output port for frames sent on the NPPT device, and the port an RX frame must name to be counted there");
+ 
++/* 口全关时停 NPPT 时钟（zx279133_hardware_teardown()）；缺省关，同原厂运行期一直开着 */
++static bool zx279133_nppt_clock_gate;
++module_param_named(nppt_clock_gate, zx279133_nppt_clock_gate, bool, 0644);
++MODULE_PARM_DESC(nppt_clock_gate, "Stop the NPPT clocks while no port uses the datapath (WAN down and the LAN switch released); the IDM rings and the NP/TM configuration stay");
++
+ static void zx279133_tx_recovery_work(struct work_struct *work);
+ static int zx279133_datapath_restore_failed_locked(struct zx279133_eth *eth);
+ static bool zx279133_idm_teardown(struct zx279133_eth *eth);
+@@ -323,13 +328,19 @@
+ }
+ 
+ /*
+- * 数据面最后一个用户走了（交换驱动解绑或 probe 失败，WAN 也关着）。IDM 的环还在就整个不动（zx279133_idm_teardown()），硬件与环留给下一次 datapath_get 或 WAN 打开接着用；环不在（从没建成）时关 SIPC 收包、关 LAN 侧寄存器访问、停 MAC 一侧（zx279133_hardware_unprepare()：NP/TM 的配置不写回，时钟与 CCI 照原厂一直开着）、放开 XPCS 的运行期引用。调用方持 datapath_lock，先停 NAPI、中断与 CPU 发送；WAN 的 phylink 若在跑，调用方持 RTNL。
++ * 数据面最后一个用户走了（交换驱动解绑或 probe 失败，WAN 也关着）。
++ *
++ * 缺省（nppt_clock_gate 关）：IDM 的环还在就整个不动（zx279133_idm_teardown()），硬件、环与时钟留给下一次 datapath_get 或 WAN 打开接着用，同原厂；环不在（从没建成）时关 SIPC 收包、关 LAN 侧寄存器访问、停 MAC 一侧（zx279133_hardware_unprepare()：NP/TM 的配置不写回）、放开 XPCS 的运行期引用。
++ *
++ * gate（调用方读一次 nppt_clock_gate 传进来）为真时口全关就停 NPPT 时钟：IDM 的环与收包页、NP/TM 的配置都原样留着（环在硬件手里拆不了，zx279133_idm_teardown() 上方的说明）；关 SIPC 收包，同上停 MAC 一侧、放开 XPCS，然后有上限地等 IDM 的 AXI 读写请求都有应答（zx279133_idm_wait_axi_idle()），等到了紧接着关时钟（zx279133_hardware_clocks_off()），等不到就不关时钟、告警（拆硬件照样算完成：MAC 一侧已停、时钟开着、环留着）。下一次打开由 zx279133_hardware_prepare() 先开时钟、带回 MAC 一侧，zx279133_shared_idm_prepare() 接着用原来的环、开 SIPC 收包。只看 IDM 的 AXI：NPPT 里别的块（SE 的 DDR 散列表、交换驱动释放后仍在交换的 9132 口）此刻是否还有在途访问没判，打开这个参数前先读 zte-f7615mv3 的 docs/07 ⑤“口全关停时钟”的实测与边界。
++ *
++ * 调用方持 datapath_lock，先停 NAPI、中断与 CPU 发送；WAN 的 phylink 若在跑，调用方持 RTNL。
+  */
+-static bool zx279133_hardware_teardown(struct zx279133_eth *eth)
++static bool zx279133_hardware_teardown(struct zx279133_eth *eth, bool gate)
+ {
+ 	if (!READ_ONCE(eth->hardware_prepared))
+ 		return true;
+-	if (!zx279133_idm_teardown(eth))
++	if (!gate && !zx279133_idm_teardown(eth))
+ 		return false;
+ 	zx279133_sipc_rx_set(eth, false);
+ 	zx279133_lan_mmio_set(eth, false);
+@@ -339,6 +350,11 @@
+ 		pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
+ 		eth->xpcs_runtime_held = false;
+ 	}
++	if (gate && zx279133_idm_wait_axi_idle(eth, "NPPT clock gate")) {
++		zx279133_hardware_clocks_off(eth);
++		netdev_info(eth->ndev,
++			    "no port uses the datapath: NPPT clocks stopped, the IDM rings and the NP/TM configuration kept\n");
++	}
+ 	return true;
+ }
+ 
+@@ -390,7 +406,7 @@
+ 	}
+ 
+ 	if (first_user) {
+-		/* 硬件与 IDM 的环在上一次关口后仍留着时，这两步只补软件一侧 */
++		/* 硬件与 IDM 的环在上一次关口后仍留着时，这两步只补软件一侧；口全关停过时钟时先开时钟、带回 MAC 一侧，环照用 */
+ 		ret = zx279133_hardware_prepare(eth);
+ 		if (ret)
+ 			goto out_unlock;
+@@ -455,6 +471,16 @@
+ 	mutex_lock(&eth->datapath_lock);
+ 	zx279133_lan_mmio_set(eth, false);
+ 	zx279133_wan_phylink_stop(eth);
++	/*
++	 * 硬件拆着（nppt_clock_gate 口全关停过时钟或等不到 AXI 空、环从没建成时拆过、准备到 MAC 一侧失败）：MAC 一侧停着、PON SerDes 断着电。先照常准备回来（XPCS 的运行期引用与旁路不带回），让下一个内核（kexec）接手时 SerDes 上着电：它第一次准备时 TM 在 SerDes 上电之前，SerDes 断着电时 UOPC 的 tcont 命令不完成（zx279133_hardware_unprepare() 上方的说明）。
++	 */
++	if (!eth->hardware_prepared && eth->nppt_ready) {
++		int ret = zx279133_hardware_prepare(eth);
++
++		if (ret)
++			dev_warn(eth->dev, "shutdown: could not bring the stopped hardware back (%d)\n",
++				 ret);
++	}
+ 	if (eth->hardware_prepared) {
+ 		mutex_lock(&eth->xmac_lock);
+ 		zx279133_xmac_close(eth, ZX279133_XMAC0_BASE,
+@@ -494,7 +520,7 @@
+ 		goto out_unlock;
+ 	}
+ 	/*
+-	 * 最后一个用户也照原厂 cpu_net_stop() 只关 NAPI 与 IDM 中断、停发送：NPPT 的配置、IDM 的环与收包页、时钟、XPCS 的运行期引用都留给下一次打开。没走完的发送留在环里，打开后由回收接着收。临时规避（绕行；权宜、范围待定），见 zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件（tx-timeout-vendor）”。
++	 * 最后一个用户也照原厂 cpu_net_stop() 只关 NAPI 与 IDM 中断、停发送：NPPT 的配置、IDM 的环与收包页、时钟、XPCS 的运行期引用都留给下一次打开（nppt_clock_gate 打开、发送已排空时另停 MAC 一侧与时钟，zx279133_hardware_teardown()）。没走完的发送留在环里，打开后由回收接着收。临时规避（绕行；权宜、范围待定），见 zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件（tx-timeout-vendor）”。
+ 	 */
+ 	if (last_user)
+ 		zx279133_shared_rx_stop(eth);
+@@ -507,6 +533,9 @@
+ 			    "shared TX still owned by the IDM at stop; it stays with the hardware\n");
+ 	if (!last_user)
+ 		zx279133_shared_tx_resume(eth);
++	else if (READ_ONCE(zx279133_nppt_clock_gate) && tx_quiesced)
++		/* 口全关停时钟（缺省不做）；发送没排空就不停 */
++		zx279133_hardware_teardown(eth, true);
+ out_unlock:
+ 	mutex_unlock(&eth->datapath_lock);
+ 
+@@ -2503,12 +2532,13 @@
+ 	}
+ 	if (last_user) {
+ 		/*
+-		 * 交换驱动解绑或 probe 失败，数据面最后一个用户走了：先照原厂 cpu_net_stop() 关 NAPI、中断与发送，再试着拆硬件（zx279133_hardware_teardown()）；IDM 的环还在就不拆、告警，硬件原样留着，下一次 datapath_get 或 WAN 打开接着用。
++		 * 交换驱动解绑或 probe 失败，数据面最后一个用户走了：先照原厂 cpu_net_stop() 关 NAPI、中断与发送，再试着拆硬件（zx279133_hardware_teardown()）：缺省时 IDM 的环还在就不拆、告警，硬件原样留着，下一次 datapath_get 或 WAN 打开接着用；nppt_clock_gate 打开时停 MAC 一侧与时钟、环留着。发送没排空就不拆。
+ 		 */
+ 		zx279133_shared_rx_stop(eth);
+ 		tx_quiesced = zx279133_shared_tx_pause(eth);
+ 		eth->datapath_users &= ~ZX279133_DATAPATH_USER_LAN;
+-		if (!zx279133_hardware_teardown(eth))
++		if (!tx_quiesced ||
++		    !zx279133_hardware_teardown(eth, READ_ONCE(zx279133_nppt_clock_gate)))
+ 			netdev_warn(eth->lan_ndev ?: eth->ndev,
+ 				    "the hardware is left configured at LAN release\n");
+ 		goto out_unlock;
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -1018,6 +1018,13 @@
+ 	struct mii_bus *bus;
+ 	unsigned int m, a;
+ 
++	/* 9132 的字（SPA 间接读）、XMAC0 计数与 VLAN 表（SMMU0）都在 NPPT 里：整段在 datapath_lock 下读，时钟关着（nppt_clock_gate 口全关）时不读 */
++	mutex_lock(&eth->datapath_lock);
++	if (!eth->clocks_on) {
++		mutex_unlock(&eth->datapath_lock);
++		seq_puts(s, "the NPPT clocks are stopped (nppt_clock_gate, no port uses the datapath)\n");
++		return 0;
++	}
+ 	seq_puts(s, "mem   ");
+ 	for (a = 0; a < ZX279133_9132_DUMP_ADDR_COUNT; a++)
+ 		seq_printf(s, " a%-2u   ", zx279133_9132_dump_addrs[a]);
+@@ -1046,7 +1053,7 @@
+ 	bus = zx279133_9132_uni_mdio_bus(eth);
+ 	if (!bus) {
+ 		seq_puts(s, "no 9132 PHY bus\n");
+-		return 0;
++		goto out_unlock;
+ 	}
+ 	seq_puts(s, "\n9132 UNI PHY registers (mdio addr, reg 00..1f)\n");
+ 	for (m = ZX279133_9132_UNI_PHY_FIRST;
+@@ -1135,6 +1142,8 @@
+ 			   data[0], data[1], data[2], data[3]);
+ 	}
+ 
++out_unlock:
++	mutex_unlock(&eth->datapath_lock);
+ 	return 0;
+ }
+ 
+@@ -2754,19 +2763,18 @@
+ 	if (IS_ERR(buf))
+ 		return PTR_ERR(buf);
+ 	/*
+-	 * 临时规避（临时补丁：只守了这七条），见 zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件（tx-timeout-vendor）”。
+-	 * 直接读写 NPPT 窗口的几条命令只在硬件已准备时执行，并在 datapath_lock 下与拆硬件的路径互斥：未准备时 MAC 一侧已拆，读写拿到的不是驱动的配置。
++	 * 全部命令都在 datapath_lock 下执行，与拆硬件、停时钟互斥（命令本身不取这把锁）：时钟关着（nppt_clock_gate 口全关）时门控着的 NPPT 一读就把整机拖住，什么命令都不执行。
++	 * 临时规避（临时补丁：只守了这七条），见 zte-f7615mv3 的 docs/TASKS.md“临时规避：发送超时与拆硬件（tx-timeout-vendor）”：直接读写 NPPT 窗口的几条命令另要硬件已准备，未准备时 MAC 一侧已拆或停着，读写拿到的不是驱动的配置。
+ 	 */
+-	if (zx279133_9132_cmd_is_nppt_window(buf)) {
+-		mutex_lock(&eth->datapath_lock);
+-		if (READ_ONCE(eth->hardware_prepared))
+-			ret = zx279133_9132_cmd(eth, buf, count);
+-		else
+-			ret = -ENODEV;
+-		mutex_unlock(&eth->datapath_lock);
+-	} else {
++	mutex_lock(&eth->datapath_lock);
++	if (!eth->clocks_on)
++		ret = -ENODEV;
++	else if (zx279133_9132_cmd_is_nppt_window(buf) &&
++		 !eth->hardware_prepared)
++		ret = -ENODEV;
++	else
+ 		ret = zx279133_9132_cmd(eth, buf, count);
+-	}
++	mutex_unlock(&eth->datapath_lock);
+ 	kfree(buf);
+ 	return ret;
+ }
+--- a/drivers/net/ethernet/zte/zx279133-tm.c
++++ b/drivers/net/ethernet/zte/zx279133-tm.c
+@@ -126,6 +126,39 @@
+ }
+ 
+ /*
++ * IDM 与 AXI 之间有没有在途事务：原厂 plat_132.ko 的 idm_stat()（0xff88 起）把 IDM+0x198 的高、低 16 位打成 "send read req to AXI" 与 "receive read ack from AXI"，IDM+0x19c 的高、低 16 位打成 "send write req to AXI" 与 "receive write ack from AXI"（格式串 .rodata.str1.1+0x4182..0x4251）。两对计数各自相等即没有发出去还没回来的读写。
++ */
++bool zx279133_idm_axi_idle(struct zx279133_eth *eth, u32 *rd, u32 *wr)
++{
++	void __iomem *idm = eth->base + ZX279133_IDM_BASE;
++
++	*rd = readl(idm + ZX279133_IDM_AXI_RD_CNT);
++	*wr = readl(idm + ZX279133_IDM_AXI_WR_CNT);
++	return (*rd >> 16) == (*rd & 0xffff) && (*wr >> 16) == (*wr & 0xffff);
++}
++
++/* 有上限地等 IDM 的 AXI 读写都有应答，上限同 zx279133_nppt_wait_idle()；隔 1 µs 连续两次相等才算 */
++bool zx279133_idm_wait_axi_idle(struct zx279133_eth *eth, const char *why)
++{
++	unsigned long start = jiffies;
++	unsigned int i;
++	u32 rd, wr;
++
++	for (i = 0; i <= ZX279133_NPPT_IDLE_TRIES; i++) {
++		if (zx279133_idm_axi_idle(eth, &rd, &wr)) {
++			udelay(1);
++			if (zx279133_idm_axi_idle(eth, &rd, &wr))
++				return true;
++		}
++		if (i < ZX279133_NPPT_IDLE_TRIES)
++			msleep(10);
++	}
++	dev_warn(eth->dev, "%s: IDM AXI requests still outstanding after %u ms (rd %#010x wr %#010x)\n",
++		 why, jiffies_to_msecs(jiffies - start), rd, wr);
++	return false;
++}
++
++/*
+  * SIPC 的收包使能（RX_SPA_VALUE 的 bit 0）这里一律不开：照原厂 np.ko，tm_initial() 先 spic_set_rx_en(0)（0xdf690），整套 NP 初始化的末尾 sipc_init() 才 spic_set_rx_en(1)（0x1948）；本驱动在 IDM 的环建好之后由 zx279133_shared_idm_prepare() 打开，关只由拆硬件、准备失败与 shutdown 做。
+  *
+  * 下面的 NPPT 全局软复位抹掉 NPPT 里 9132 的全部配置，而交换驱动只在 probe 时写一次：本函数只经 zx279133_np_tm_configure() 在 NPPT 还没配置过（nppt_ready 假）时调用。
