@@ -1,0 +1,231 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] watchdog: zx279133: support the ZX279131 watchdog
+
+ZX279131 的两颗看门狗（LSP1 的 0x14f09000、0x14f0a000，原厂设备树 compatible zte,lsp1-watchdog）与 ZX279133 是同一个寄存器块：LOCK(+0x1c)=0x12340000、CONFIG(+0x04)=KEY|0x1f00、LOAD(+0x08)=KEY|计数、FEED(+0x18) 读出后写 KEY|(值^0x3c)、STATUS(+0x10) 的 bit1 是就绪；计数速率是 wdtclk ÷ 32，装载值 = 速率 × 秒数 − 1（本机原厂 4.1.25 内核的 zx_wdt_probe 0xffffffc000411e30、watchdog_enable 0xffffffc000411ce0、hw_watchdog_reset.part.3 0xffffffc000411a20 反汇编，亲验）。
+
+与 ZX279133 的差别只在复位路由：ZX279133 的驱动要在 TOPCRM 的路由寄存器里逐颗使能复位输出（设备树给 zte,reset-controller、zte,reset-offset、zte,reset-mask）；ZX279131 的原厂驱动不写 TOPCRM，复位路由由引导程序使能，到期动作实测为复位（交接后不喂狗，设备在看门狗处复位回原厂系统）。所以这三项对 zte,zx279131-watchdog 不要求，缺省时驱动跳过使能与回读，日志写 reset route left to firmware。
+
+改动：compatible 加 zte,zx279131-watchdog（新的绑定文件 zte,zx279131-watchdog.yaml）；复位路由三项改成可选；设备名按芯片写（ZX279131 Watchdog）；Kconfig 的说明与 MODULE_DESCRIPTION 写上两颗芯片。驱动文件名与符号沿用上游来源的 ZX279133 写法，不改名。
+
+层：芯片层（ZX279131）。验证：主机侧编译；未上机（本补丁提交时）。
+
+--- a/drivers/watchdog/Kconfig
++++ b/drivers/watchdog/Kconfig
+@@ -511,12 +511,12 @@ 
+ 	  timer in the Xilinx Zynq.
+ 
+ config ZX279133_WATCHDOG
+-	tristate "ZTE ZX279133 watchdog"
++	tristate "ZTE ZX279133 and ZX279131 watchdog"
+ 	depends on ARM64 || COMPILE_TEST
+ 	select MFD_SYSCON
+ 	select WATCHDOG_CORE
+ 	help
+-	  Support for the watchdog timers in the ZTE ZX279133 SoC.
++	  Support for the watchdog timers in the ZTE ZX279133 and ZX279131 SoCs.
+ 
+ config 21285_WATCHDOG
+ 	tristate "DC21285 watchdog"
+--- /dev/null
++++ b/Documentation/devicetree/bindings/watchdog/zte,zx279131-watchdog.yaml
+@@ -0,0 +1,58 @@ 
++# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/watchdog/zte,zx279131-watchdog.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: ZTE ZX279131 watchdog
++
++maintainers:
++  - xp <a.xp@live.com>
++
++description: |
++  The watchdog timers in the LSP1 block of the ZTE ZX279131 SoC. The register block is the same as on the ZX279133, but the reset output of each timer is enabled by the boot firmware rather than through a TOPCRM routing register, so there are no zte,reset-* properties.
++
++allOf:
++  - $ref: watchdog.yaml#
++
++properties:
++  compatible:
++    const: zte,zx279131-watchdog
++
++  reg:
++    maxItems: 1
++
++  clocks:
++    items:
++      - description: Peripheral bus clock
++      - description: Watchdog counter clock, must be 32768 Hz
++
++  clock-names:
++    items:
++      - const: pclk
++      - const: wdtclk
++
++  zte,restart-watchdog:
++    type: boolean
++    description: Use this watchdog as the system restart handler.
++
++required:
++  - compatible
++  - reg
++  - clocks
++  - clock-names
++
++unevaluatedProperties: false
++
++examples:
++  - |
++    watchdog@14f09000 {
++        compatible = "zte,zx279131-watchdog";
++        reg = <0x14f09000 0x1000>;
++        clocks = <&lsp1crpm 36>, <&lsp1crpm 35>;
++        clock-names = "pclk", "wdtclk";
++        zte,restart-watchdog;
++        timeout-sec = <16>;
++    };
++
++...
+--- a/drivers/watchdog/zx279133_wdt.c
++++ b/drivers/watchdog/zx279133_wdt.c
+@@ -158,6 +158,11 @@ 
+ 	.options = WDIOF_KEEPALIVEPING | WDIOF_MAGICCLOSE | WDIOF_SETTIMEOUT,
+ };
+ 
++static const struct watchdog_info zx279131_wdt_info = {
++	.identity = "ZX279131 Watchdog",
++	.options = WDIOF_KEEPALIVEPING | WDIOF_MAGICCLOSE | WDIOF_SETTIMEOUT,
++};
++
+ static const struct watchdog_ops zx279133_wdt_ops = {
+ 	.owner = THIS_MODULE,
+ 	.start = zx279133_wdt_start,
+@@ -187,11 +192,11 @@ 
+ {
+ 	struct device *dev = &pdev->dev;
+ 	struct zx279133_wdt *wdt;
++	const struct watchdog_info *info;
+ 	struct regmap *reset;
+ 	unsigned long rate;
+-	u32 reset_offset;
+-	u32 reset_mask;
+-	u32 reset_value;
++	u32 reset_offset = 0;
++	u32 reset_mask = 0;
+ 	int ret;
+ 
+ 	wdt = devm_kzalloc(dev, sizeof(*wdt), GFP_KERNEL);
+@@ -232,34 +237,55 @@ 
+ 		return dev_err_probe(dev, -EINVAL,
+ 				     "invalid watchdog clock rate %lu\n", rate);
+ 
++	/*
++	 * ZX279133 的每颗看门狗要在 TOPCRM 的复位路由寄存器里使能自己的复位输出，设备树用
++	 * zte,reset-controller、zte,reset-offset、zte,reset-mask 三项指到这个寄存器。ZX279131 的复位
++	 * 路由由引导程序使能：本机原厂内核的看门狗驱动（zx_wdt_probe、watchdog_enable）不写 TOPCRM，
++	 * 到期动作是复位，所以它的设备树不给这三项。
++	 */
+ 	reset = syscon_regmap_lookup_by_phandle(dev->of_node,
+ 						"zte,reset-controller");
+-	if (IS_ERR(reset))
++	if (IS_ERR(reset) && PTR_ERR(reset) != -ENODEV)
+ 		return dev_err_probe(dev, PTR_ERR(reset),
+ 				     "failed to get reset controller\n");
+ 
+-	ret = of_property_read_u32(dev->of_node, "zte,reset-offset",
+-				   &reset_offset);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "failed to get reset offset\n");
+-
+-	ret = of_property_read_u32(dev->of_node, "zte,reset-mask", &reset_mask);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "failed to get reset mask\n");
+-	if (!reset_mask)
+-		return dev_err_probe(dev, -EINVAL, "reset mask must not be zero\n");
+-
+-	ret = regmap_update_bits(reset, reset_offset, reset_mask, reset_mask);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "failed to enable reset output\n");
+-
+-	ret = regmap_read(reset, reset_offset, &reset_value);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "failed to read reset mask\n");
+-	if ((reset_value & reset_mask) != reset_mask)
+-		return dev_err_probe(dev, -EIO, "reset mask did not latch\n");
+-
+-	wdt->wdd.info = &zx279133_wdt_info;
++	if (IS_ERR(reset)) {
++		reset = NULL;
++	} else {
++		u32 reset_value;
++
++		ret = of_property_read_u32(dev->of_node, "zte,reset-offset",
++					   &reset_offset);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "failed to get reset offset\n");
++
++		ret = of_property_read_u32(dev->of_node, "zte,reset-mask",
++					   &reset_mask);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "failed to get reset mask\n");
++		if (!reset_mask)
++			return dev_err_probe(dev, -EINVAL,
++					     "reset mask must not be zero\n");
++
++		ret = regmap_update_bits(reset, reset_offset, reset_mask,
++					 reset_mask);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "failed to enable reset output\n");
++
++		ret = regmap_read(reset, reset_offset, &reset_value);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "failed to read reset mask\n");
++		if ((reset_value & reset_mask) != reset_mask)
++			return dev_err_probe(dev, -EIO,
++					     "reset mask did not latch\n");
++	}
++
++	info = of_device_get_match_data(dev);
++	wdt->wdd.info = info;
+ 	if (of_property_read_bool(dev->of_node, "zte,restart-watchdog")) {
+ 		wdt->wdd.ops = &zx279133_wdt_restart_ops;
+ 		watchdog_set_restart_priority(&wdt->wdd, 192);
+@@ -291,15 +317,22 @@ 
+ 	if (ret)
+ 		return ret;
+ 
+-	dev_info(dev,
+-		 "running watchdog at %lu Hz, timeout %u s, reset %#x:%#x\n",
+-		 wdt->count_rate, wdt->wdd.timeout, reset_offset, reset_mask);
++	if (reset)
++		dev_info(dev,
++			 "running watchdog at %lu Hz, timeout %u s, reset %#x:%#x\n",
++			 wdt->count_rate, wdt->wdd.timeout, reset_offset,
++			 reset_mask);
++	else
++		dev_info(dev,
++			 "running watchdog at %lu Hz, timeout %u s, reset route left to firmware\n",
++			 wdt->count_rate, wdt->wdd.timeout);
+ 
+ 	return 0;
+ }
+ 
+ static const struct of_device_id zx279133_wdt_of_match[] = {
+-	{ .compatible = "zte,zx279133-watchdog" },
++	{ .compatible = "zte,zx279133-watchdog", .data = &zx279133_wdt_info },
++	{ .compatible = "zte,zx279131-watchdog", .data = &zx279131_wdt_info },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, zx279133_wdt_of_match);
+@@ -313,5 +346,5 @@ 
+ };
+ module_platform_driver(zx279133_wdt_driver);
+ 
+-MODULE_DESCRIPTION("ZTE ZX279133 watchdog driver");
++MODULE_DESCRIPTION("ZTE ZX279133 and ZX279131 watchdog driver");
+ MODULE_LICENSE("GPL");

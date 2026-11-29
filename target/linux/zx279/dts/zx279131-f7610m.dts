@@ -3,9 +3,9 @@
  * 中兴 ZXHN F7610M（中国移动定制光猫，SoC 中兴微 ZX279131）。板级事实取自本机原厂设备树与运行期只读预检：
  * vendor-dts = 设备的 build/vendor-kernel/fdt-131G.dts；预检 = captures/20261129-kexec-preflight/run-20261129-001552/（iomem.txt、mtd.txt、cmdline.txt）；
  * dmesg = captures/20261127-bootrom-probe/dmesg.txt。
- * 第一版：由原厂系统里的交接模块装进内存后跳入（设备 docs/04），只开串口与 SPI NAND（严格只读，见 &spifc）；
- * 不放看门狗节点、不编看门狗驱动，让原厂 16 s 的看门狗到时复位回原厂系统（docs/04 §6 第 2 条）。
- * 以太网与交换、PCIe 与 Wi-Fi、USB、PON 不在第一版范围。
+ * 由原厂系统里的交接模块装进内存后跳入（设备 docs/04），只开串口与 SPI NAND（严格只读，见 &spifc）和两颗看门狗。
+ * 两颗看门狗交给驱动续喂（见 &wdt0/&wdt1），回原厂走 wdt0 的 restart handler。
+ * 以太网与交换、PCIe 与 Wi-Fi、USB、PON 不在范围。
  */
 /dts-v1/;
 
@@ -68,6 +68,21 @@
 };
 
 &uart0 {
+	status = "okay";
+};
+
+/*
+ * 两颗狗原厂内核都已启用，交接后都得有人喂，所以两颗都交给驱动：没人打开 /dev/watchdog 时内核的看门狗核心每半个超时喂一次，procd 起来后接手（设备 docs/TASKS.md 的"临时规避"条目）。
+ * wdt0 兼作系统复位入口（zte,restart-watchdog）：重启时把超时改成 1 s 等到期，`reboot` 与 sysrq b 走这条，不依赖 PSCI（PSCI 的 SYSTEM_RESET 在 OpenWrt 启动约 5 s 之后实测不再复位设备，原因未查）。超时取原厂的 16 s。
+ */
+&wdt0 {
+	zte,restart-watchdog;
+	timeout-sec = <16>;
+	status = "okay";
+};
+
+&wdt1 {
+	timeout-sec = <16>;
 	status = "okay";
 };
 
