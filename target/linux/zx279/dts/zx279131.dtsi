@@ -138,6 +138,32 @@
 		};
 
 		/*
+		 * vendor-dts:315–319：MDIO 总线，4 个内部 GEPHY 的唯一访问通道。寄存器布局与原厂内建驱动一致（反汇编亲验：+0x04 数据、+0x10 状态、+0x14 命令，命令字 0x5400/0x5800 起、bit14 START、bit12 C22、PHY bits9:5、REG bits4:0），与 ZX279133 同布局（补丁 250）。131 clk 驱动建模了 mdio0/mdio1 的门控（补丁 500），没有 reset provider，所以不带 resets（驱动侧把复位改可选）。中断号 DTS 未给（原厂无中断，轮询式）。
+		 */
+		mdio0: mdio@14f01000 {
+			compatible = "zte,zx279131-mdio";
+			reg = <0x0 0x14f01000 0x0 0x1000>;
+			clocks = <&lsp1crpm ZX279131_LSP1_MDIO0_PCLK>,
+				 <&lsp1crpm ZX279131_LSP1_MDIO0_WCLK>;
+			clock-names = "pclk", "wclk";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		/* 原厂 DTS 无 mdio1 节点，但 131 clk 驱动建模了它的门控；4 个 GEPHY 都在 mdio0 上，mdio1 先只留节点 */
+		mdio1: mdio@14f02000 {
+			compatible = "zte,zx279131-mdio";
+			reg = <0x0 0x14f02000 0x0 0x1000>;
+			clocks = <&lsp1crpm ZX279131_LSP1_MDIO1_PCLK>,
+				 <&lsp1crpm ZX279131_LSP1_MDIO1_WCLK>;
+			clock-names = "pclk", "wclk";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		/*
 		 * vendor-dts:287–293：SPIFC，SPI 14。寄存器布局与 ZX279133 相同、驱动是 440 的那一份（核对见补丁 580 的说明）；ZX279131 的时钟、复位与片选沿用引导程序的状态（补丁 580，照原厂内核），所以不给 clocks、resets 与 zte,spi-chipselect，spi-max-frequency 作控制器速率的声明。原厂 reg 的长度写 0x40000，寄存器只用到 0x38，这里按页给 0x1000。
 		 */
 		spifc: spi@10d0f000 {
