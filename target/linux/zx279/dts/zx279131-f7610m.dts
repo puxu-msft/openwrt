@@ -86,6 +86,11 @@
 	status = "okay";
 };
 
+/* 4 个 GEPHY 都在 mdio0 上（MDIO 地址 0x0a–0x0d，plat 模块 .data 亲验），mdio1 本机不用 */
+&mdio0 {
+	status = "okay";
+};
+
 /*
  * SPI NAND 严格只读。整片 NAND 是本机唯一的启动入口（u-boot、bootrom 与 parameter tags 一类是启动相关存储，刷写红线），写坏只能上编程器，所以“不写”在内核里分三层强制，不靠上层自觉：
  *   - 控制器 zte,read-only（补丁 440）：只放行读指令（9Fh、0Fh、13h、各种 READ FROM CACHE、FFh），任何带数据输出段的操作、写使能、编程、擦除、SET FEATURE 都在送上总线之前被拒；放行与被拒的按操作码计数（debugfs zx279133-sfc/opcodes，驱动侧记录）；
