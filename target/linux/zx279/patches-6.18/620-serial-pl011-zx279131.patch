@@ -1,7 +1,7 @@
 From: xp <a.xp@live.com>
 Subject: [PATCH] serial: pl011: support the ZX279131 UART
 
-ZX279131 的 UART（0x10d0d000）与 ZX279133 一样是中兴寄存器布局的 PL011：原厂 4.1.25 内核的早期输出 pl011_printch 往 base+0x04 写字符、轮询 base+0x14 的 bit5（TXFF）（0xffffffc0000926e0 起，反汇编亲验），即 ZX_UART011_DR/ZX_UART011_FR，与 220 的 vendor_zte 和 zteuart earlycon 用的偏移相同；原厂控制台驱动同样经一张寄存器偏移表访问（pl011_console_putchar）。驱动仍按设备树给的 arm,primecell-periphid 0x001feffe 选 vendor_zte。
+ZX279131 的 UART（0x10d0d000）与 ZX279133 一样是中兴微 ZX 系列寄存器布局（主线 Linux 5.4 的 vendor_zte）的 PL011：原厂 4.1.25 内核的早期输出 pl011_printch 往 base+0x04 写字符、轮询 base+0x14 的 bit5（TXFF）（0xffffffc0000926e0 起，反汇编亲验），即 ZX_UART011_DR/ZX_UART011_FR，与 220 的 vendor_zte 和 zteuart earlycon 用的偏移相同；原厂控制台驱动同样经一张寄存器偏移表访问（pl011_console_putchar）。驱动仍按设备树给的 arm,primecell-periphid 0x001feffe 选 vendor_zte。
 
 改动：compatible 加 zte,zx279131-uart（绑定里同样要求 periphid，不要求 resets）；zteuart 的 OF earlycon 加这个 compatible（命令行的 earlycon=zteuart,mmio32,0x10d0d000 本来就能用）；vendor_zte 取复位改成可选（devm_reset_control_get_optional_shared_deasserted）：ZX279131 原厂内核不建模这一路复位，引导程序已经放开它，设备树不给 resets；ZX279133 的设备树照旧给 resets，行为不变。
 

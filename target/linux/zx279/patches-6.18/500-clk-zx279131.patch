@@ -11,7 +11,7 @@ Subject: [PATCH] clk: add ZX279131 clock controllers
 
 --- /dev/null
 +++ b/Documentation/devicetree/bindings/clock/zte,zx279131-clk.yaml
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,41 @@
 +# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 +%YAML 1.2
 +---
@@ -24,9 +24,7 @@ Subject: [PATCH] clk: add ZX279131 clock controllers
 +  - xp <a.xp@live.com>
 +
 +description:
-+  The three clock register blocks of the ZTE ZX279131 SoC. The clock tree
-+  follows the vendor kernel; see include/dt-bindings/clock/zte,zx279131-clk.h
-+  for the clock indices, which match the vendor device tree.
++  The three clock register blocks of the ZTE ZX279131 SoC. The clock tree follows the vendor kernel; see include/dt-bindings/clock/zte,zx279131-clk.h for the clock indices, which match the vendor device tree.
 +
 +properties:
 +  compatible:
@@ -57,7 +55,7 @@ Subject: [PATCH] clk: add ZX279131 clock controllers
 +    };
 --- a/drivers/clk/Kconfig
 +++ b/drivers/clk/Kconfig
-@@ -363,6 +363,15 @@
+@@ -363,6 +363,13 @@
  	  Support the top-level and low-speed peripheral clocks on the ZTE
  	  ZX279133 SoC.
  
@@ -66,9 +64,7 @@ Subject: [PATCH] clk: add ZX279131 clock controllers
 +	depends on ARM64 || COMPILE_TEST
 +	depends on OF
 +	help
-+	  Support the TOPCRM, LSP0 and LSP1 clocks of the ZTE ZX279131 SoC,
-+	  modelled after the vendor kernel: fixed PLL outputs, and the muxes,
-+	  dividers and gates of the three clock register blocks.
++	  Support the TOPCRM, LSP0 and LSP1 clocks of the ZTE ZX279131 SoC, modelled after the vendor kernel: fixed PLL outputs, and the muxes, dividers and gates of the three clock register blocks.
 +
  config ZTE_ZX279133_CPUFREQ_PROBE
  	bool "Allow ZX279133 CPU PLL frequency scaling"
@@ -85,18 +81,13 @@ Subject: [PATCH] clk: add ZX279131 clock controllers
  # please keep this section sorted lexicographically by directory path name
 --- /dev/null
 +++ b/drivers/clk/clk-zx279131.c
-@@ -0,0 +1,366 @@
+@@ -0,0 +1,361 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * 中兴微 ZX279131 的时钟：TOPCRM（0x10e10000）、LSP0 CRPM（0x10d00000）、LSP1 CRPM（0x14f00000）。
 + *
-+ * 时钟树照本机原厂 4.1.25 内核的 zx279131_top_clocks_init、zx279131_lsp0_clocks_init、
-+ * zx279131_lsp1_clocks_init 逐项搬：名字、父时钟、寄存器偏移、位、分频表与注册次序都来自它们的
-+ * clk_register_* 调用（反汇编还原，F7610M 设备目录的 tools/vendor-clk-tree.py），
-+ * onecell 序号就是原厂存放的槽位（include/dt-bindings/clock/zte,zx279131-clk.h）。
-+ * 和原厂一样：PLL 输出当作固定频率（不建模 PLL）；门控全带 CLK_IGNORE_UNUSED（原厂注册门控时的 flags 都是
-+ * 4.1 的 CLK_IGNORE_UNUSED），所以没有使用者的门控不会在启动后被关掉——本内核从原厂系统交接进来，
-+ * 关掉一个还在用的门控就是 F7615MV3 上 0099/0104 修过的那类问题；分频与选择器只在有人要求时才改。
++ * 时钟树照本机原厂 4.1.25 内核的 zx279131_top_clocks_init、zx279131_lsp0_clocks_init、zx279131_lsp1_clocks_init 逐项搬：名字、父时钟、寄存器偏移、位、分频表与注册次序都来自它们的clk_register_* 调用（反汇编还原，F7610M 设备目录的 tools/vendor-clk-tree.py），onecell 序号就是原厂存放的槽位（include/dt-bindings/clock/zte,zx279131-clk.h）。
++ * 和原厂一样：PLL 输出当作固定频率（不建模 PLL）；门控全带 CLK_IGNORE_UNUSED（原厂注册门控时的 flags 都是4.1 的 CLK_IGNORE_UNUSED），所以没有使用者的门控不会在启动后被关掉——本内核从原厂系统交接进来，关掉一个还在用的门控就是 F7615MV3 上 0099/0104 修过的那类问题；分频与选择器只在有人要求时才改。
 + * LSP0 的 gpio_pclk 原厂的父时钟写的是不存在的 lsp2_apb_pclk，照抄（孤儿时钟，只登记不使用）。
 + */
 +
@@ -454,12 +445,11 @@ Subject: [PATCH] clk: add ZX279131 clock controllers
 +CLK_OF_DECLARE(zx279131_lsp1, "zte,zx279131-lsp1crpm", zx279131_lsp1_init);
 --- /dev/null
 +++ b/include/dt-bindings/clock/zte,zx279131-clk.h
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,187 @@
 +/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
 +/*
 + * 中兴微 ZX279131 的 TOPCRM（0x10e10000）、LSP0 CRPM（0x10d00000）、LSP1 CRPM（0x14f00000）三个时钟提供者的序号。
-+ * 序号与本机原厂 4.1.25 内核把各时钟存进 onecell 数组的槽位一致（反汇编还原），原厂设备树里的 clocks 引用
-+ * （如串口的 <&lsp0crpm 0x30>、看门狗的 <&lsp1crpm 0x22>、温度传感器的 <&topcrm 0x44>）可以原样对照。
++ * 序号与本机原厂 4.1.25 内核把各时钟存进 onecell 数组的槽位一致（反汇编还原），原厂设备树里的 clocks 引用（如串口的 <&lsp0crpm 0x30>、看门狗的 <&lsp1crpm 0x22>、温度传感器的 <&topcrm 0x44>）可以原样对照。
 + */
 +#ifndef _DT_BINDINGS_CLOCK_ZTE_ZX279131_H
 +#define _DT_BINDINGS_CLOCK_ZTE_ZX279131_H

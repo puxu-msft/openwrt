@@ -11,13 +11,12 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 外置 2.5G PHY 的 MDIO 地址�
 
 --- a/drivers/net/ethernet/zte/zx279133-switch.c
 +++ b/drivers/net/ethernet/zte/zx279133-switch.c
-@@ -393,8 +393,13 @@
+@@ -393,8 +393,12 @@
   * The external PHY: the RTL8226 on the 2.5G jack, at address 5 on the SoC's
   * MDIO controller #1.  It is not on the 9132's own bus, so it has no address
   * in the 0x0a..0x0d run above.
 + *
-+ * 5 是 SK-D840N 的地址，作缺省；板子不同时由板级设备树在 NPPT 节点上给 zx279133,outer-phy-addr
-+ * （与 zx279133,outer-phy-bus 一起），驱动用 priv->outer_addr。F7615MV3 的原厂是 MDIO0 上的地址 1。
++ * 5 是 SK-D840N 的地址，作缺省；板子不同时由板级设备树在 NPPT 节点上给 zx279133,outer-phy-addr（与 zx279133,outer-phy-bus 一起），驱动用 priv->outer_addr。F7615MV3 的原厂是 MDIO0 上的地址 1。
   */
  #define ZX279133_SWITCH_OUTERPHY_ADDR	5
 +/* PMA/PMD control 1（Clause 45 devad 1 reg 0）的低功耗位：原厂 plat_132.ko 的 phy_rlt8226_set_enable() 关口时置、开口时清 */
@@ -25,13 +24,12 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 外置 2.5G PHY 的 MDIO 地址�
  /* The auto-negotiation block of a Clause 45 PHY, and its status register. */
  #define ZX279133_SWITCH_OUTERPHY_AN_DEVAD	7
  #define ZX279133_SWITCH_OUTERPHY_AN_STATUS	1
-@@ -537,8 +542,13 @@
+@@ -537,8 +541,12 @@
  	 * is the SoC's MDIO controller #1.  It is a different bus from the
  	 * 9132's own four internal PHYs, and the 2.5G jack's link state has
  	 * to be read there.
 +	 *
-+	 * 上面说的是 SK-D840N；总线由板级设备树的 zx279133,outer-phy-bus 给，F7615MV3 的原厂把它放在
-+	 * MDIO 控制器 #0（与 9132 的内部 PHY 同一条）。
++	 * 上面说的是 SK-D840N；总线由板级设备树的 zx279133,outer-phy-bus 给，F7615MV3 的原厂把它放在MDIO 控制器 #0（与 9132 的内部 PHY 同一条）。
  	 */
  	struct mii_bus *outer_mdio;
 +	/* 外置 PHY 在 outer_mdio 上的地址（zx279133,outer-phy-addr，缺省 ZX279133_SWITCH_OUTERPHY_ADDR） */
@@ -39,7 +37,7 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 外置 2.5G PHY 的 MDIO 地址�
  	struct zx279133_lan1_led lan1_led;
  	/*
  	 * The last raw value of the outerphy's auto-negotiation status, so the
-@@ -2282,12 +2292,12 @@
+@@ -2282,12 +2290,12 @@
  	int bmcr, anctrl, dig;
  
  	if (bus) {
@@ -55,7 +53,7 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 外置 2.5G PHY 的 MDIO 地址�
  					  0x1e, 0x7580);
  	}
  
-@@ -2354,7 +2364,7 @@
+@@ -2354,7 +2362,7 @@
  		return -ENODEV;
  
  	for (i = 0; i < ARRAY_SIZE(zx279133_switch_outerphy_serdes_1g); i++) {
@@ -64,7 +62,7 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 外置 2.5G PHY 的 MDIO 地址�
  					   ZX279133_SWITCH_OUTERPHY_SERDES_DEVAD,
  					   zx279133_switch_outerphy_serdes_1g[i][0]);
  		if (val < 0)
-@@ -2398,7 +2408,7 @@
+@@ -2398,7 +2406,7 @@
  		return -ENODEV;
  
  	for (i = 0; i < ARRAY_SIZE(zx279133_switch_outerphy_serdes_1g); i++) {
@@ -73,7 +71,7 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 外置 2.5G PHY 的 MDIO 地址�
  					   ZX279133_SWITCH_OUTERPHY_SERDES_DEVAD,
  					   zx279133_switch_outerphy_serdes_1g[i][0]);
  		before[i] = val < 0 ? 0xffffffff : (u32)val;
-@@ -2406,10 +2416,10 @@
+@@ -2406,10 +2414,10 @@
  			changed = true;
  	}
  
@@ -86,7 +84,7 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 外置 2.5G PHY 的 MDIO 地址�
  				 ZX279133_SWITCH_OUTERPHY_SERDES_DEVAD,
  				 ZX279133_SWITCH_OUTERPHY_SERDES_LINK);
  	needs_latch = class < 0 || carry < 0 ||
-@@ -2437,7 +2447,7 @@
+@@ -2437,7 +2445,7 @@
  
  	if (changed || force) {
  		for (i = 0; i < ARRAY_SIZE(zx279133_switch_outerphy_serdes_1g); i++) {
@@ -95,7 +93,7 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 外置 2.5G PHY 的 MDIO 地址�
  						    ZX279133_SWITCH_OUTERPHY_SERDES_DEVAD,
  						    zx279133_switch_outerphy_serdes_1g[i][0],
  						    zx279133_switch_outerphy_serdes_1g[i][1]);
-@@ -2451,7 +2461,7 @@
+@@ -2451,7 +2459,7 @@
  		 * word is read back.
  		 */
  		for (i = 0; i < ARRAY_SIZE(zx279133_switch_outerphy_serdes_1g); i++) {
@@ -104,7 +102,7 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 外置 2.5G PHY 的 MDIO 地址�
  						   ZX279133_SWITCH_OUTERPHY_SERDES_DEVAD,
  						   zx279133_switch_outerphy_serdes_1g[i][0]);
  			after[i] = val < 0 ? 0xffffffff : (u32)val;
-@@ -2464,7 +2474,7 @@
+@@ -2464,7 +2472,7 @@
  	}
  
  	if (needs_latch) {
@@ -113,7 +111,7 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 外置 2.5G PHY 的 MDIO 地址�
  					   ZX279133_SWITCH_OUTERPHY_AN_DEVAD,
  					   ZX279133_SWITCH_OUTERPHY_AN_CTRL);
  		bool restarted = false;
-@@ -2533,7 +2543,7 @@
+@@ -2533,7 +2541,7 @@
  					 carry < 0 ? 0xffff : carry);
  			}
  		} else if (val >= 0) {
@@ -122,7 +120,7 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 外置 2.5G PHY 的 MDIO 地址�
  						  ZX279133_SWITCH_OUTERPHY_AN_DEVAD,
  						  ZX279133_SWITCH_OUTERPHY_AN_CTRL,
  						  val | ZX279133_SWITCH_OUTERPHY_AN_RESTART);
-@@ -2598,7 +2608,7 @@
+@@ -2598,7 +2606,7 @@
  
  			for (i = 0; i < 40; i++) {
  				int an = mdiobus_c45_read(bus,
@@ -131,7 +129,7 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 外置 2.5G PHY 的 MDIO 地址�
  							   ZX279133_SWITCH_OUTERPHY_AN_DEVAD,
  							   ZX279133_SWITCH_OUTERPHY_AN_STATUS);
  
-@@ -2640,7 +2650,7 @@
+@@ -2640,7 +2648,7 @@
  	 * 0x0008 → 0x0009 → 0x002d and so could only ever answer "no".
  	 */
  	for (i = 0; i < 40; i++) {
@@ -140,7 +138,7 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 外置 2.5G PHY 的 MDIO 地址�
  					   ZX279133_SWITCH_OUTERPHY_SERDES_DEVAD,
  					   ZX279133_SWITCH_OUTERPHY_SERDES_LINK);
  		if (val >= 0) {
-@@ -2651,7 +2661,7 @@
+@@ -2651,7 +2659,7 @@
  		msleep(50);
  	}
  
@@ -149,7 +147,7 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 外置 2.5G PHY 的 MDIO 地址�
  				ZX279133_SWITCH_OUTERPHY_SERDES_DEVAD,
  				ZX279133_SWITCH_OUTERPHY_SERDES_MODE);
  
-@@ -2698,7 +2708,7 @@
+@@ -2698,7 +2706,7 @@
  
  	if (!bus)
  		return true;
@@ -158,7 +156,7 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 外置 2.5G PHY 的 MDIO 地址�
  				ZX279133_SWITCH_OUTERPHY_SERDES_DEVAD,
  				ZX279133_SWITCH_OUTERPHY_SERDES_MODE);
  	if (mode >= 0 &&
-@@ -2719,14 +2729,14 @@
+@@ -2719,14 +2727,14 @@
  	/* Is there a partner at the far end?  Without one there is nothing
  	 * to put back and nothing to complain about.
  	 */
@@ -175,7 +173,7 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 外置 2.5G PHY 的 MDIO 地址�
  				 ZX279133_SWITCH_OUTERPHY_SERDES_DEVAD,
  				 ZX279133_SWITCH_OUTERPHY_SERDES_MODE);
  	if (mode >= 0 &&
-@@ -2735,7 +2745,7 @@
+@@ -2735,7 +2743,7 @@
  		return false;
  
  	/* And the lane's own word. */
@@ -184,7 +182,7 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 外置 2.5G PHY 的 MDIO 地址�
  				 ZX279133_SWITCH_OUTERPHY_SERDES_DEVAD,
  				 ZX279133_SWITCH_OUTERPHY_SERDES_LINK);
  	if (link < 0 || (link & ZX279133_SWITCH_OUTERPHY_SERDES_LINK_BIT))
-@@ -2754,7 +2764,7 @@
+@@ -2754,7 +2762,7 @@
  		return -1;
  
  	val = mdiobus_c45_read(bus,
@@ -193,7 +191,7 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 外置 2.5G PHY 的 MDIO 地址�
  			       ZX279133_SWITCH_OUTERPHY_AN_DEVAD,
  			       ZX279133_SWITCH_OUTERPHY_AN_STATUS);
  	if (val < 0)
-@@ -2943,7 +2953,7 @@
+@@ -2943,7 +2951,7 @@
  
  	for (i = 0; i < ARRAY_SIZE(regs); i++) {
  		int val = mdiobus_c45_read(priv->outer_mdio,
@@ -202,7 +200,7 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 外置 2.5G PHY 的 MDIO 地址�
  					   regs[i].devad, regs[i].reg);
  
  		dev_info(priv->dev, "the 2.5G jack's PHY: %s (devad %#02x reg %#04x) = 0x%04x\n",
-@@ -3008,7 +3018,7 @@
+@@ -3008,7 +3016,7 @@
  	bool link = false;
  
  	if (bus)
@@ -211,7 +209,7 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 外置 2.5G PHY 的 MDIO 地址�
  				       ZX279133_SWITCH_OUTERPHY_PHYSR_DEVAD,
  				       ZX279133_SWITCH_OUTERPHY_PHYSR);
  	if (raw >= 0 &&
-@@ -3787,7 +3797,7 @@
+@@ -3787,7 +3795,7 @@
  
  	if (!bus)
  		return -ENODEV;
@@ -220,14 +218,12 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 外置 2.5G PHY 的 MDIO 地址�
  				ZX279133_SWITCH_OUTERPHY_SERDES_DEVAD,
  				ZX279133_SWITCH_OUTERPHY_SERDES_MODE);
  	if (mode < 0)
-@@ -3935,6 +3945,91 @@
+@@ -3935,6 +3943,85 @@
  	return ret;
  }
  
 +/*
-+ * 一次性诊断：把 ZX279133 两个 MDIO 控制器上 0..31 的每个地址都读一遍，一个地址一行写进 dmesg——
-+ * Clause 22 的 reg 2/3（PHY ID），Clause 45 devad 1（PMA/PMD）与 devad 7（AN）的 reg 2/3，各标成
-+ * “0000”“ffff”“ID”或读错的错误码。只读，用来把“地址不对”“总线不对”“PHY 不应答/数据线被拉低”分开：
++ * 一次性诊断：把 ZX279133 两个 MDIO 控制器上 0..31 的每个地址都读一遍，一个地址一行写进 dmesg—— Clause 22 的 reg 2/3（PHY ID），Clause 45 devad 1（PMA/PMD）与 devad 7（AN）的 reg 2/3，各标成“0000”“ffff”“ID”或读错的错误码。只读，用来把“地址不对”“总线不对”“PHY 不应答/数据线被拉低”分开：
 + * 没有器件时一条上拉正常的 MDIO 读到 0xffff，整条总线都读成 0x0000 说明数据线没接到控制器（引脚复用）或被拉低。
 + */
 +static const char *zx279133_switch_mdio_kind(int hi, int lo, char *buf, size_t len)
@@ -280,11 +276,7 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 外置 2.5G PHY 的 MDIO 地址�
 +}
 +
 +/*
-+ * 访问外置 PHY 之前照原厂解除低功耗：原厂 rlt8226b.ko 的 init_module 在复位脉冲（bspdriver 的
-+ * bsp_xgphy_reset(1)、约 50 ms、再 bsp_xgphy_reset(0)、约 100 ms）与初始化之后，把 PMA/PMD control 1
-+ * （devad 1 reg 0）的 bit 11 置 1 让 PHY 进低功耗；开口时 plat_132.ko 的 phy_rlt8226_set_enable(xmac, 1)
-+ * 读回同一个寄存器、清 bit 11 再写回，关口（原厂 ifconfig eth0 down）时置回去。复位线走原厂的板级表、
-+ * 不在设备树里，原厂初始化后一直是解除态，这里不碰。读到的 BMCR（Clause 22 reg 0）与 PMA control 1 写进 dmesg。
++ * 访问外置 PHY 之前照原厂解除低功耗：原厂 rlt8226b.ko 的 init_module 在复位脉冲（bspdriver 的bsp_xgphy_reset(1)、约 50 ms、再 bsp_xgphy_reset(0)、约 100 ms）与初始化之后，把 PMA/PMD control 1（devad 1 reg 0）的 bit 11 置 1 让 PHY 进低功耗；开口时 plat_132.ko 的 phy_rlt8226_set_enable(xmac, 1)读回同一个寄存器、清 bit 11 再写回，关口（原厂 ifconfig eth0 down）时置回去。复位线走原厂的板级表、不在设备树里，原厂初始化后一直是解除态，这里不碰。读到的 BMCR（Clause 22 reg 0）与 PMA control 1 写进 dmesg。
 + */
 +static void zx279133_switch_outerphy_power_up(struct zx279133_switch *priv)
 +{
@@ -312,7 +304,7 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 外置 2.5G PHY 的 MDIO 地址�
  static int zx279133_switch_probe(struct platform_device *pdev)
  {
  	struct device *dev = &pdev->dev;
-@@ -3957,6 +4052,13 @@
+@@ -3957,6 +4044,13 @@
  	priv->dev = dev;
  	dev_set_drvdata(dev, priv);
  	mutex_init(&priv->lane_lock);
@@ -326,7 +318,7 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 外置 2.5G PHY 的 MDIO 地址�
  	INIT_DELAYED_WORK(&priv->lane_work, zx279133_switch_lane_watch);
  	/*
  	 * The watcher reads the lane's PCS, so it has to be stopped before
-@@ -4061,6 +4163,9 @@
+@@ -4061,6 +4155,9 @@
  		return dev_err_probe(dev, -ENETDOWN,
  				     "shared datapath is unavailable for LAN configuration\n");
  
