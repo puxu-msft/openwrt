@@ -23,16 +23,12 @@ OTP 只给读：写入与锁定不可逆，本补丁不经 MTD 的 OTP 接口开
  static SPINAND_OP_VARIANTS(read_cache_variants,
  		SPINAND_PAGE_READ_FROM_CACHE_1S_4S_4S_OP(0, 1, NULL, 0, 0),
  		SPINAND_PAGE_READ_FROM_CACHE_1S_1S_4S_OP(0, 1, NULL, 0, 0),
-@@ -107,6 +110,112 @@
+@@ -107,6 +110,104 @@
  	return -EINVAL;
  }
  
 +/*
-+ * HYF2GQ4UAACAE（2 Gb，每页 2048 + 128 字节）的备用区，照数据手册 v2.7 第 32–33 页
-+ * “ECC Protection and Spare Area for 2KB/Page”：四个 32 字节的段与四个 512 字节的数据段一一对应，
-+ * 每段先是 8 字节 meta（第 0–3 字节不受片上 ECC 保护，第 4–7 字节受保护），后是 24 字节 ECC
-+ * （片上 ECC 写，写进去的会被忽略）。free 区给每段的 meta，第 0 段让出头 2 字节的坏块标记
-+ * （spinand 核心读、写坏块标记都是 2 字节）。
++ * HYF2GQ4UAACAE（2 Gb，每页 2048 + 128 字节）的备用区，照数据手册 v2.7 第 32–33 页“ECC Protection and Spare Area for 2KB/Page”：四个 32 字节的段与四个 512 字节的数据段一一对应，每段先是 8 字节 meta（第 0–3 字节不受片上 ECC 保护，第 4–7 字节受保护），后是 24 字节 ECC（片上 ECC 写，写进去的会被忽略）。free 区给每段的 meta，第 0 段让出头 2 字节的坏块标记（spinand 核心读、写坏块标记都是 2 字节）。
 + */
 +static int hyf2gq4_ooblayout_ecc(struct mtd_info *mtd, int section,
 +				 struct mtd_oob_region *region)
@@ -91,8 +87,7 @@ OTP 只给读：写入与锁定不可逆，本补丁不经 MTD 的 OTP 接口开
 +}
 +
 +/*
-+ * 只给读：OTP 的写入与锁定不可逆（锁定后 OTP_PRT 永久为 1），不经 MTD 的
-+ * OTP 接口开放；要写时另加显式开关，不跟着驱动缺省带上。
++ * 只给读：OTP 的写入与锁定不可逆（锁定后 OTP_PRT 永久为 1），不经 MTD 的OTP 接口开放；要写时另加显式开关，不跟着驱动缺省带上。
 + */
 +static const struct spinand_user_otp_ops hyf2gq4_user_otp_ops = {
 +	.info = hyf2gq4_user_otp_info,
@@ -100,10 +95,7 @@ OTP 只给读：写入与锁定不可逆，本补丁不经 MTD 的 OTP 接口开
 +};
 +
 +/*
-+ * 严格只读探测（闪存节点的 read-only 属性，补丁 441）：核心层已核过 B0h 里
-+ * OTP_EN 关、ECC_EN 开；这里再要求芯片空闲（C0h 的 OIP 为 0）、写使能锁存位
-+ * WEL 为 0。块保护寄存器 A0h 只报出不要求：交接前的原厂内核或 U-Boot 可能
-+ * 已经解了锁，改它要 SET FEATURE。
++ * 严格只读探测（闪存节点的 read-only 属性，补丁 441）：核心层已核过 B0h 里OTP_EN 关、ECC_EN 开；这里再要求芯片空闲（C0h 的 OIP 为 0）、写使能锁存位WEL 为 0。块保护寄存器 A0h 只报出不要求：交接前的原厂内核或 U-Boot 可能已经解了锁，改它要 SET FEATURE。
 + */
 +static int hyf2gq4_check_read_only(struct spinand_device *spinand)
 +{
@@ -136,15 +128,14 @@ OTP 只给读：写入与锁定不可逆，本补丁不经 MTD 的 OTP 接口开
  static const struct spinand_info heyangtek_spinand_table[] = {
  	SPINAND_INFO("HYF1GQ4UDACAE",
  		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0x21),
-@@ -118,6 +227,25 @@
+@@ -118,6 +219,24 @@
  		     SPINAND_HAS_QE_BIT,
  		     SPINAND_ECCINFO(&hyf1gq4_ooblayout,
  				     hyf1gq4_ecc_get_status)),
 +	/*
 +	 * ID：9Fh 加地址字节 00h 读出 C9h（制造商）、52h（器件），数据手册 v2.7 第 12 页。
 +	 * 2048 块、每块 64 页，出厂有效块至少 2008 个（第 34 页，坏块上限 40）。
-+	 * 片上 ECC 每 512 字节纠 14 位（第 33 页），状态寄存器 C0h 的 ECCS[5:4] 与 HYF1GQ4 同义
-+	 * （00 无错、01 已纠、10 不可纠、11 已纠且达到上限，第 31 页），沿用 hyf1gq4_ecc_get_status。
++	 * 片上 ECC 每 512 字节纠 14 位（第 33 页），状态寄存器 C0h 的 ECCS[5:4] 与 HYF1GQ4 同义（00 无错、01 已纠、10 不可纠、11 已纠且达到上限，第 31 页），沿用 hyf1gq4_ecc_get_status。
 +	 * 读写指令与 HYF1GQ4 相同（03h/0Bh/3Bh/6Bh/BBh/EBh、02h/32h、84h/34h），QE 在 B0h bit0。
 +	 */
 +	SPINAND_INFO("HYF2GQ4UAACAE",

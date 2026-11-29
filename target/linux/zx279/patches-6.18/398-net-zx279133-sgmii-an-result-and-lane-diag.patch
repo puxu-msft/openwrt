@@ -46,7 +46,7 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 照原厂处理外置 PHY 车道�
  #define ZX279133_XPCS_VR_XS_PCS_DIG_CTRL1 0x8000
  #define ZX279133_XPCS_VR_XS_PCS_XAUI_CTRL 0x8004
  #define ZX279133_XPCS_VR_XS_PCS_DIG_STS	0x8010
-@@ -646,6 +666,11 @@
+@@ -644,6 +664,11 @@
  	 */
  	unsigned long lane_heal_due;
  	unsigned long lane_log_due;
@@ -58,18 +58,14 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 照原厂处理外置 PHY 车道�
  	/*
  	 * The loader's own four words for this lane's PCS, saved when the
  	 * loader is the one that configured it (judgment TT).
-@@ -924,6 +949,139 @@
+@@ -922,6 +947,133 @@
   * The function itself is further down, with the rest of the outer PHY's code.
   */
  static void zx279133_switch_lane_state(struct zx279133_switch *priv);
 +static struct mii_bus *zx279133_switch_outer_mdio(struct zx279133_switch *priv);
 +
 +/*
-+ * 原厂 SGMII 自动模式下的链路处理，照 plat_132.ko 的 xmac_speed_process_in_sgmii_auto_mode() 与
-+ * xpcs_get_speed_duplex_in_auto_en_sgmii_mode()：读 XPCS0 的 VR_MII_AN_INTR_STS，CL37 自协商完成（bit 0）
-+ * 就清掉 bit 0；对端链路（bit 4）在时按 bits 3:2 的速率换算 XMAC 的速率码（xpcs_switch_vr_mii_an_intr_sts_speed()
-+ * 与 xmac_switch_uni_speed_to_xmac_speed() 的跳转表：1000/100/10 Mbps = 3/4/7），只改 TX_CTRL 的 bits 31:29
-+ * （xmac_set_speed_sel()）。原厂经 phy_rlt8226_set_xmac_speed() 在外置 PHY 是 SGMII 类（1e.0x7580 低位 0x02）时走这一步；
++ * 原厂 SGMII 自动模式下的链路处理，照 plat_132.ko 的 xmac_speed_process_in_sgmii_auto_mode() 与xpcs_get_speed_duplex_in_auto_en_sgmii_mode()：读 XPCS0 的 VR_MII_AN_INTR_STS，CL37 自协商完成（bit 0）就清掉 bit 0；对端链路（bit 4）在时按 bits 3:2 的速率换算 XMAC 的速率码（xpcs_switch_vr_mii_an_intr_sts_speed()与 xmac_switch_uni_speed_to_xmac_speed() 的跳转表：1000/100/10 Mbps = 3/4/7），只改 TX_CTRL 的 bits 31:29（xmac_set_speed_sel()）。原厂经 phy_rlt8226_set_xmac_speed() 在外置 PHY 是 SGMII 类（1e.0x7580 低位 0x02）时走这一步；
 + * 本驱动以前不读也不清这个字，kexec 前原厂留下的完成位一直挂着。
 + */
 +static void zx279133_switch_sgmii_speed_process(struct zx279133_switch *priv)
@@ -112,9 +108,7 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 照原厂处理外置 PHY 车道�
 +}
 +
 +/*
-+ * 车道诊断：两侧 SerDes 的同步与锁定，各一行。外置 PHY 侧：SerDes 类（1e.0x7580）、车道字（1e.0x758d 的 bit 2 是“车道有码”）、
-+ * 三个选项字与铜口状态（1f.0xa434）；SoC 侧：Uni SerDes 的 PLL 与 CDR 锁定、失信号（只读映射），XPCS0 的 SR_MII_CTRL、
-+ * SR_MII_STS、AN_CTRL、AN_INTR_STS（只读，不清）、DIG_CTRL1、PCS 的 STS1 与 DIG_STS，NPPT 0x90 的 SGMII 状态字与 0x84、XMAC0 的 TX_CTRL。
++ * 车道诊断：两侧 SerDes 的同步与锁定，各一行。外置 PHY 侧：SerDes 类（1e.0x7580）、车道字（1e.0x758d 的 bit 2 是“车道有码”）、三个选项字与铜口状态（1f.0xa434）；SoC 侧：Uni SerDes 的 PLL 与 CDR 锁定、失信号（只读映射），XPCS0 的 SR_MII_CTRL、SR_MII_STS、AN_CTRL、AN_INTR_STS（只读，不清）、DIG_CTRL1、PCS 的 STS1 与 DIG_STS，NPPT 0x90 的 SGMII 状态字与 0x84、XMAC0 的 TX_CTRL。
 + */
 +static void zx279133_switch_lane_diag(struct zx279133_switch *priv, const char *why)
 +{
@@ -198,7 +192,7 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 照原厂处理外置 PHY 车道�
  
  static void zx279133_switch_lane_watch(struct work_struct *work)
  {
-@@ -972,6 +1130,8 @@
+@@ -970,6 +1122,8 @@
  	 * nothing at all.
  	 */
  	zx279133_switch_outerphy_link(priv);
@@ -207,7 +201,7 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 照原厂处理外置 PHY 车道�
  
  	/*
  	 * The far end's SerDes class is the one thing on this lane that the
-@@ -4092,6 +4252,18 @@
+@@ -4084,6 +4238,18 @@
  		dev_warn(dev,
  			 "the 9132's PHY bus is not registered; port link state will be unknown\n");
  

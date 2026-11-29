@@ -1,7 +1,7 @@
 From: cnjn <1779895255@qq.com>
 Subject: [PATCH] serial: pl011: support the ZX279133 UART
 
-ZX279133 的 UART 是中兴寄存器布局的 PL011（外设 ID 0x001feffe，即主线 5.4 的 vendor_zte），另加按该布局输出的 earlycon（zteuart）。
+ZX279133 的 UART 是中兴微 ZX 系列寄存器布局的 PL011（外设 ID 0x001feffe，即主线 Linux 5.4 的 vendor_zte），另加按该布局输出的 earlycon（zteuart）。
 
 来源：https://github.com/cnjn/linux-mainline-zte-zxslc-sr1010
 68acd82bb42f（Linux 6.18.38）.. e1efdeed1398 之间这些路径的差异，内容原样，按 OpenWrt 的 6.18.60 刷新了行号偏移。
