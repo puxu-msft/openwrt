@@ -3,11 +3,11 @@ Subject: [PATCH] watchdog: zx279133: support the ZX279131 watchdog
 
 ZX279131 的两颗看门狗（LSP1 的 0x14f09000、0x14f0a000，原厂设备树 compatible zte,lsp1-watchdog）与 ZX279133 是同一个寄存器块：LOCK(+0x1c)=0x12340000、CONFIG(+0x04)=KEY|0x1f00、LOAD(+0x08)=KEY|计数、FEED(+0x18) 读出后写 KEY|(值^0x3c)、STATUS(+0x10) 的 bit1 是就绪；计数速率是 wdtclk ÷ 32，装载值 = 速率 × 秒数 − 1（本机原厂 4.1.25 内核的 zx_wdt_probe 0xffffffc000411e30、watchdog_enable 0xffffffc000411ce0、hw_watchdog_reset.part.3 0xffffffc000411a20 反汇编，亲验）。
 
-与 ZX279133 的差别只在复位路由：ZX279133 的驱动要在 TOPCRM 的路由寄存器里逐颗使能复位输出（设备树给 zte,reset-controller、zte,reset-offset、zte,reset-mask）；ZX279131 的原厂驱动不写 TOPCRM，复位路由由引导程序使能，到期动作实测为复位（交接后不喂狗，设备在看门狗处复位回原厂系统）。所以这三项对 zte,zx279131-watchdog 不要求，缺省时驱动跳过使能与回读，日志写 reset route left to firmware。
+与 ZX279133 的差别只在复位路由：ZX279133 的驱动要在 TOPCRM 的路由寄存器里逐颗使能复位输出，设备树的 zte,reset-controller、zte,reset-offset、zte,reset-mask 三项照旧必须给，缺哪项 probe 就报哪项；ZX279131 的原厂驱动不写 TOPCRM，复位路由由引导程序使能，到期动作实测为复位（交接后不喂狗，设备在看门狗处复位回原厂系统），所以只有 zte,zx279131-watchdog 不要求这三项，缺省时驱动跳过使能与回读，日志写 reset route left to firmware。两种芯片靠 compatible 的 match data 区分。
 
-改动：compatible 加 zte,zx279131-watchdog（新的绑定文件 zte,zx279131-watchdog.yaml）；复位路由三项改成可选；设备名按芯片写（ZX279131 Watchdog）；Kconfig 的说明与 MODULE_DESCRIPTION 写上两颗芯片。驱动文件名与符号沿用上游来源的 ZX279133 写法，不改名。
+改动：compatible 加 zte,zx279131-watchdog（新的绑定文件 zte,zx279131-watchdog.yaml）；复位路由三项只对 ZX279131 可选；设备名按芯片写（ZX279131 Watchdog）；Kconfig 的说明与 MODULE_DESCRIPTION 写上两颗芯片。驱动文件名与符号沿用上游来源的 ZX279133 写法，不改名。
 
-层：芯片层（ZX279131）。验证：主机侧编译；未上机（本补丁提交时）。
+层：芯片层（ZX279131）。验证：主机侧编译；真机上两颗狗接管与到点复位见 F7610M 设备文档 docs/05。
 
 --- a/drivers/watchdog/Kconfig
 +++ b/drivers/watchdog/Kconfig
@@ -89,7 +89,7 @@ ZX279131 的两颗看门狗（LSP1 的 0x14f09000、0x14f0a000，原厂设备树
 +...
 --- a/drivers/watchdog/zx279133_wdt.c
 +++ b/drivers/watchdog/zx279133_wdt.c
-@@ -158,6 +158,11 @@ 
+@@ -158,6 +158,27 @@ 
  	.options = WDIOF_KEEPALIVEPING | WDIOF_MAGICCLOSE | WDIOF_SETTIMEOUT,
  };
  
@@ -98,14 +98,30 @@ ZX279131 的两颗看门狗（LSP1 的 0x14f09000、0x14f0a000，原厂设备树
 +	.options = WDIOF_KEEPALIVEPING | WDIOF_MAGICCLOSE | WDIOF_SETTIMEOUT,
 +};
 +
++struct zx279133_wdt_cfg {
++	const struct watchdog_info *info;
++	/* 复位输出要不要驱动在 TOPCRM 的路由寄存器里使能 */
++	bool reset_route;
++};
++
++static const struct zx279133_wdt_cfg zx279133_cfg = {
++	.info = &zx279133_wdt_info,
++	.reset_route = true,
++};
++
++static const struct zx279133_wdt_cfg zx279131_cfg = {
++	.info = &zx279131_wdt_info,
++	.reset_route = false,
++};
++
  static const struct watchdog_ops zx279133_wdt_ops = {
  	.owner = THIS_MODULE,
  	.start = zx279133_wdt_start,
-@@ -187,11 +192,11 @@ 
+@@ -187,11 +208,11 @@ 
  {
  	struct device *dev = &pdev->dev;
  	struct zx279133_wdt *wdt;
-+	const struct watchdog_info *info;
++	const struct zx279133_wdt_cfg *cfg;
  	struct regmap *reset;
  	unsigned long rate;
 -	u32 reset_offset;
@@ -116,20 +132,21 @@ ZX279131 的两颗看门狗（LSP1 的 0x14f09000、0x14f0a000，原厂设备树
  	int ret;
  
  	wdt = devm_kzalloc(dev, sizeof(*wdt), GFP_KERNEL);
-@@ -232,34 +237,55 @@ 
+@@ -232,34 +253,55 @@ 
  		return dev_err_probe(dev, -EINVAL,
  				     "invalid watchdog clock rate %lu\n", rate);
  
 +	/*
-+	 * ZX279133 的每颗看门狗要在 TOPCRM 的复位路由寄存器里使能自己的复位输出，设备树用
-+	 * zte,reset-controller、zte,reset-offset、zte,reset-mask 三项指到这个寄存器。ZX279131 的复位
-+	 * 路由由引导程序使能：本机原厂内核的看门狗驱动（zx_wdt_probe、watchdog_enable）不写 TOPCRM，
-+	 * 到期动作是复位，所以它的设备树不给这三项。
++	 * ZX279133 的每颗看门狗要在 TOPCRM 的复位路由寄存器里使能自己的复位输出，设备树必须用
++	 * zte,reset-controller、zte,reset-offset、zte,reset-mask 三项指到这个寄存器，缺哪项 probe 就报哪项。
++	 * ZX279131 的复位路由由引导程序使能：本机原厂内核的看门狗驱动（zx_wdt_probe、watchdog_enable）不写
++	 * TOPCRM，到期动作是复位，所以它的设备树不给这三项，驱动也不碰。
 +	 */
++	cfg = of_device_get_match_data(dev);
  	reset = syscon_regmap_lookup_by_phandle(dev->of_node,
  						"zte,reset-controller");
 -	if (IS_ERR(reset))
-+	if (IS_ERR(reset) && PTR_ERR(reset) != -ENODEV)
++	if (IS_ERR(reset) && (cfg->reset_route || PTR_ERR(reset) != -ENODEV))
  		return dev_err_probe(dev, PTR_ERR(reset),
  				     "failed to get reset controller\n");
  
@@ -190,12 +207,11 @@ ZX279131 的两颗看门狗（LSP1 的 0x14f09000、0x14f0a000，原厂设备树
 +					     "reset mask did not latch\n");
 +	}
 +
-+	info = of_device_get_match_data(dev);
-+	wdt->wdd.info = info;
++	wdt->wdd.info = cfg->info;
  	if (of_property_read_bool(dev->of_node, "zte,restart-watchdog")) {
  		wdt->wdd.ops = &zx279133_wdt_restart_ops;
  		watchdog_set_restart_priority(&wdt->wdd, 192);
-@@ -291,15 +317,22 @@ 
+@@ -291,15 +333,22 @@ 
  	if (ret)
  		return ret;
  
@@ -217,12 +233,12 @@ ZX279131 的两颗看门狗（LSP1 的 0x14f09000、0x14f0a000，原厂设备树
  
  static const struct of_device_id zx279133_wdt_of_match[] = {
 -	{ .compatible = "zte,zx279133-watchdog" },
-+	{ .compatible = "zte,zx279133-watchdog", .data = &zx279133_wdt_info },
-+	{ .compatible = "zte,zx279131-watchdog", .data = &zx279131_wdt_info },
++	{ .compatible = "zte,zx279133-watchdog", .data = &zx279133_cfg },
++	{ .compatible = "zte,zx279131-watchdog", .data = &zx279131_cfg },
  	{ }
  };
  MODULE_DEVICE_TABLE(of, zx279133_wdt_of_match);
-@@ -313,5 +346,5 @@ 
+@@ -313,5 +362,5 @@ 
  };
  module_platform_driver(zx279133_wdt_driver);
  
