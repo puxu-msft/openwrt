@@ -89,6 +89,22 @@
 /* 4 个 GEPHY 都在 mdio0 上（MDIO 地址 0x0a–0x0d，plat 模块 .data 亲验），mdio1 本机不用 */
 &mdio0 {
 	status = "okay";
+
+	ethernet-phy@0a {
+		reg = <0x0a>;
+	};
+
+	ethernet-phy@0b {
+		reg = <0x0b>;
+	};
+
+	ethernet-phy@0c {
+		reg = <0x0c>;
+	};
+
+	ethernet-phy@0d {
+		reg = <0x0d>;
+	};
 };
 
 /*
