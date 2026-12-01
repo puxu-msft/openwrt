@@ -164,6 +164,28 @@
 		};
 
 		/*
+		 * vendor-dts:295–332：PP/SW/IDM/GEPHY 的寄存器与中断，网络 fabric 骨架节点。驱动（补丁 600）只 ioremap PP 与 SW、检查 reserved-memory、经 zte,mdio-handle 找 mdio0 并打印 4 个 GEPHY 的地址与中断，不写寄存器、不注册 netdev、不做 DMA。PP 与 SW 的长度都照原厂 DTS 的 0x1000000；IDM 的 0x1a008000 落在 SW 窗口的 +0x8000，单独声明会与 SW 的 reg 重叠，所以不单列一段，用 zte,idm-offset 标出。interrupts 是原厂 DTS 亲验值：PP SPI 39、SW SPI 40、IDM SPI 38、GEPHY SPI 79–82。clocks 暂不写：131 clk 驱动尚未核对这四块的门控序号。板级当前只启用 mdio0，本节点保持 disabled（memory 只到 0x94000000，原厂 PP 顶端保留区 0x9d200000 起在上限外；IDM 描述符数据面实现时另行分配，不依赖该区间）。
+		 */
+		netfabric: netfabric@18000000 {
+			compatible = "zte,zx279131-netfabric";
+			reg = <0x0 0x18000000 0x0 0x1000000>,
+			      <0x0 0x1a000000 0x0 0x1000000>;
+			reg-names = "pp", "sw";
+			zte,idm-offset = <0x8000>;
+			interrupts = <GIC_SPI 39 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 40 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 38 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 79 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 80 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 81 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 82 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "pp", "sw", "idm",
+					  "gephy0", "gephy1", "gephy2", "gephy3";
+			zte,mdio-handle = <&mdio0>;
+			status = "disabled";
+		};
+
+		/*
 		 * vendor-dts:287–293：SPIFC，SPI 14。寄存器布局与 ZX279133 相同、驱动是 440 的那一份（核对见补丁 580 的说明）；ZX279131 的时钟、复位与片选沿用引导程序的状态（补丁 580，照原厂内核），所以不给 clocks、resets 与 zte,spi-chipselect，spi-max-frequency 作控制器速率的声明。原厂 reg 的长度写 0x40000，寄存器只用到 0x38，这里按页给 0x1000。
 		 */
 		spifc: spi@10d0f000 {

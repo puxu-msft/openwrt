@@ -1,0 +1,226 @@
+From: ZCode <noreply@localhost>
+Subject: [PATCH] net: ethernet: zte: add ZX279131 netfabric skeleton
+
+ZX279131 网口只读探测骨架；不写寄存器、不做 DMA。
+
+Signed-off-by: ZCode <noreply@localhost>
+---
+--- a/drivers/net/ethernet/zte/Kconfig
++++ b/drivers/net/ethernet/zte/Kconfig
+@@ -56,4 +56,16 @@
+ 	  conduit and the transport-VID tagger, because the transport VIDs
+ 	  are the ones the 9132 ports carry as their PVID.
+ 
++config ZTE_ZX279131_NETFABRIC
++	bool "ZTE ZX279131 网络 fabric 启动骨架"
++	depends on OF && HAS_IOMEM && OF_MDIO && PHYLIB
++	help
++	  最小平台驱动，只做 ZX279131 PP/SW/IDM 网络 fabric 的只读探测：
++	  映射 PP 与 SW 寄存器窗口、检查原厂 PP 顶端保留区是否有
++	  reserved-memory 条目命中、找到 MDIO 总线并打印 4 个内部 GEPHY 的
++	  地址与中断。命中只证明 DT 有条目，不证明 DMA 可用；PP 窗口应保持在
++	  /memory 外，数据面以 ioremap_wc 映射并验证 DMA 可用性。IDM 描述符
++	  不是固定地址，留到数据面实现时从现有 RAM 分配 coherent 缓冲并
++	  编程寄存器。不写寄存器、不注册 netdev、不做 DMA；数据面留到下一步。
++
+ endif
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -7,3 +7,4 @@
+ 
+ obj-$(CONFIG_ZTE_ZX279133_LAN_CONDUIT) += zx279133-lan-conduit.o
+ obj-$(CONFIG_ZTE_ZX279133_SWITCH) += zx279133-switch.o
++obj-$(CONFIG_ZTE_ZX279131_NETFABRIC) += zx279131-netfabric.o
+--- /dev/null
++++ b/drivers/net/ethernet/zte/zx279131-netfabric.c
+@@ -0,0 +1,190 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * 中兴微 ZX279131 网络 fabric 启动骨架。
++ *
++ * 本驱动只做只读探测：ioremap PP 与 SW 两个寄存器窗口（IDM 在 SW 的
++ * +0x8000，单独声明会与 SW 的 reg 重叠）、检查原厂 PP 顶端保留区是否有
++ * reserved-memory 条目命中、经 zte,mdio-handle 找到 mdio0，并把 4 个内部
++ * GEPHY 的 MDIO 地址与各块中断打进 dmesg。不写任何寄存器、不注册
++ * netdev、不做 DMA。
++ *
++ * 命中只说明 DT 里有一个 reserved-memory 条目覆盖该区间，不证明 DMA 可用。
++ * PP 窗口应保持在 /memory 外，数据面以 ioremap_wc 映射并验证 DMA 可用性。
++ *
++ * TODO(Step 2)：当前板级 memory 只到 0x94000000，原厂 PP 顶端保留区
++ * 0x9d200000 起的 46 MiB 在上限之外。启用数据面前必须声明 PP no-map
++ * reserved-memory，不需要扩 memory。IDM 描述符不是硬件固定地址：原厂
++ * 0x9a450000 是运行期 dma_alloc_from_coherent 的本次落点，留到数据面实现时
++ * 从现有 RAM 分配 coherent 缓冲并把返回的 phys 编程到 IDM 寄存器。不能把
++ * memory 直接扩到 0xa0000000，0x94000000-0xa0000000 在原厂运行期是
++ * NP/PON/Wi-Fi 的 DMA 区、swiotlb 与 memblock 保留区（见设备 docs 与预检
++ * iomem）。本驱动在未命中时只告警，不写寄存器。
++ */
++
++#include <linux/io.h>
++#include <linux/ioport.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/of_mdio.h>
++#include <linux/phy.h>
++#include <linux/platform_device.h>
++
++#define ZX279131_NETFABRIC_PHY_BASE	0x0a
++#define ZX279131_NETFABRIC_PHY_NUM	4
++#define ZX279131_NETFABRIC_IDM_OFFSET	0x8000
++
++/*
++ * 原厂 dmesg（captures/20261127-bootrom-probe/dmesg.txt 第 12–15 行）在顶端
++ * 保留 [0x9d200000,0xa0000000) 46 MiB。这里只把它当作“PP 顶端保留区”做
++ * 整体覆盖检查；BMU/ACL 的精确偏移与大小留到数据面实现时再核。
++ */
++#define ZX279131_NETFABRIC_PP_RESERVED_START	0x9d200000ULL
++#define ZX279131_NETFABRIC_PP_RESERVED_END	0xa0000000ULL
++
++static const char * const zx279131_netfabric_irq_names[] = {
++	"pp", "sw", "idm", "gephy0", "gephy1", "gephy2", "gephy3",
++};
++
++static bool zx279131_range_has_reserved_entry(phys_addr_t start, phys_addr_t end)
++{
++	struct device_node *rmem_root, *child;
++	bool covered = false;
++
++	rmem_root = of_find_node_by_path("/reserved-memory");
++	if (!rmem_root)
++		return false;
++
++	for_each_child_of_node(rmem_root, child) {
++		struct resource res;
++
++		if (of_address_to_resource(child, 0, &res))
++			continue;
++		if (res.start <= start && res.end >= end - 1) {
++			covered = true;
++			of_node_put(child);
++			break;
++		}
++	}
++	of_node_put(rmem_root);
++
++	return covered;
++}
++
++static int zx279131_netfabric_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *np = dev->of_node;
++	struct device_node *mdio_np;
++	struct mii_bus *bus;
++	struct resource *pp_res, *sw_res;
++	phys_addr_t pp_start, pp_end, sw_start, sw_end, idm_mmio;
++	phys_addr_t pp_reserved_start = ZX279131_NETFABRIC_PP_RESERVED_START;
++	phys_addr_t pp_reserved_end = ZX279131_NETFABRIC_PP_RESERVED_END;
++	void __iomem *pp, *sw;
++	u32 idm_offset = ZX279131_NETFABRIC_IDM_OFFSET;
++	int i, irq;
++
++	if (!np)
++		return dev_err_probe(dev, -ENODEV, "missing device tree node\n");
++
++	pp_res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!pp_res)
++		return dev_err_probe(dev, -EINVAL, "missing PP reg\n");
++	pp_start = pp_res->start;
++	pp_end = pp_res->end + 1;
++	pp = devm_ioremap(dev, pp_start, pp_end - pp_start);
++	if (!pp)
++		return dev_err_probe(dev, -ENOMEM, "cannot ioremap PP registers\n");
++
++	sw_res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
++	if (!sw_res)
++		return dev_err_probe(dev, -EINVAL, "missing SW reg\n");
++	sw_start = sw_res->start;
++	sw_end = sw_res->end + 1;
++	sw = devm_ioremap(dev, sw_start, sw_end - sw_start);
++	if (!sw)
++		return dev_err_probe(dev, -ENOMEM, "cannot ioremap SW registers\n");
++
++	of_property_read_u32(np, "zte,idm-offset", &idm_offset);
++	idm_mmio = sw_start + idm_offset;
++
++	dev_info(dev, "PP registers [0x%llx,0x%llx) mapped at %p\n",
++		 (unsigned long long)pp_start, (unsigned long long)pp_end,
++		 (void *)pp);
++	dev_info(dev, "SW registers [0x%llx,0x%llx) mapped at %p; IDM at 0x%llx (SW + 0x%x)\n",
++		 (unsigned long long)sw_start, (unsigned long long)sw_end,
++		 (void *)sw, (unsigned long long)idm_mmio, idm_offset);
++
++	if (zx279131_range_has_reserved_entry(pp_reserved_start, pp_reserved_end))
++		dev_info(dev, "PP reserved region [0x%llx,0x%llx): reserved-memory 命中；DMA 可用性未验证\n",
++			 (unsigned long long)pp_reserved_start,
++			 (unsigned long long)pp_reserved_end);
++	else
++		dev_warn(dev, "PP reserved region [0x%llx,0x%llx): reserved-memory 未命中；启用数据面前需声明 PP no-map 保留区并验证 DMA 可用性，不能直接把 memory 扩到 0xa0000000\n",
++			 (unsigned long long)pp_reserved_start,
++			 (unsigned long long)pp_reserved_end);
++
++	for (i = 0; i < ARRAY_SIZE(zx279131_netfabric_irq_names); i++) {
++		irq = platform_get_irq_byname(pdev, zx279131_netfabric_irq_names[i]);
++		if (irq < 0) {
++			dev_warn(dev, "IRQ %s missing (%d)\n",
++				 zx279131_netfabric_irq_names[i], irq);
++			continue;
++		}
++		dev_info(dev, "IRQ %s = %d\n", zx279131_netfabric_irq_names[i], irq);
++	}
++
++	mdio_np = of_parse_phandle(np, "zte,mdio-handle", 0);
++	if (!mdio_np)
++		mdio_np = of_find_compatible_node(NULL, NULL, "zte,zx279131-mdio");
++	if (!mdio_np) {
++		dev_warn(dev, "no ZX279131 MDIO node; skip GEPHY bus check\n");
++	} else {
++		/*
++		 * 两个引用属于不同对象：mdio_np 来自 of_parse_phandle/
++		 * of_find_compatible_node，bus->dev 的引用由 of_mdio_find_bus()
++		 * 内的 class_find_device_by_of_node() 取得。查完节点即
++		 * of_node_put(mdio_np)；成功时最后只 put_device(&bus->dev)，
++		 * 失败时没有 bus 引用，不存在 double put。
++		 */
++		bus = of_mdio_find_bus(mdio_np);
++		if (!bus) {
++			dev_warn(dev, "MDIO bus %pOF is not registered yet, deferring\n",
++				 mdio_np);
++			of_node_put(mdio_np);
++			return -EPROBE_DEFER;
++		}
++		of_node_put(mdio_np);
++		dev_info(dev, "MDIO bus %s; internal GEPHY addresses 0x%02x..0x%02x\n",
++			 bus->id, ZX279131_NETFABRIC_PHY_BASE,
++			 ZX279131_NETFABRIC_PHY_BASE + ZX279131_NETFABRIC_PHY_NUM - 1);
++		for (i = 0; i < ZX279131_NETFABRIC_PHY_NUM; i++)
++			dev_info(dev, "GEPHY PHY address 0x%02x\n",
++				 ZX279131_NETFABRIC_PHY_BASE + i);
++		put_device(&bus->dev);
++	}
++
++	dev_info(dev, "ZX279131 netfabric skeleton probe done (read-only, no datapath)\n");
++
++	return 0;
++}
++
++static const struct of_device_id zx279131_netfabric_of_match[] = {
++	{ .compatible = "zte,zx279131-netfabric" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, zx279131_netfabric_of_match);
++
++static struct platform_driver zx279131_netfabric_driver = {
++	.probe = zx279131_netfabric_probe,
++	.driver = {
++		.name = "zx279131-netfabric",
++		.of_match_table = zx279131_netfabric_of_match,
++	},
++};
++module_platform_driver(zx279131_netfabric_driver);
++
++MODULE_DESCRIPTION("ZTE ZX279131 network fabric bring-up skeleton");
++MODULE_LICENSE("GPL");
