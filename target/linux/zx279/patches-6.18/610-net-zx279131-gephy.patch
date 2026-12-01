@@ -1,0 +1,291 @@
+From: ZCode <noreply@localhost>
+Subject: [PATCH] net: phy: add ZTE ZX279131 internal GEPHY driver
+
+ZX279131 GEPHY 专用 phylib 驱动；0x1a 读链路，DT 取 IDO bin。
+
+当前 netfabric 未注册 netdev：probe 只做绑定与 config_intr。
+IDO 写入、状态机与 IRQ 等 MAC attach 后才发生。
+绑定依赖 C22 PHYID 可读；首机先读 reg2/3。
+全 F 时实测后把真实 ID 放 compatible 首位，禁用 0xffffffff。
+
+Signed-off-by: ZCode <noreply@localhost>
+---
+--- a/drivers/net/phy/Kconfig
++++ b/drivers/net/phy/Kconfig
+@@ -545,4 +545,14 @@
+ 	  the Reduced Gigabit Media Independent Interface(RGMII) between
+ 	  Ethernet physical media devices and the Gigabit Ethernet controller.
+ 
++config ZTE_ZX279131_GEPHY
++	tristate "中兴微 ZX279131 内部 GEPHY"
++	depends on OF_MDIO && PHYLIB
++	help
++	  支持 ZX279131 内部 4 个 GEPHY（MDIO 0x0a–0x0d）。
++	  链路状态在厂商寄存器 0x1a，不在标准 BMSR；IDO 配置的
++	  efuse bin 由 DT 属性 zte,gephy-ido-bin 给出。
++	  驱动按 DT compatible zte,zx279131-gephy 匹配，phylib 不允许
++	  of_match_table，也不提供 mdio ID 表，请内建（=y）使用。
++
+ endif # PHYLIB
+--- a/drivers/net/phy/Makefile
++++ b/drivers/net/phy/Makefile
+@@ -110,3 +110,4 @@
+ obj-$(CONFIG_TERANETICS_PHY)	+= teranetics.o
+ obj-$(CONFIG_VITESSE_PHY)	+= vitesse.o
+ obj-$(CONFIG_XILINX_GMII2RGMII) += xilinx_gmii2rgmii.o
++obj-$(CONFIG_ZTE_ZX279131_GEPHY) += zx279131-gephy.o
+--- /dev/null
++++ b/drivers/net/phy/zx279131-gephy.c
+@@ -0,0 +1,252 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * 中兴微 ZX279131 内部 GEPHY（10/100/1000）的 phylib 驱动。
++ *
++ * 寄存器语义取自原厂 plat-zxylzb_9131.ko 反汇编（plat-reloc.dis）：
++ * phy_process（0x9828）从厂商寄存器 0x1a 取 link/speed/duplex，
++ * register_phy_int（0x9b28）写 0x18=5 开中断，switch_smac_init（0x9c80）写 IDO 配置。
++ *
++ * 0x1a：bit6 = link，bits9:8 = 速率码 0/1/2 = 10/100/1000，bit7 = 双工（1 全双工）。
++ * 速率码 3 没有证据：原厂先置 link 位、只跳过 SMAC 速率配置。
++ * 本驱动保守报 link down。
++ * 0x19 读作清中断；0x18=5 按 bits 0/2 使能中断理解，其它位未核。
++ * 原厂只写过 5；关断写 0 是补充，原厂未验证。
++ * IDO：0x10 写 0xb640，0x11 按 efuse bin：0/3 -> 0x18，1/2 -> 0x1c。
++ * bin 由 DT 属性 zte,gephy-ido-bin 给出（本机实测 1），不写死在驱动里。
++ *
++ * link up 后原厂还会配置 SMAC，那一部分属于 netfabric 数据面，不在本驱动。
++ * 当前 netfabric 尚未注册 netdev：probe 阶段只做绑定与 config_intr；
++ * IDO 写入、状态机与 IRQ 要等 MAC attach（phy_init_hw / phy_start）后才发生。
++ *
++ * of_mdiobus_child_is_phy 对无 compatible 的节点按 PHY 处理；加了厂商
++ * compatible 后必须同时带 ethernet-phy-ieee802.3-c22 才仍被识别。
++ * 6.18 的 phylib 不允许 phy_driver 带 of_match_table（phy_driver_register
++ * 会 WARN 并拒绝注册），所以 compatible 在 match_phy_device 里核对。
++ *
++ * 绑定依赖 C22 的 PHYSIDR1/2 可读：of_mdio 先读 reg2/3 建 phy_device。
++ * 首机先读这两只寄存器；全 F 时实测后给 DT 补真实 ID，
++ * compatible 首位放 ethernet-phy-idXXXX.YYYY，禁用 0xffffffff。
++ */
++
++#include <linux/bits.h>
++#include <linux/ethtool.h>
++#include <linux/module.h>
++#include <linux/phy.h>
++#include <linux/property.h>
++
++#define ZX279131_GEPHY_IDO_CFG0		0x10
++#define ZX279131_GEPHY_IDO_CFG1		0x11
++#define ZX279131_GEPHY_IDO_CFG0_VALUE	0xb640
++#define ZX279131_GEPHY_INTR_EN		0x18
++#define ZX279131_GEPHY_INTR_STATUS	0x19
++#define ZX279131_GEPHY_LINK_STATUS	0x1a
++
++#define ZX279131_GEPHY_INTR_EN_VALUE	0x0005
++
++#define ZX279131_GEPHY_LINK_BIT		BIT(6)
++#define ZX279131_GEPHY_DUPLEX_BIT	BIT(7)
++#define ZX279131_GEPHY_SPEED_MASK	0x0300
++#define ZX279131_GEPHY_SPEED_SHIFT	8
++
++#define ZX279131_GEPHY_SPEED_10		0
++#define ZX279131_GEPHY_SPEED_100	1
++#define ZX279131_GEPHY_SPEED_1000	2
++
++#define ZX279131_GEPHY_IDO_BIN_PROP	"zte,gephy-ido-bin"
++
++/*
++ * 读 0x19 清中断。原厂 ISR（zx_phy_int 0x9118）只按 IRQ 线认口，
++ * phy_process（0x98a8）读 0x19 后丢弃返回值，所以这里不解释读回值。
++ */
++static int zx279131_gephy_ack_interrupt(struct phy_device *phydev)
++{
++	int ret;
++
++	ret = phy_read(phydev, ZX279131_GEPHY_INTR_STATUS);
++	if (ret < 0)
++		return ret;
++
++	return 0;
++}
++
++/*
++ * IDO 配置与原厂 switch_smac_init（0x9c80）逐字相同：先写 0x10=0xb640，
++ * 再按 efuse bin 写 0x11。bin 从 DT 取，不写死。
++ */
++static int zx279131_gephy_config_init(struct phy_device *phydev)
++{
++	u32 ido_bin;
++	u16 ido_cfg;
++	int ret;
++
++	ret = device_property_read_u32(&phydev->mdio.dev,
++				       ZX279131_GEPHY_IDO_BIN_PROP, &ido_bin);
++	if (ret) {
++		phydev_err(phydev, "missing %s: %d\n",
++			   ZX279131_GEPHY_IDO_BIN_PROP, ret);
++		return ret;
++	}
++
++	switch (ido_bin) {
++	case 0:
++	case 3:
++		ido_cfg = 0x18;
++		break;
++	case 1:
++	case 2:
++		ido_cfg = 0x1c;
++		break;
++	default:
++		phydev_err(phydev, "invalid %s value %u\n",
++			   ZX279131_GEPHY_IDO_BIN_PROP, ido_bin);
++		return -EINVAL;
++	}
++
++	ret = phy_write(phydev, ZX279131_GEPHY_IDO_CFG0,
++			ZX279131_GEPHY_IDO_CFG0_VALUE);
++	if (ret)
++		return ret;
++
++	return phy_write(phydev, ZX279131_GEPHY_IDO_CFG1, ido_cfg);
++}
++
++/* link down 时同时清掉速率与双工，避免保留上一次的值 */
++static void zx279131_gephy_report_link_down(struct phy_device *phydev)
++{
++	phydev->link = 0;
++	phydev->speed = SPEED_UNKNOWN;
++	phydev->duplex = DUPLEX_UNKNOWN;
++}
++
++static int zx279131_gephy_read_status(struct phy_device *phydev)
++{
++	u32 speed;
++	int val;
++
++	val = phy_read(phydev, ZX279131_GEPHY_LINK_STATUS);
++	if (val < 0)
++		return val;
++
++	if (!(val & ZX279131_GEPHY_LINK_BIT)) {
++		zx279131_gephy_report_link_down(phydev);
++		return 0;
++	}
++
++	speed = (val & ZX279131_GEPHY_SPEED_MASK) >> ZX279131_GEPHY_SPEED_SHIFT;
++	switch (speed) {
++	case ZX279131_GEPHY_SPEED_10:
++		phydev->speed = SPEED_10;
++		break;
++	case ZX279131_GEPHY_SPEED_100:
++		phydev->speed = SPEED_100;
++		break;
++	case ZX279131_GEPHY_SPEED_1000:
++		phydev->speed = SPEED_1000;
++		break;
++	default:
++		/* 原厂先置 link 位、只跳过 SMAC 速率配置 */
++		/* 本驱动保守报 link down */
++		dev_warn_once(&phydev->mdio.dev,
++			      "unknown speed code 3 in 0x1a, reporting link down\n");
++		zx279131_gephy_report_link_down(phydev);
++		return 0;
++	}
++
++	phydev->duplex = (val & ZX279131_GEPHY_DUPLEX_BIT) ?
++			 DUPLEX_FULL : DUPLEX_HALF;
++	phydev->link = 1;
++
++	return 0;
++}
++
++/* 原厂不写 BMCR 自协商，PHY 自己完成协商，这里不做配置 */
++static int zx279131_gephy_config_aneg(struct phy_device *phydev)
++{
++	return 0;
++}
++
++/* 0x1a bit6 为 link：link up 即视为协商完成，同原厂 phy_process */
++static int zx279131_gephy_aneg_done(struct phy_device *phydev)
++{
++	int val;
++
++	val = phy_read(phydev, ZX279131_GEPHY_LINK_STATUS);
++	if (val < 0)
++		return val;
++
++	return !!(val & ZX279131_GEPHY_LINK_BIT);
++}
++
++static int zx279131_gephy_config_intr(struct phy_device *phydev)
++{
++	/* 原厂 register_phy_int（0x9b28）只写过使能值 5 */
++	if (phydev->interrupts == PHY_INTERRUPT_ENABLED)
++		return phy_write(phydev, ZX279131_GEPHY_INTR_EN,
++				 ZX279131_GEPHY_INTR_EN_VALUE);
++
++	/* 关断值 0 是补充，原厂未验证 */
++	return phy_write(phydev, ZX279131_GEPHY_INTR_EN, 0);
++}
++
++static irqreturn_t zx279131_gephy_handle_interrupt(struct phy_device *phydev)
++{
++	int ret;
++
++	ret = zx279131_gephy_ack_interrupt(phydev);
++	if (ret) {
++		phydev_err(phydev, "failed to clear interrupt: %d\n", ret);
++		phy_error(phydev);
++		return IRQ_NONE;
++	}
++
++	phy_mac_interrupt(phydev);
++
++	return IRQ_HANDLED;
++}
++
++/* 原厂 phy_process 用 BMCR bit11 给不用的口断电，标准 C22 的做法适用 */
++static int zx279131_gephy_suspend(struct phy_device *phydev)
++{
++	return genphy_suspend(phydev);
++}
++
++static int zx279131_gephy_resume(struct phy_device *phydev)
++{
++	return genphy_resume(phydev);
++}
++
++static int zx279131_gephy_match_phy_device(struct phy_device *phydev,
++					   const struct phy_driver *phydrv)
++{
++	(void)phydrv;
++
++	/* phylib 不允许 of_match_table，compatible 只能在这里核对 */
++	return device_is_compatible(&phydev->mdio.dev, "zte,zx279131-gephy");
++}
++
++static struct phy_driver zx279131_gephy_driver[] = {
++	{
++		/*
++		 * 匹配由 match_phy_device 决定；phy_id/phy_id_mask
++		 * 只是占位，不参与本驱动的绑定。
++		 */
++		.phy_id			= 0xffffffff,
++		.phy_id_mask		= 0xffffffff,
++		.name			= "ZTE ZX279131 GEPHY",
++		.features		= PHY_GBIT_FEATURES,
++		.match_phy_device	= zx279131_gephy_match_phy_device,
++		.config_init		= zx279131_gephy_config_init,
++		.read_status		= zx279131_gephy_read_status,
++		.config_aneg		= zx279131_gephy_config_aneg,
++		.aneg_done		= zx279131_gephy_aneg_done,
++		.config_intr		= zx279131_gephy_config_intr,
++		.handle_interrupt	= zx279131_gephy_handle_interrupt,
++		.suspend		= zx279131_gephy_suspend,
++		.resume			= zx279131_gephy_resume,
++	},
++};
++
++module_phy_driver(zx279131_gephy_driver);
++
++MODULE_DESCRIPTION("中兴微 ZX279131 内部 GEPHY 驱动");
++MODULE_LICENSE("GPL");
