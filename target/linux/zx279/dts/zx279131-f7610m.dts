@@ -3,9 +3,9 @@
  * 中兴 ZXHN F7610M（中国移动定制光猫，SoC 中兴微 ZX279131）。板级事实取自本机原厂设备树与运行期只读预检：
  * vendor-dts = 设备的 build/vendor-kernel/fdt-131G.dts；预检 = captures/20261129-kexec-preflight/run-20261129-001552/（iomem.txt、mtd.txt、cmdline.txt）；
  * dmesg = captures/20261127-bootrom-probe/dmesg.txt。
- * 由原厂系统里的交接模块装进内存后跳入（设备 docs/04），只开串口与 SPI NAND（严格只读，见 &spifc）和两颗看门狗。
+ * 由原厂系统里的交接模块装进内存后跳入（设备 docs/04），只开串口、SPI NAND（严格只读，见 &spifc）、两颗看门狗、MDIO 与网口只读 probe。
  * 两颗看门狗交给驱动续喂（见 &wdt0/&wdt1），回原厂走 wdt0 的 restart handler。
- * 以太网与交换、PCIe 与 Wi-Fi、USB、PON 不在范围。
+ * 网口只读 probe 已纳入（见 &netfabric），数据面与交换、PCIe 与 Wi-Fi、USB、PON 不在范围。
  */
 /dts-v1/;
 
@@ -64,6 +64,14 @@
 			reg = <0x0 0x84500000 0x0 0x4000>;
 			no-map;
 		};
+
+		/*
+		 * 原厂 PP 顶端保留区 [0x9d200000,0xa0000000) 46 MiB（dmesg 第 12 行，PP ACL 基址 0x9d220000 在第 425 行）。它在上面的 memory 节点之外，不进线性映射、不归页分配器；数据面用 devm_ioremap_wc 映射。当前 no-map 对内核是纯声明：区间不在 memblock.memory 里，memblock_mark_nomap() 是空操作；将来若放宽 memory 上限，NOMAP 才会把它排除出线性映射。开 DMA 前另需实测原厂残留 DMA 静默、U-Boot PSCI 不重叠；自研 U-Boot 的环境载入点 0x9d280000 落在该窗口内，走那条路线时另算冲突（docs/01 §1.7）。
+		 */
+		pp_dma@9d200000 {
+			reg = <0x0 0x9d200000 0x0 0x2e00000>;
+			no-map;
+		};
 	};
 };
 
@@ -105,6 +113,11 @@
 	ethernet-phy@0d {
 		reg = <0x0d>;
 	};
+};
+
+/* 只读 probe：映射 PP/SW、报告保留区命中与 MDIO/IRQ；不写寄存器、不注册 netdev、不做 DMA。 */
+&netfabric {
+	status = "okay";
 };
 
 /*
