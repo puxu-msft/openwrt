@@ -94,24 +94,41 @@
 	status = "okay";
 };
 
-/* 4 个 GEPHY 都在 mdio0 上（MDIO 地址 0x0a–0x0d，plat 模块 .data 亲验），mdio1 本机不用 */
+/*
+ * 4 个 GEPHY 都在 mdio0 上（MDIO 地址 0x0a–0x0d，plat 模块 .data 亲验），mdio1 本机不用。
+ * 专用 phylib 驱动（补丁 610）按 compatible zte,zx279131-gephy 匹配；无 compatible 的节点本来就会被 of_mdio 当 PHY，加了厂商 compatible 后必须同时带 ethernet-phy-ieee802.3-c22 才仍被识别（6.18 的 phylib 不允许 phy_driver 带 of_match_table）。
+ * 当前 netfabric 尚未注册 netdev：PHY probe 阶段只做绑定与 config_intr，IDO 写入、状态机与 IRQ 要等 MAC attach。
+ * zte,gephy-ido-bin 是 IDO 配置用的 efuse bin，本机实测 1（驱动据此给 0x11 写 0x1c）；中断逐口按原厂 DTS 给 SPI 79–82，level high。
+ */
 &mdio0 {
 	status = "okay";
 
 	ethernet-phy@0a {
+		compatible = "zte,zx279131-gephy", "ethernet-phy-ieee802.3-c22";
 		reg = <0x0a>;
+		interrupts = <GIC_SPI 79 IRQ_TYPE_LEVEL_HIGH>;
+		zte,gephy-ido-bin = <1>;
 	};
 
 	ethernet-phy@0b {
+		compatible = "zte,zx279131-gephy", "ethernet-phy-ieee802.3-c22";
 		reg = <0x0b>;
+		interrupts = <GIC_SPI 80 IRQ_TYPE_LEVEL_HIGH>;
+		zte,gephy-ido-bin = <1>;
 	};
 
 	ethernet-phy@0c {
+		compatible = "zte,zx279131-gephy", "ethernet-phy-ieee802.3-c22";
 		reg = <0x0c>;
+		interrupts = <GIC_SPI 81 IRQ_TYPE_LEVEL_HIGH>;
+		zte,gephy-ido-bin = <1>;
 	};
 
 	ethernet-phy@0d {
+		compatible = "zte,zx279131-gephy", "ethernet-phy-ieee802.3-c22";
 		reg = <0x0d>;
+		interrupts = <GIC_SPI 82 IRQ_TYPE_LEVEL_HIGH>;
+		zte,gephy-ido-bin = <1>;
 	};
 };
 
