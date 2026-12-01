@@ -164,7 +164,7 @@
 		};
 
 		/*
-		 * vendor-dts:295–332：PP/SW/IDM/GEPHY 的寄存器与中断，网络 fabric 骨架节点。驱动（补丁 600）只 ioremap PP 与 SW、检查 reserved-memory、经 zte,mdio-handle 找 mdio0 并打印 4 个 GEPHY 的地址与中断，不写寄存器、不注册 netdev、不做 DMA。PP 与 SW 的长度都照原厂 DTS 的 0x1000000；IDM 的 0x1a008000 落在 SW 窗口的 +0x8000，单独声明会与 SW 的 reg 重叠，所以不单列一段，用 zte,idm-offset 标出。interrupts 是原厂 DTS 亲验值：PP SPI 39、SW SPI 40、IDM SPI 38、GEPHY SPI 79–82。clocks 暂不写：131 clk 驱动尚未核对这四块的门控序号。板级当前只启用 mdio0，本节点保持 disabled（memory 只到 0x94000000，原厂 PP 顶端保留区 0x9d200000 起在上限外；IDM 描述符数据面实现时另行分配，不依赖该区间）。
+		 * vendor-dts:295–332：PP/SW/IDM/GEPHY 的寄存器与中断，网络 fabric 骨架节点。驱动（补丁 600）只 ioremap PP 与 SW、检查 reserved-memory、经 zte,mdio-handle 找 mdio0 并打印 4 个 GEPHY 的地址与中断，不写寄存器、不注册 netdev、不做 DMA。PP 与 SW 的长度都照原厂 DTS 的 0x1000000；IDM 的 0x1a008000 落在 SW 窗口的 +0x8000，单独声明会与 SW 的 reg 重叠，所以不单列一段，用 zte,idm-offset 标出。interrupts 是原厂 DTS 亲验值：PP SPI 39、SW SPI 40、IDM SPI 38、GEPHY SPI 79–82。clocks 暂不写：131 clk 驱动尚未核对这四块的门控序号。板级当前启用 mdio0 与 netfabric 只读 probe；本节点在 dtsi 默认 disabled，由板级打开（memory 只到 0x94000000，原厂 PP 顶端保留区 0x9d200000 起在上限外；IDM 描述符数据面实现时另行分配，不依赖该区间）。
 		 */
 		netfabric: netfabric@18000000 {
 			compatible = "zte,zx279131-netfabric";
