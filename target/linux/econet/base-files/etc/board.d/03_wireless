@@ -1,0 +1,16 @@
+. /lib/functions.sh
+. /lib/functions/uci-defaults.sh
+
+board_config_update
+
+case "$(board_name)" in
+chinamobile,gs2107)
+	# 国家码按原厂取 CN（原厂 romfile 的 2.4G 段 Country="CN"）：首次生成 /etc/config/wireless 时，wifi-scripts 的 lib/wifi/mac80211.uc 把 board.json 的 wlan.defaults.country 写进各 wifi-device，之后不论由谁打开 AP，射频都已按 CN 配好。
+	# 不给缺省 SSID（ucidef_set_wireless）：口令不进板级，而带 SSID、不带加密方式与口令的缺省会被 mac80211.uc 生成为启用的开放 AP（只给加密方式不给口令时生成的是口令为空、起不来的接口）；没有缺省 SSID 时它生成的缺省接口是 disabled=1，射频本身不写 disabled、是开着的。AP 的 SSID 与口令由 provision（tools/openwrt/gs2107-provision.sh 第 3 步）写，开关在 router 下由 provision 写、在 mesh 下归 gs2107-render-lan.py。
+	ucidef_set_country CN
+	;;
+esac
+
+board_config_flush
+
+exit 0
