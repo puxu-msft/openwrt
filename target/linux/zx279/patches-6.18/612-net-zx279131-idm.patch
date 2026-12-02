@@ -1,0 +1,570 @@
+From: ZCode <noreply@localhost>
+Subject: [PATCH] net: ethernet: zte: add ZX279131 IDM dual ring library
+
+ZX279131 IDM 双环描述符库，只导出函数，不写寄存器。
+
+Signed-off-by: ZCode <noreply@localhost>
+---
+--- a/drivers/net/ethernet/zte/Kconfig
++++ b/drivers/net/ethernet/zte/Kconfig
+@@ -77,4 +77,18 @@
+ 	  不是固定地址，留到数据面实现时从现有 RAM 分配 coherent 缓冲并
+ 	  编程寄存器。不写寄存器、不注册 netdev、不做 DMA；数据面留到下一步。
+ 
++config ZTE_ZX279131_IDM
++	bool "ZTE ZX279131 IDM 双环描述符库"
++	depends on ARM64 && NET_VENDOR_ZTE && HAS_IOMEM && HAS_DMA
++	help
++	  ZX279131 的 IDM 双环描述符库，只提供两类函数：分配与描述符计算、
++	  显式寄存器写。库里没有初始化动作，不注册 netdev、不注册
++	  platform_driver、不做中断、不碰 SW/PP 侧。
++	  描述符 16 字节，RX 环 0x800 项、TX 环 0x400 项，一次 coherent
++	  分配 0xc020 字节，RX 环在前、TX 环在基址 +0x8000。写进 IDM
++	  寄存器的是 DMA 地址，不是 CPU 虚拟地址。
++	  环深、门铃与完成计数的寄存器偏移取自原厂 plat-zxylzb_9131.ko
++	  反汇编。IDM+0x20 的中断清除语义没有证据，集成者在用它清中断
++	  之前要自己确认。
++
+ endif
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -10,3 +10,4 @@
+ obj-$(CONFIG_ZTE_ZX279133_LAN_CONDUIT) += zx279133-lan-conduit.o
+ obj-$(CONFIG_ZTE_ZX279133_SWITCH) += zx279133-switch.o
+ obj-$(CONFIG_ZTE_ZX279131_NETFABRIC) += zx279131-netfabric.o
++obj-$(CONFIG_ZTE_ZX279131_IDM) += zx279131-idm.o
+--- /dev/null
++++ b/drivers/net/ethernet/zte/zx279131-idm.c
+@@ -0,0 +1,346 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * 中兴微 ZX279131 IDM 双环描述符库。
++ *
++ * 本文件只提供“分配与描述符计算”与“显式寄存器写”两类函数：
++ * 调用者自己决定什么时候分配、什么时候写寄存器。
++ * 本对象不提供 module_init：加载时不写寄存器、不注册 platform_driver
++ * 或 netdev、不分配硬件资源。不碰 SW/PP 侧，也不实现中断。
++ *
++ * 规格与寄存器偏移取自原厂 plat-zxylzb_9131.ko 的反汇编
++ * （build/net-review/plat-reloc.dis，关键位置见各函数注释）。原厂模块与
++ * 本库的对应关系：
++ *
++ *   switch_idm_init        分配双环、写环基址与环深
++ *   idm_net_poll           读 +0x4c 取待收数、读 +0x48 归还缓冲
++ *   idm_net_tx             写 +0x40 发起 TX
++ *   idm_check_tx_done_nolock 读 +0x44 取完成数、写 +0x40 确认完成
++ *   idm_net_int            读 +0x20 取中断状态（只读，本库不提供写）
++ *   idm_int_enable/disable 改 +0x24 的中断掩码（本库不提供）
++ *
++ * 未证事项写在 zx279131-idm.h 的头注释里：+0x20 的中断清除语义没有证据，
++ * +0x40 与 +0x48 的两个半字计数，+0x0c 的 0x04000800 按环项数拆分是推断，
++ * TX 侧的长度字段宽度未实测。
++ */
++
++#include <asm/barrier.h>
++#include <linux/align.h>
++#include <linux/bitops.h>
++#include <linux/build_bug.h>
++#include <linux/dma-mapping.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/string.h>
++
++#include "zx279131-idm.h"
++
++static_assert(sizeof(struct zx279131_idm_desc) == ZX279131_IDM_DESC_SIZE);
++static_assert(ZX279131_IDM_RX_RING_ENTRIES * ZX279131_IDM_DESC_SIZE ==
++	      ZX279131_IDM_RX_RING_BYTES);
++static_assert(ZX279131_IDM_TX_RING_ENTRIES * ZX279131_IDM_DESC_SIZE ==
++	      ZX279131_IDM_TX_RING_BYTES);
++static_assert(ZX279131_IDM_TX_RING_OFFSET == ZX279131_IDM_RX_RING_BYTES);
++static_assert(ZX279131_IDM_RX_RING_BYTES + ZX279131_IDM_TX_RING_BYTES ==
++	      ZX279131_IDM_RING_BYTES);
++static_assert(ZX279131_IDM_RING_BYTES + 0x20 == ZX279131_IDM_ALLOC_SIZE);
++
++/* TX 描述符 word1 的构造：库内私有，调用方走 zx279131_idm_tx_desc_set() */
++static u32 zx279131_idm_tx_desc_word1(u32 len, u32 ssid, bool idm)
++{
++	u32 word1 = len & ZX279131_IDM_DESC_LEN_MASK;
++
++	word1 |= (ssid & ZX279131_IDM_DESC_SSID_MAX) <<
++		 ZX279131_IDM_DESC_SSID_TX_SHIFT;
++	if (idm)
++		word1 |= ZX279131_IDM_DESC_IDM;
++
++	return word1;
++}
++
++/**
++ * zx279131_idm_rings_alloc - 分配 IDM 的双环
++ * @dev: 用来做 DMA 分配的设备
++ * @rings: 填好的环描述
++ *
++ * 原厂在 switch_idm_init 里用四参数 dma_alloc_from_coherent(dev, 0xc020,
++ * &dma_handle, &vaddr) 一次分配 0xc020 字节：第 3 个出参是 DMA 地址、
++ * 第 4 个出参是 CPU 虚拟地址，RX 环在基址、TX 环在基址 +0x8000，两环
++ * 合计 0xc000 字节，尾部 0x20 字节原厂未用。这里用主线的
++ * dma_alloc_coherent()，它的返回值对应原厂的 CPU 虚拟地址出参、
++ * &dma_handle 对应原厂的 DMA 地址出参。
++ *
++ * 返回：0 成功；-EINVAL 参数不对或地址不满足 IDM 的要求；
++ * -ENOMEM 分配失败。
++ */
++int zx279131_idm_rings_alloc(struct device *dev, struct zx279131_idm_rings *rings)
++{
++	dma_addr_t dma;
++	void *vaddr;
++
++	if (!dev || !rings)
++		return -EINVAL;
++
++	memset(rings, 0, sizeof(*rings));
++
++	vaddr = dma_alloc_coherent(dev, ZX279131_IDM_ALLOC_SIZE, &dma, GFP_KERNEL);
++	if (!vaddr)
++		return -ENOMEM;
++
++	/*
++	 * 原厂对 CPU 虚拟地址做 64 字节对齐检查（plat-reloc.dis 的
++	 * tst x1,#0x3f，x1 是分配函数第 4 个出参），不满足直接报错退出。
++	 * 写进 IDM 寄存器的是 DMA 地址，同一个池按页分配，两边都查。
++	 * DMA 地址写进 IDM 寄存器时只写 32 位，整个 0xc020 区间都要落在
++	 * 32 位地址空间内，末尾一段越界同样取不到。
++	 */
++	if (!IS_ALIGNED((uintptr_t)vaddr, ZX279131_IDM_DESC_ALIGN) ||
++	    !IS_ALIGNED(dma, ZX279131_IDM_DESC_ALIGN) ||
++	    dma > DMA_BIT_MASK(32) - (ZX279131_IDM_ALLOC_SIZE - 1)) {
++		dma_free_coherent(dev, ZX279131_IDM_ALLOC_SIZE, vaddr, dma);
++		return -EINVAL;
++	}
++
++	memset(vaddr, 0, ZX279131_IDM_ALLOC_SIZE);
++
++	rings->vaddr = vaddr;
++	rings->size = ZX279131_IDM_ALLOC_SIZE;
++	rings->rx_desc = vaddr;
++	rings->tx_desc = vaddr + ZX279131_IDM_TX_RING_OFFSET;
++	rings->rx_dma = dma;
++	rings->tx_dma = dma + ZX279131_IDM_TX_RING_OFFSET;
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279131_idm_rings_alloc);
++
++/**
++ * zx279131_idm_rings_free - 释放 IDM 的双环
++ * @dev: 分配时用的设备
++ * @rings: 要释放的环描述
++ */
++void zx279131_idm_rings_free(struct device *dev, struct zx279131_idm_rings *rings)
++{
++	if (!dev || !rings || !rings->vaddr)
++		return;
++
++	dma_free_coherent(dev, rings->size, rings->vaddr, rings->rx_dma);
++	memset(rings, 0, sizeof(*rings));
++}
++EXPORT_SYMBOL_GPL(zx279131_idm_rings_free);
++
++/**
++ * zx279131_idm_rx_desc_set - 填一条 RX 描述符
++ * @desc: 目标描述符
++ * @addr: 缓冲的 DMA 地址
++ *
++ * 原厂在 switch_idm_init 的 RX 环填充循环里把 skb 缓冲的 DMA 地址写进
++ * word0（plat-reloc.dis 的 str w2,[x28],#16，x28 每次加 16），word1 由
++ * 硬件在收到包时写，CPU 只解析。
++ *
++ * 返回：0 成功；-EINVAL 参数不对或地址超出 32 位地址空间
++ * （此时不写描述符）。
++ */
++int zx279131_idm_rx_desc_set(struct zx279131_idm_desc *desc, dma_addr_t addr)
++{
++	if (!desc || addr > DMA_BIT_MASK(32))
++		return -EINVAL;
++
++	desc->addr = cpu_to_le32(lower_32_bits(addr));
++	desc->word1 = 0;
++	desc->word2 = 0;
++	desc->word3 = 0;
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279131_idm_rx_desc_set);
++
++/**
++ * zx279131_idm_tx_desc_set - 填一条 TX 描述符
++ * @desc: 目标描述符
++ * @addr: 缓冲的 DMA 地址
++ * @len: 发送长度，最多 ZX279131_IDM_DESC_LEN_MAX
++ * @ssid: 来源标记，3 位，最多 ZX279131_IDM_DESC_SSID_MAX
++ * @idm: 目的标记
++ *
++ * 原厂在 idm_net_tx 里写 TX 描述符（plat-reloc.dis 的 str w2,[x1,x0] 写
++ * word0、str w0,[x22,#4] 写 word1）：word1 是长度与队列标记的或，队列
++ * 标记在 bit31，skb 里的 3 位来源标记在 bits30:28。TX 侧的长度字段宽度
++ * 未实测，这里按 RX 侧已证的 11 位取保守上限 0x7ff，超范围直接判错、
++ * 描述符一个字节都不写；集成者要发超长帧前得先确认硬件的长度
++ * 字段宽度。
++ *
++ * 返回：0 成功；-EINVAL 参数不对或超出字段宽度（此时不写描述符）。
++ */
++int zx279131_idm_tx_desc_set(struct zx279131_idm_desc *desc, dma_addr_t addr,
++			     u32 len, u32 ssid, bool idm)
++{
++	if (!desc || addr > DMA_BIT_MASK(32))
++		return -EINVAL;
++	if (len > ZX279131_IDM_DESC_LEN_MAX)
++		return -EINVAL;
++	if (ssid > ZX279131_IDM_DESC_SSID_MAX)
++		return -EINVAL;
++
++	desc->addr = cpu_to_le32(lower_32_bits(addr));
++	desc->word1 = cpu_to_le32(zx279131_idm_tx_desc_word1(len, ssid, idm));
++	desc->word2 = 0;
++	desc->word3 = 0;
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279131_idm_tx_desc_set);
++
++/**
++ * zx279131_idm_apply_ring_base - 把双环的 DMA 基址写进 IDM
++ * @idm: IDM 寄存器窗口
++ * @rx_base: RX 环 DMA 基址，TX 环基址由它加 0x8000 推出
++ *
++ * 原厂 switch_idm_init 先写 IDM+0x08（RX 环基址），再写 IDM+0x04
++ * （TX 环基址，取 RX 基址 +0x8000）。这两个寄存器只写 32 位，基址须在
++ * 32 位地址空间内且 64 字节对齐，整个 0xc020 区间都要落在 32 位地址
++ * 空间内。基址由调用方从 rings->rx_dma 取，TX 基址不在这里收第二个参数，
++ * 免得两个基址对不上。
++ *
++ * 返回：0 成功；-EINVAL 基址未对齐或越界（此时两个寄存器都不写）。
++ */
++int zx279131_idm_apply_ring_base(void __iomem *idm, dma_addr_t rx_base)
++{
++	if (!IS_ALIGNED(rx_base, ZX279131_IDM_DESC_ALIGN))
++		return -EINVAL;
++	if (rx_base > DMA_BIT_MASK(32) - (ZX279131_IDM_ALLOC_SIZE - 1))
++		return -EINVAL;
++
++	writel(lower_32_bits(rx_base), idm + ZX279131_IDM_REG_RX_BASE);
++	writel(lower_32_bits(rx_base + ZX279131_IDM_TX_RING_OFFSET),
++	       idm + ZX279131_IDM_REG_TX_BASE);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279131_idm_apply_ring_base);
++
++/**
++ * zx279131_idm_apply_ring_depth - 把环深写进 IDM
++ * @idm: IDM 寄存器窗口
++ *
++ * 原厂 switch_idm_init 往 IDM+0x0c 写 0x04000800（plat-reloc.dis 的
++ * mov w0,#0x800 与 movk w0,#0x400,lsl #16）。低 16 位 0x800 与高 16 位
++ * 0x400 分别对应 RX 环 0x800 项与 TX 环 0x400 项，这是按原厂写值与
++ * 两环项数拆分的推断，原厂没有别的写值可对照。
++ */
++void zx279131_idm_apply_ring_depth(void __iomem *idm)
++{
++	writel(ZX279131_IDM_RING_DEPTH_VALUE, idm + ZX279131_IDM_REG_RING_DEPTH);
++}
++EXPORT_SYMBOL_GPL(zx279131_idm_apply_ring_depth);
++
++/**
++ * zx279131_idm_tx_submit - 敲 TX 提交门铃
++ * @idm: IDM 寄存器窗口
++ * @count: 本次提交的 TX 描述符数
++ *
++ * 原厂 idm_net_tx 提交一批帧后写 IDM+0x40 的高 16 位（plat-reloc.dis 的
++ * lsl w27,w27,#16 与 str w27,[x0]），写之前有 dsb st（ad68）。原厂写的是
++ * 整个 32 位寄存器，低 16 位被写 0；这里照旧只写高半字、低半字写 0。
++ *
++ * 返回：0 成功；-EINVAL 计数超出 16 位
++ * （此时不写寄存器，不做静默截断）。
++ */
++int zx279131_idm_tx_submit(void __iomem *idm, u32 count)
++{
++	if (count > ZX279131_IDM_COUNT_MAX)
++		return -EINVAL;
++
++	dsb(st);
++	writel(count << 16, idm + ZX279131_IDM_REG_TX_DOORBELL);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279131_idm_tx_submit);
++
++/**
++ * zx279131_idm_tx_complete - 敲 TX 完成门铃
++ * @idm: IDM 寄存器窗口
++ * @count: 本次确认完成的 TX 描述符数
++ *
++ * 原厂 idm_check_tx_done_nolock 释放完已完成的描述符后把 +0x44 读到的
++ * 16 位完成数写进 IDM+0x40 的低 16 位，写之前有 dsb st（a3a8）。原厂写的是
++ * 整个 32 位寄存器，高 16 位被写 0；这里照旧只写低半字、高半字写 0。
++ * 原厂每次最多回收 0x100 个（plat-reloc.dis 的 csel w20,w20,w0,ls，w0 是
++ * 0x100），一次回收不完的留给下一次，集成者照这个上限分批。
++ *
++ * 返回：0 成功；-EINVAL 计数超出 16 位
++ * （此时不写寄存器，不做静默截断）。
++ */
++int zx279131_idm_tx_complete(void __iomem *idm, u32 count)
++{
++	if (count > ZX279131_IDM_COUNT_MAX)
++		return -EINVAL;
++
++	dsb(st);
++	writel(count, idm + ZX279131_IDM_REG_TX_DOORBELL);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279131_idm_tx_complete);
++
++/**
++ * zx279131_idm_rx_doorbell - 敲 RX 补充门铃
++ * @idm: IDM 寄存器窗口
++ * @refill_count: 本次补充给硬件的 RX 缓冲数，写到高 16 位
++ * @release_count: 本次归还给硬件的 RX 缓冲数，写到低 16 位
++ *
++ * 原厂在 switch_idm_init 每填好一条 RX 描述符就往 IDM+0x48 写 0x10000
++ * （高 16 位 1、低 16 位 0，即“补充了 1 个、还没归还”），在 idm_net_poll
++ * 处理完一批描述符后写 count | count<<16（plat-reloc.dis 的 orr w0,w25,
++ * w25,lsl #16），即“补充 count 个、归还 count 个”。两个半字都是增量
++ * 计数，这是按原厂两次写法的推断。原厂是一次写整个 32 位寄存器、两个
++ * 计数一起给，所以这里也是一个函数带两个计数，不拆成两次写。
++ *
++ * 返回：0 成功；-EINVAL 计数超出 16 位
++ * （此时不写寄存器，不做静默截断）。
++ */
++int zx279131_idm_rx_doorbell(void __iomem *idm, u32 refill_count,
++			     u32 release_count)
++{
++	u32 value;
++
++	if (refill_count > ZX279131_IDM_COUNT_MAX ||
++	    release_count > ZX279131_IDM_COUNT_MAX)
++		return -EINVAL;
++
++	value = refill_count << 16 | release_count;
++	writel(value, idm + ZX279131_IDM_REG_RX_REFILL);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279131_idm_rx_doorbell);
++
++/**
++ * zx279131_idm_tx_done_count - 读 TX 完成指针
++ * @idm: IDM 寄存器窗口
++ *
++ * 原厂 idm_check_tx_done_nolock 读 IDM+0x44 后只取低 16 位（完成的 TX
++ * 描述符数）。高 16 位只在原厂软件队列已满、准备丢帧时被读，与 0x3ff
++ * 比较后走不同的丢帧计数分支；是否表示可用的 TX 信用没有证据，见
++ * zx279131-idm.h 的头注释。
++ */
++u32 zx279131_idm_tx_done_count(void __iomem *idm)
++{
++	return readl(idm + ZX279131_IDM_REG_TX_DONE) & 0xffff;
++}
++EXPORT_SYMBOL_GPL(zx279131_idm_tx_done_count);
++
++/**
++ * zx279131_idm_rx_pending_count - 读待收计数
++ * @idm: IDM 寄存器窗口
++ *
++ * 原厂 idm_net_poll 读 IDM+0x4c 后只取低 16 位作待收包数。
++ */
++u32 zx279131_idm_rx_pending_count(void __iomem *idm)
++{
++	return readl(idm + ZX279131_IDM_REG_RX_PENDING) & 0xffff;
++}
++EXPORT_SYMBOL_GPL(zx279131_idm_rx_pending_count);
++
++MODULE_DESCRIPTION("ZTE ZX279131 IDM dual ring descriptor library");
++MODULE_LICENSE("GPL");
+--- /dev/null
++++ b/drivers/net/ethernet/zte/zx279131-idm.h
+@@ -0,0 +1,183 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * 中兴微 ZX279131 IDM 双环描述符库：对外接口。
++ *
++ * 规格与寄存器偏移全部取自原厂 plat-zxylzb_9131.ko 的反汇编
++ * （build/net-review/plat-reloc.dis），本库只做“分配与描述符计算”与
++ * “显式寄存器写”两件事。本对象不提供 module_init：不注册
++ * platform_driver、不注册 netdev、加载时不碰寄存器，也不做 SW/PP 侧的
++ * 任何事。
++ *
++ * 环与描述符（亲验）：
++ *   - 描述符 16 字节；RX 环 0x800 项在基址，TX 环 0x400 项在基址 +0x8000，
++ *     环区合计 0xc000 字节，一次 coherent 分配 0xc020 字节（尾部 0x20 未用）。
++ *   - 原厂分配用四参数 dma_alloc_from_coherent(dev, size, &dma_handle,
++ *     &vaddr)：第 3 个出参是 DMA 地址、第 4 个出参是 CPU 虚拟地址；
++ *     主线等价物是 dma_alloc_coherent(dev, size, &dma_handle, gfp)，
++ *     返回 CPU 虚拟地址、通过 &dma_handle 给出 DMA 地址。
++ *   - 原厂随后对 CPU 虚拟地址做 64 字节对齐检查（plat-reloc.dis 的
++ *     tst x1,#0x3f），不满足就报错退出。
++ *   - 描述符 word0 是缓冲的 DMA 地址（32 位）。
++ *
++ * RX 的 word1 位域（亲验；word1 由硬件写，CPU 只解析）：
++ *   len[10:0]、ssid[18:16]、ssid_vld[19]、idm[31]。
++ *
++ * TX 的 word1 位域（ssid 与 idm 亲验，长度宽度未实测）：
++ *   ssid[30:28]、idm[31]。长度字段的宽度在 TX 侧未实测，这里按 RX 侧
++ *   已证的 11 位取保守上限 0x7ff；库里不截断，超过就返回 -EINVAL。
++ *
++ * 未证事项，集成者必须先确认再用：
++ *   - IDM+0x20 是中断状态寄存器（idm_net_int 只读它、idm_int_enable/
++ *     idm_int_disable 只动 +0x24 的掩码）。原厂没有向 +0x20 写过，
++ *     “写 1 清中断”这一清除语义没有证据；本库不提供 +0x20 的写函数，
++ *     集成者要清中断前必须自己确认清零语义。
++ *   - +0x40 的高 16 位是“本次提交的 TX 描述符数”，低 16 位是“本次确认
++ *     完成的 TX 描述符数”。原厂分两次写整个 32 位寄存器（写其中一半时
++ *     另一半被写 0），所以本库也拆成两个函数，各自只写一个半字。
++ *   - +0x48 的高 16 位是“本次补充给硬件的 RX 缓冲数”，低 16 位是“本次
++ *     归还给硬件的 RX 缓冲数”。原厂是一次写整个 32 位寄存器（两个计数
++ *     一起给），所以本库也是一个函数带两个计数。
++ *   - +0x0c 写 0x04000800 配环深；低 16 位 0x800 与高 16 位 0x400
++ *     分别对应 RX/TX 环项数，是按原厂写值拆分的推断，原厂没有别的写值
++ *     可对照。
++ *   - +0x44 的低 16 位是已完成的 TX 计数。原厂在软件队列已满、准备丢帧
++ *     时才读这寄存器的高 16 位，与 0x3ff 比较后走不同的丢帧计数分支
++ *     （plat-reloc.dis 的 lsr w0,w0,#16 与 cmp w0,#0x3ff，两个分支分别
++ *     加不同的计数器）。这半字是否表示可用的 TX 信用没有证据。
++ *   - 原厂每次最多回收 0x100 个已完成的 TX 描述符（plat-reloc.dis 的
++ *     csel w20,w20,w0,ls，w0 是 0x100），一次回收不完的留给下一次。
++ *   - 地址检查覆盖整个 0xc020 区间：基址与基址 +0xc020 - 1 都必须在
++ *     32 位地址空间内，环基址还要 64 字节对齐。
++ */
++#ifndef __ZX279131_IDM_H
++#define __ZX279131_IDM_H
++
++#include <linux/bitops.h>
++#include <linux/device.h>
++#include <linux/io.h>
++#include <linux/types.h>
++
++/* 描述符与环规格（亲验） */
++#define ZX279131_IDM_DESC_SIZE		16
++#define ZX279131_IDM_RX_RING_ENTRIES	0x800
++#define ZX279131_IDM_TX_RING_ENTRIES	0x400
++#define ZX279131_IDM_RX_RING_BYTES	0x8000
++#define ZX279131_IDM_TX_RING_OFFSET	0x8000
++#define ZX279131_IDM_TX_RING_BYTES	0x4000
++#define ZX279131_IDM_RING_BYTES		0xc000
++#define ZX279131_IDM_ALLOC_SIZE		0xc020
++#define ZX279131_IDM_DESC_ALIGN		64
++
++/* IDM 寄存器偏移（相对 IDM 窗口基址） */
++#define ZX279131_IDM_REG_TX_BASE	0x04
++#define ZX279131_IDM_REG_RX_BASE	0x08
++#define ZX279131_IDM_REG_RING_DEPTH	0x0c
++#define ZX279131_IDM_REG_INT_STATUS	0x20
++#define ZX279131_IDM_REG_INT_MASK	0x24
++#define ZX279131_IDM_REG_TX_DOORBELL	0x40
++#define ZX279131_IDM_REG_TX_DONE	0x44
++#define ZX279131_IDM_REG_RX_REFILL	0x48
++#define ZX279131_IDM_REG_RX_PENDING	0x4c
++
++/* 原厂写进环深寄存器的值（亲验） */
++#define ZX279131_IDM_RING_DEPTH_VALUE	0x04000800
++
++/* 描述符 word1 位域 */
++#define ZX279131_IDM_DESC_LEN_MASK	GENMASK(10, 0)
++#define ZX279131_IDM_DESC_LEN_MAX	0x7ff
++#define ZX279131_IDM_DESC_SSID_RX_MASK	GENMASK(18, 16)
++#define ZX279131_IDM_DESC_SSID_RX_SHIFT	16
++#define ZX279131_IDM_DESC_SSID_VLD	BIT(19)
++#define ZX279131_IDM_DESC_SSID_TX_MASK	GENMASK(30, 28)
++#define ZX279131_IDM_DESC_SSID_TX_SHIFT	28
++#define ZX279131_IDM_DESC_SSID_MAX	0x7
++#define ZX279131_IDM_DESC_IDM		BIT(31)
++
++/* 门铃寄存器两个半字各 16 位 */
++#define ZX279131_IDM_COUNT_MAX		0xffff
++
++/**
++ * struct zx279131_idm_desc - IDM 的 16 字节描述符
++ * @addr: word0，缓冲的 DMA 地址（32 位）
++ * @word1: word1，长度与来源标记（RX 由硬件写，TX 由 CPU 写）
++ * @word2: word2，原厂未用
++ * @word3: word3，原厂未用
++ */
++struct zx279131_idm_desc {
++	__le32 addr;
++	__le32 word1;
++	__le32 word2;
++	__le32 word3;
++};
++
++/**
++ * struct zx279131_idm_rings - 一次 coherent 分配里的双环
++ * @rx_desc: RX 环描述符，0x800 项
++ * @tx_desc: TX 环描述符，0x400 项
++ * @rx_dma: RX 环 DMA 基址（写进 IDM+0x08）
++ * @tx_dma: TX 环 DMA 基址（写进 IDM+0x04）
++ * @vaddr: 分配的 CPU 虚拟地址
++ * @size: 分配的字节数
++ */
++struct zx279131_idm_rings {
++	struct zx279131_idm_desc *rx_desc;
++	struct zx279131_idm_desc *tx_desc;
++	dma_addr_t rx_dma;
++	dma_addr_t tx_dma;
++	void *vaddr;
++	size_t size;
++};
++
++/*
++ * 分配与描述符计算：不写任何寄存器
++ *
++ * 入参超出硬件字段宽度时一律返回 -EINVAL 并且不写描述符、不写寄存器，
++ * 不做静默截断。
++ */
++int zx279131_idm_rings_alloc(struct device *dev, struct zx279131_idm_rings *rings);
++void zx279131_idm_rings_free(struct device *dev, struct zx279131_idm_rings *rings);
++int zx279131_idm_rx_desc_set(struct zx279131_idm_desc *desc, dma_addr_t addr);
++int zx279131_idm_tx_desc_set(struct zx279131_idm_desc *desc, dma_addr_t addr,
++			     u32 len, u32 ssid, bool idm);
++
++/*
++ * 显式寄存器写：调用即写，名字带 apply/doorbell
++ *
++ * TX 门铃拆成提交与完成两个函数：原厂分两次写整个 32 位寄存器，写其中
++ * 一半时另一半被写 0，所以各自只写一个半字、另一半写 0。
++ * RX 门铃保持原厂的一次写两个计数。
++ */
++int zx279131_idm_apply_ring_base(void __iomem *idm, dma_addr_t rx_base);
++void zx279131_idm_apply_ring_depth(void __iomem *idm);
++int zx279131_idm_tx_submit(void __iomem *idm, u32 count);
++int zx279131_idm_tx_complete(void __iomem *idm, u32 count);
++int zx279131_idm_rx_doorbell(void __iomem *idm, u32 refill_count,
++			     u32 release_count);
++
++/* 寄存器读 */
++u32 zx279131_idm_tx_done_count(void __iomem *idm);
++u32 zx279131_idm_rx_pending_count(void __iomem *idm);
++
++/* RX 描述符 word1 的解析（word1 由硬件写） */
++static inline u32 zx279131_idm_rx_desc_len(u32 word1)
++{
++	return word1 & ZX279131_IDM_DESC_LEN_MASK;
++}
++
++static inline u32 zx279131_idm_rx_desc_ssid(u32 word1)
++{
++	return (word1 & ZX279131_IDM_DESC_SSID_RX_MASK) >>
++	       ZX279131_IDM_DESC_SSID_RX_SHIFT;
++}
++
++static inline bool zx279131_idm_rx_desc_ssid_valid(u32 word1)
++{
++	return (word1 & ZX279131_IDM_DESC_SSID_VLD) != 0;
++}
++
++static inline bool zx279131_idm_rx_desc_idm(u32 word1)
++{
++	return (word1 & ZX279131_IDM_DESC_IDM) != 0;
++}
++
++#endif /* __ZX279131_IDM_H */
