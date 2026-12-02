@@ -1,0 +1,867 @@
+From: ZCode <noreply@localhost>
+Subject: [PATCH] net: ethernet: zte: add ZX279131 PP datapath library
+
+ZX279131 PP 数据面库，只导出函数，加载时不写寄存器。
+
+Signed-off-by: ZCode <noreply@localhost>
+---
+--- a/drivers/net/ethernet/zte/Kconfig
++++ b/drivers/net/ethernet/zte/Kconfig
+@@ -91,4 +91,14 @@
+ 	  反汇编。IDM+0x20 的中断清除语义没有证据，集成者在用它清中断
+ 	  之前要自己确认。
+ 
++config ZTE_ZX279131_PP
++	bool "ZTE ZX279131 PP 数据面库"
++	depends on ARM64 && NET_VENDOR_ZTE && HAS_IOMEM && HAS_DMA
++	help
++	  ZX279131 PP（PON/WAN DMA 路径）的寄存器与描述符库。只导出函数，
++	  没有 module_init，加载时不写寄存器、不分配硬件资源、不注册
++	  netdev 或 platform_driver。BMU 的池基址、步长与数量全部由调用者
++	  通过参数给出，库不采用原厂默认值；调用前必须确认 PP+0xf0 的
++	  语义、BMU 信用与池容量。本库不实现 SW/IDM 或 netdev。
++
+ endif
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -11,3 +11,4 @@
+ obj-$(CONFIG_ZTE_ZX279133_SWITCH) += zx279133-switch.o
+ obj-$(CONFIG_ZTE_ZX279131_NETFABRIC) += zx279131-netfabric.o
+ obj-$(CONFIG_ZTE_ZX279131_IDM) += zx279131-idm.o
++obj-$(CONFIG_ZTE_ZX279131_PP) += zx279131-pp.o
+--- /dev/null
++++ b/drivers/net/ethernet/zte/zx279131-pp.c
+@@ -0,0 +1,528 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * 中兴微 ZX279131 PP 数据面库。
++ *
++ * 本文件只提供寄存器偏移、显式初始化/门铃与描述符字段计算。
++ * 没有 module_init：加载本对象不写寄存器、不分配硬件资源、不注册
++ * netdev 或 platform_driver；寄存器写只发生在调用者显式调用
++ * init/apply/doorbell 函数时。
++ *
++ * 寄存器序列取自原厂 plat-zxylzb_9131.ko 的反汇编
++ * （build/net-review/plat-reloc.dis）：tm_pp_init、pp_bmu_init、
++ * pp_dma_init、pp_cla_init、pp_red_init、pp_net_tx、pp_net_rx、
++ * pp_check_tx_done_nolock、soft_insert_tx_multidesc、
++ * soft_release_rx_desc；并用 build/uboot-spl.asm 的 PP 初始化
++ * （2140a8/214510）与 RX 轮询（214818）核对。
++ *
++ * 未证事项与调用前置条件写在 zx279131-pp.h 的文件头：PP+0xf0 的
++ * RX 环基址语义是高置信推断、BMU 信用与池容量未真机验证、原厂普通池
++ * 0x3800 项会与 jumbo 池重叠。本库不采用原厂默认池参数。
++ */
++
++#include <linux/align.h>
++#include <linux/bits.h>
++#include <linux/build_bug.h>
++#include <linux/delay.h>
++#include <linux/errno.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/types.h>
++
++#include "zx279131-pp.h"
++
++static_assert(sizeof(struct zx279131_pp_tx_desc) == ZX279131_PP_TX_DESC_SIZE);
++static_assert(sizeof(struct zx279131_pp_rx_desc) == ZX279131_PP_RX_DESC_SIZE);
++
++/* 原厂 pp_bmu_init/pp_dma_init/pp_cla_init/pp_red_init 的固定值。 */
++#define ZX279131_PP_BMU_CFG0_VALUE	0x0104c040
++#define ZX279131_PP_BMU_CREDIT_VALUE	0x1bf
++#define ZX279131_PP_BMU_CREDIT2_VALUE	0x0f
++#define ZX279131_PP_DMA_CFG0_VALUE	0x7f
++#define ZX279131_PP_DMA_CFG1_VALUE	0x40
++#define ZX279131_PP_DMA_CFG3_VALUE	1
++#define ZX279131_PP_DMA_CFG5_VALUE	0x4e20
++#define ZX279131_PP_DMA_CFG6_VALUE	0x80
++#define ZX279131_PP_DMA_CFG7_VALUE	0x01000100
++#define ZX279131_PP_CLA_CFG0_VALUE	0x3812
++#define ZX279131_PP_CLA_CFG1_VALUE	4
++#define ZX279131_PP_RED_CTRL_VALUE	8
++#define ZX279131_PP_RED_SCHED_VALUE	7
++#define ZX279131_PP_RED_QUEUE_COUNT	0x108
++#define ZX279131_PP_RED_DEFAULT_QUEUES	9
++#define ZX279131_PP_RED_DEFAULT_CFG0	0x00800400
++
++/* 原厂 red_set_queue_cfg 的就绪轮询：200 次、无显式延时。 */
++#define ZX279131_PP_RED_POLL_US		200
++
++static int zx279131_pp_check_dma32(dma_addr_t addr)
++{
++	if (addr > DMA_BIT_MASK(32))
++		return -EINVAL;
++
++	return 0;
++}
++
++static int zx279131_pp_check_pool(const struct zx279131_pp_pool *pool)
++{
++	u64 end;
++
++	if (!pool || !pool->stride || !pool->count)
++		return -EINVAL;
++	if (pool->stride > ZX279131_PP_COUNT_MAX ||
++	    pool->count > ZX279131_PP_COUNT_MAX)
++		return -EINVAL;
++	if (zx279131_pp_check_dma32(pool->base))
++		return -EINVAL;
++
++	end = pool->base + (u64)pool->stride * pool->count;
++	if (end > (u64)DMA_BIT_MASK(32) + 1)
++		return -EINVAL;
++
++	return 0;
++}
++
++/**
++ * zx279131_pp_bmu_init - 配置 BMU 表、两个池与固定控制值
++ * @pp: PP 寄存器窗口
++ * @cfg: 表基址与池参数
++ *
++ * 写入 BMU+0xe8/+0xec（表基址）、+0xf4/+0xf8（池基址）、+0xfc（步长，
++ * 低 16 位普通池、高 16 位 jumbo 池）、+0x48/+0x4c（池项数，高 16 位）
++ * 以及原厂固定控制值。写入前先清 BMU+0x00 的使能位。
++ *
++ * 调用者必须保证普通池整体低于 jumbo 池（normal.base + stride*count <=
++ * jumbo.base）；jumbo 池在下方的布局不接受。原厂普通池 0x3800 项按
++ * 0x980 步长会覆盖到 jumbo 池基址，本函数对这种配置返回 -EINVAL 且
++ * 不写任何寄存器。PP+0xf0 的语义、BMU 信用与池容量见头注释。
++ *
++ * 返回：0 成功；-EINVAL 参数越界或普通池未整体低于 jumbo 池。
++ */
++int zx279131_pp_bmu_init(void __iomem *pp,
++			 const struct zx279131_pp_bmu_config *cfg)
++{
++	u64 normal_end;
++
++	if (!pp || !cfg)
++		return -EINVAL;
++	if (zx279131_pp_check_dma32(cfg->table0) ||
++	    zx279131_pp_check_dma32(cfg->table1))
++		return -EINVAL;
++	if (zx279131_pp_check_pool(&cfg->normal) ||
++	    zx279131_pp_check_pool(&cfg->jumbo))
++		return -EINVAL;
++
++	normal_end = cfg->normal.base +
++		     (u64)cfg->normal.stride * cfg->normal.count;
++	/*
++	 * 单侧门禁：normal 池必须整体低于 jumbo 池。jumbo 在下方
++	 * （jumbo.base <= normal.base）的布局也会被这一条拒绝。
++	 */
++	if (normal_end > cfg->jumbo.base)
++		return -EINVAL;
++
++	writel(0, pp + ZX279131_PP_BMU_OFFSET + ZX279131_PP_BMU_CTRL);
++	writel(ZX279131_PP_BMU_CFG0_VALUE,
++	       pp + ZX279131_PP_BMU_OFFSET + ZX279131_PP_BMU_CFG0);
++	writel(ZX279131_PP_BMU_CFG0_VALUE,
++	       pp + ZX279131_PP_BMU_OFFSET + ZX279131_PP_BMU_CFG1);
++	writel(0, pp + ZX279131_PP_BMU_OFFSET + ZX279131_PP_BMU_CFG2);
++	writel(cfg->normal.count << 16,
++	       pp + ZX279131_PP_BMU_OFFSET + ZX279131_PP_BMU_POOL_COUNT);
++	writel(cfg->jumbo.count << 16,
++	       pp + ZX279131_PP_BMU_OFFSET + ZX279131_PP_BMU_JUMBO_COUNT);
++	writel(ZX279131_PP_BMU_CREDIT_VALUE,
++	       pp + ZX279131_PP_BMU_OFFSET + ZX279131_PP_BMU_CREDIT);
++	writel(ZX279131_PP_BMU_CREDIT2_VALUE,
++	       pp + ZX279131_PP_BMU_OFFSET + ZX279131_PP_BMU_CREDIT2);
++	writel(lower_32_bits(cfg->table0),
++	       pp + ZX279131_PP_BMU_OFFSET + ZX279131_PP_BMU_TABLE0);
++	writel(lower_32_bits(cfg->table1),
++	       pp + ZX279131_PP_BMU_OFFSET + ZX279131_PP_BMU_TABLE1);
++	writel(lower_32_bits(cfg->normal.base),
++	       pp + ZX279131_PP_BMU_OFFSET + ZX279131_PP_BMU_POOL_BASE);
++	writel(lower_32_bits(cfg->jumbo.base),
++	       pp + ZX279131_PP_BMU_OFFSET + ZX279131_PP_BMU_JUMBO_BASE);
++	writel(cfg->normal.stride | (cfg->jumbo.stride << 16),
++	       pp + ZX279131_PP_BMU_OFFSET + ZX279131_PP_BMU_STRIDE);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279131_pp_bmu_init);
++
++/**
++ * zx279131_pp_bmu_apply_enable - 写 BMU 使能位
++ * @pp: PP 寄存器窗口
++ * @enable: true 写 1，false 写 0
++ *
++ * 原厂 pp_bmu_enable/disable 只写 BMU+0x00 的最低位。调用前确认表、
++ * 池与信用已经配置好。
++ */
++int zx279131_pp_bmu_apply_enable(void __iomem *pp, bool enable)
++{
++	if (!pp)
++		return -EINVAL;
++
++	writel(enable ? 1 : 0, pp + ZX279131_PP_BMU_OFFSET +
++			    ZX279131_PP_BMU_CTRL);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279131_pp_bmu_apply_enable);
++
++/**
++ * zx279131_pp_dma_init - 写 DMA 子块的固定配置与两个 TX 环基址
++ * @pp: PP 寄存器窗口
++ * @tx_ring0: 队列 0 的 TX 环 DMA 基址，写 DMA+0x50
++ * @tx_ring1: 队列 1 的 TX 环 DMA 基址，写 DMA+0x60
++ *
++ * 固定值取自原厂 pp_dma_init。原厂的 dma_cfg_byteorder(1) 不是直接
++ * 寄存器写，未包含在本函数里；集成者要按原厂顺序先完成字节序配置。
++ * 两个基址须为 32 位 DMA 地址且 64 字节对齐，本函数只写低 32 位。
++ *
++ * 返回：0 成功；-EINVAL 基址越界或未对齐。
++ */
++int zx279131_pp_dma_init(void __iomem *pp, dma_addr_t tx_ring0,
++			 dma_addr_t tx_ring1)
++{
++	if (!pp)
++		return -EINVAL;
++	if (zx279131_pp_check_dma32(tx_ring0) ||
++	    zx279131_pp_check_dma32(tx_ring1))
++		return -EINVAL;
++	if (!IS_ALIGNED(tx_ring0, 64) || !IS_ALIGNED(tx_ring1, 64))
++		return -EINVAL;
++
++	writel(ZX279131_PP_DMA_CFG0_VALUE,
++	       pp + ZX279131_PP_DMA_OFFSET + ZX279131_PP_DMA_CFG0);
++	writel(ZX279131_PP_DMA_CFG1_VALUE,
++	       pp + ZX279131_PP_DMA_OFFSET + ZX279131_PP_DMA_CFG1);
++	writel(ZX279131_PP_DMA_CFG1_VALUE,
++	       pp + ZX279131_PP_DMA_OFFSET + ZX279131_PP_DMA_CFG2);
++	writel(ZX279131_PP_DMA_CFG3_VALUE,
++	       pp + ZX279131_PP_DMA_OFFSET + ZX279131_PP_DMA_CFG3);
++	writel(ZX279131_PP_DMA_CFG3_VALUE,
++	       pp + ZX279131_PP_DMA_OFFSET + ZX279131_PP_DMA_CFG4);
++	writel(ZX279131_PP_DMA_CFG5_VALUE,
++	       pp + ZX279131_PP_DMA_OFFSET + ZX279131_PP_DMA_CFG5);
++	writel(ZX279131_PP_DMA_CFG6_VALUE,
++	       pp + ZX279131_PP_DMA_OFFSET + ZX279131_PP_DMA_CFG6);
++	writel(ZX279131_PP_DMA_CFG7_VALUE,
++	       pp + ZX279131_PP_DMA_OFFSET + ZX279131_PP_DMA_CFG7);
++	writel(lower_32_bits(tx_ring0),
++	       pp + ZX279131_PP_DMA_OFFSET + ZX279131_PP_DMA_TX_RING_BASE0);
++	writel(lower_32_bits(tx_ring1),
++	       pp + ZX279131_PP_DMA_OFFSET + ZX279131_PP_DMA_TX_RING_BASE1);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279131_pp_dma_init);
++
++/**
++ * zx279131_pp_cla_init - 写 CLA 子块的固定配置
++ * @pp: PP 寄存器窗口
++ *
++ * 原厂 pp_cla_init 写 CLA+0x48=0x3812、CLA+0x4c=4。U-Boot SPL 的
++ * 早期初始化写的是 0x3092/2，两者阶段不同；本库按原厂 plat 模块值。
++ */
++int zx279131_pp_cla_init(void __iomem *pp)
++{
++	if (!pp)
++		return -EINVAL;
++
++	writel(ZX279131_PP_CLA_CFG0_VALUE,
++	       pp + ZX279131_PP_CLA_OFFSET + ZX279131_PP_CLA_CFG0);
++	writel(ZX279131_PP_CLA_CFG1_VALUE,
++	       pp + ZX279131_PP_CLA_OFFSET + ZX279131_PP_CLA_CFG1);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279131_pp_cla_init);
++
++/**
++ * zx279131_pp_red_set_queue - 配置一个 RED 队列
++ * @pp: PP 寄存器窗口
++ * @queue: 队列号，16 位
++ * @mode: 队列模式，10 位，写 RED+0x14 的 bits[31:22]
++ * @cfg: 四个队列参数，依次写 RED+0x1c..+0x28
++ *
++ * 原厂 red_set_queue_cfg 先轮询 RED+0x18 的 bit0 就绪，再写
++ * RED+0x14 与四个参数寄存器。本函数按同样顺序执行，轮询超时返回
++ * -ETIMEDOUT。
++ */
++int zx279131_pp_red_set_queue(void __iomem *pp, u32 queue, u32 mode,
++			      const u32 cfg[4])
++{
++	u32 val;
++	int ret;
++
++	if (!pp || !cfg || queue > ZX279131_PP_COUNT_MAX || mode > 0x3ff)
++		return -EINVAL;
++
++	ret = readl_poll_timeout(pp + ZX279131_PP_RED_OFFSET +
++				 ZX279131_PP_RED_QUEUE_STATUS, val,
++				 val & BIT(0), 0,
++				 ZX279131_PP_RED_POLL_US);
++	if (ret)
++		return ret;
++
++	writel(queue | (mode << 22),
++	       pp + ZX279131_PP_RED_OFFSET + ZX279131_PP_RED_QUEUE_CTRL);
++	writel(cfg[3], pp + ZX279131_PP_RED_OFFSET +
++	       ZX279131_PP_RED_QUEUE_CFG3);
++	writel(cfg[2], pp + ZX279131_PP_RED_OFFSET +
++	       ZX279131_PP_RED_QUEUE_CFG2);
++	writel(cfg[1], pp + ZX279131_PP_RED_OFFSET +
++	       ZX279131_PP_RED_QUEUE_CFG1);
++	writel(cfg[0], pp + ZX279131_PP_RED_OFFSET +
++	       ZX279131_PP_RED_QUEUE_CFG0);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279131_pp_red_set_queue);
++
++/**
++ * zx279131_pp_red_init - 按原厂序列初始化 RED 队列
++ * @pp: PP 寄存器窗口
++ *
++ * 原厂 pp_red_init 先把 0..0x107 号队列配成模式 0、参数
++ * {0x00800400,0,0,0}，再把 0..8 号队列配成模式 6，最后写
++ * RED+0x04=8、RED+0x60=7。0x108/9 这两个数量是原厂观测值，未真机
++ * 验证；集成者要按实际队列数核对。
++ *
++ * 返回：0 成功；负错误码来自 zx279131_pp_red_set_queue()。
++ */
++int zx279131_pp_red_init(void __iomem *pp)
++{
++	const u32 cfg[4] = { ZX279131_PP_RED_DEFAULT_CFG0, 0, 0, 0 };
++	unsigned int i;
++	int ret;
++
++	if (!pp)
++		return -EINVAL;
++
++	for (i = 0; i < ZX279131_PP_RED_QUEUE_COUNT; i++) {
++		ret = zx279131_pp_red_set_queue(pp, i, 0, cfg);
++		if (ret)
++			return ret;
++	}
++
++	for (i = 0; i < ZX279131_PP_RED_DEFAULT_QUEUES; i++) {
++		ret = zx279131_pp_red_set_queue(pp, i, 6, cfg);
++		if (ret)
++			return ret;
++	}
++
++	writel(ZX279131_PP_RED_CTRL_VALUE,
++	       pp + ZX279131_PP_RED_OFFSET + ZX279131_PP_RED_CTRL);
++	writel(ZX279131_PP_RED_SCHED_VALUE,
++	       pp + ZX279131_PP_RED_OFFSET + ZX279131_PP_RED_SCHED);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279131_pp_red_init);
++
++/**
++ * zx279131_pp_apply_rx_ring_base - 写 RX 环 DMA 基址
++ * @pp: PP 寄存器窗口
++ * @rx_base: RX 环 DMA 基址
++ *
++ * 原厂 tm_pp_init 往 PP+0xf0 写 0x9f860000，SPL 写 0x80a00000 并把该
++ * 地址当 RX 环基址使用；本库按“RX 环基址”实现，这是高置信推断，
++ * 未真机验证。基址须为 32 位地址且 64 字节对齐。
++ *
++ * 返回：0 成功；-EINVAL 基址越界或未对齐。
++ */
++int zx279131_pp_apply_rx_ring_base(void __iomem *pp, dma_addr_t rx_base)
++{
++	if (!pp || zx279131_pp_check_dma32(rx_base) ||
++	    !IS_ALIGNED(rx_base, 64))
++		return -EINVAL;
++
++	writel(lower_32_bits(rx_base),
++	       pp + ZX279131_PP_RX_RING_BASE);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279131_pp_apply_rx_ring_base);
++
++/**
++ * zx279131_pp_apply_tx_ring_base - 写一个 TX 环 DMA 基址
++ * @pp: PP 寄存器窗口
++ * @queue: 0 写 DMA+0x50，1 写 DMA+0x60
++ * @tx_base: TX 环 DMA 基址
++ *
++ * 返回：0 成功；-EINVAL 队列号、基址越界或未对齐。
++ */
++int zx279131_pp_apply_tx_ring_base(void __iomem *pp, unsigned int queue,
++				   dma_addr_t tx_base)
++{
++	u32 reg;
++
++	if (!pp || queue > 1 || zx279131_pp_check_dma32(tx_base) ||
++	    !IS_ALIGNED(tx_base, 64))
++		return -EINVAL;
++
++	reg = queue ? ZX279131_PP_DMA_TX_RING_BASE1 :
++		      ZX279131_PP_DMA_TX_RING_BASE0;
++	writel(lower_32_bits(tx_base),
++	       pp + ZX279131_PP_DMA_OFFSET + reg);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279131_pp_apply_tx_ring_base);
++
++/**
++ * zx279131_pp_tx_doorbell - 敲一个 TX 队列的门铃
++ * @pp: PP 寄存器窗口
++ * @queue: 0 写 DMA+0x54，1 写 DMA+0x64
++ * @count: 本次提交的描述符数
++ *
++ * 原厂 soft_insert_tx_multidesc 把描述符数直接写进门铃寄存器。本函数
++ * 不做静默截断，计数超过 16 位返回 -EINVAL。
++ */
++int zx279131_pp_tx_doorbell(void __iomem *pp, unsigned int queue, u32 count)
++{
++	u32 reg;
++
++	if (!pp || queue > 1 || count > ZX279131_PP_COUNT_MAX)
++		return -EINVAL;
++
++	reg = queue ? ZX279131_PP_DMA_TX_DOORBELL1 :
++		      ZX279131_PP_DMA_TX_DOORBELL0;
++	writel(count, pp + ZX279131_PP_DMA_OFFSET + reg);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279131_pp_tx_doorbell);
++
++/**
++ * zx279131_pp_tx_done_count - 读一个 TX 队列的完成计数
++ * @pp: PP 寄存器窗口
++ * @queue: 0 读 DMA+0x58，1 读 DMA+0x68
++ *
++ * 原厂 pp_check_tx_done_nolock 只取低 16 位。队列号无效时返回 0。
++ */
++u32 zx279131_pp_tx_done_count(void __iomem *pp, unsigned int queue)
++{
++	u32 reg;
++
++	if (!pp || queue > 1)
++		return 0;
++
++	reg = queue ? ZX279131_PP_DMA_TX_DONE1 :
++		      ZX279131_PP_DMA_TX_DONE0;
++
++	return readl(pp + ZX279131_PP_DMA_OFFSET + reg) & 0xffff;
++}
++EXPORT_SYMBOL_GPL(zx279131_pp_tx_done_count);
++
++/**
++ * zx279131_pp_rx_pending_count - 读 RX 待收计数
++ * @pp: PP 寄存器窗口
++ *
++ * SPL 的 RX 轮询读 DMA+0x11c 低 16 位（绝对地址 0x1801811c，PP 基址
++ * 0x18000000）；本库按 DMA+0x11c 实现。0x18011c 的写法是少了一位，
++ * 与 SPL 实测地址不符。
++ */
++u32 zx279131_pp_rx_pending_count(void __iomem *pp)
++{
++	if (!pp)
++		return 0;
++
++	return readl(pp + ZX279131_PP_DMA_OFFSET +
++		     ZX279131_PP_DMA_RX_COUNT) & 0xffff;
++}
++EXPORT_SYMBOL_GPL(zx279131_pp_rx_pending_count);
++
++/**
++ * zx279131_pp_rx_release_doorbell - 敲 RX 释放门铃
++ * @pp: PP 寄存器窗口
++ * @value: 写到 CLA+0x68 的释放参数
++ *
++ * 原厂 soft_release_rx_desc 把四个入参打包后写到 CLA+0x68，再把 1
++ * 写到 CLA+0x64 触发。四个入参的语义没有完全闭合，本函数只接收
++ * 打包后的 value，避免把猜测写进 API。
++ */
++int zx279131_pp_rx_release_doorbell(void __iomem *pp, u32 value)
++{
++	if (!pp)
++		return -EINVAL;
++
++	writel(value, pp + ZX279131_PP_CLA_OFFSET +
++	       ZX279131_PP_CLA_RX_RELEASE_VALUE);
++	writel(1, pp + ZX279131_PP_CLA_OFFSET +
++	       ZX279131_PP_CLA_RX_RELEASE_CTRL);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279131_pp_rx_release_doorbell);
++
++/**
++ * zx279131_pp_tx_desc_set - 按原厂普通路径填一条 TX 描述符
++ * @desc: 目标描述符
++ * @buf_index: BMU 缓冲索引，16 位
++ * @len: 发送长度，14 位
++ * @queue: 队列/标记，9 位，写 word1 的 bits[22:14]
++ * @port: 端口信息，16 位，写 word2 的 bits[15:0]
++ *
++ * 原厂 pp_net_tx 普通路径写 word0=0x8000、word3 基值 0x20000023、
++ * word6=4；pp_data_raw_send 把长度放到 word3 的 bits[28:15]、把缓冲
++ * 索引放到 word2 的 bits[31:16]，并把 word3 的 bit14 置位，所以提交
++ * 时的 word3 基值是 0x20004023。长度、缓冲索引、队列或端口信息超出
++ * 字段宽度返回 -EINVAL 且不写描述符，不做静默截断。
++ */
++int zx279131_pp_tx_desc_set(struct zx279131_pp_tx_desc *desc, u32 buf_index,
++			    u32 len, u32 queue, u32 port)
++{
++	if (!desc || buf_index > ZX279131_PP_BUF_INDEX_MAX ||
++	    len > ZX279131_PP_TX_DESC_LEN_MAX || queue > 0x1ff ||
++	    port > ZX279131_PP_TX_DESC_PORT_MASK)
++		return -EINVAL;
++
++	desc->word0 = cpu_to_le32(ZX279131_PP_TX_DESC_WORD0_MAGIC);
++	desc->word1 = cpu_to_le32(queue << ZX279131_PP_TX_DESC_QUEUE_SHIFT);
++	desc->word2 = cpu_to_le32((buf_index << ZX279131_PP_TX_DESC_BUF_SHIFT) |
++				  port);
++	desc->word3 = cpu_to_le32(ZX279131_PP_TX_DESC_WORD3_BASE |
++				  (len << ZX279131_PP_TX_DESC_LEN_SHIFT));
++	desc->word4 = 0;
++	desc->word5 = 0;
++	desc->word6 = cpu_to_le32(ZX279131_PP_TX_DESC_WORD6);
++	desc->word7 = 0;
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279131_pp_tx_desc_set);
++
++/**
++ * zx279131_pp_rx_desc_set - 预填一条 RX 描述符
++ * @desc: 目标描述符
++ * @buf_index: BMU 缓冲索引，16 位
++ * @len: 接收长度，14 位
++ * @jumbo: 是否使用 jumbo 池
++ *
++ * 正常 RX 路径由硬件写描述符，本函数只用于测试或预填。字段位置与
++ * pp_net_rx 的解析一致：word2 bits[17:2] 缓冲索引、bits[31:18] 长度，
++ * word3 bit30 为 jumbo 标记。
++ */
++int zx279131_pp_rx_desc_set(struct zx279131_pp_rx_desc *desc, u32 buf_index,
++			    u32 len, bool jumbo)
++{
++	if (!desc || buf_index > ZX279131_PP_BUF_INDEX_MAX ||
++	    len > ZX279131_PP_RX_DESC_LEN_MAX)
++		return -EINVAL;
++
++	desc->word0 = 0;
++	desc->word1 = 0;
++	desc->word2 = cpu_to_le32((len << ZX279131_PP_RX_DESC_LEN_SHIFT) |
++				  (buf_index << ZX279131_PP_RX_DESC_BUF_SHIFT));
++	desc->word3 = cpu_to_le32(jumbo ? ZX279131_PP_RX_DESC_JUMBO : 0);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279131_pp_rx_desc_set);
++
++MODULE_DESCRIPTION("ZTE ZX279131 PP datapath descriptor and register library");
++MODULE_LICENSE("GPL");
+--- /dev/null
++++ b/drivers/net/ethernet/zte/zx279131-pp.h
+@@ -0,0 +1,302 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * 中兴微 ZX279131 PP 数据面库：对外接口。
++ *
++ * PP 是独立于 IDM 的 PON/WAN DMA 路径。本库只提供寄存器偏移、描述符
++ * 字段计算与显式初始化/门铃函数；没有 module_init，加载时不写寄存器、
++ * 不分配硬件资源、不注册 netdev 或 platform_driver。调用者负责映射
++ * 寄存器窗口、分配并保持 DMA 缓冲、处理中断与 netdev。
++ *
++ * 证据：原厂 plat-zxylzb_9131.ko 的 tm_pp_init/pp_bmu_init/pp_dma_init/
++ * pp_cla_init/pp_red_init/pp_net_tx/pp_net_rx/pp_check_tx_done_nolock
++ * （build/net-review/plat-reloc.dis），以及 U-Boot SPL 的 PP 初始化与
++ * RX 轮询（build/uboot-spl.asm:2140a8、214510、214818）。
++ *
++ * 调用任何 init/apply/doorbell 函数之前，集成者必须先确认三件事：
++ *   1. PP+0xf0 的语义。原厂 tm_pp_init 往 PP+0xf0 写池收口地址
++ *      0x9f860000，SPL 写 0x80a00000 并把该地址当 RX 环基址使用；
++ *      本库按“RX 环 DMA 基址”实现（高置信推断，未真机验证）。
++ *   2. BMU 信用。BMU+0x58/+0x5c 的原厂值 0x1bf/0xf 与 +0x48/+0x4c 的
++ *      池项数关系没有真机验证；本库按原厂观测值写入，调用者要确认
++ *      信用足够、不会因池满卡死。
++ *   3. 池容量。原厂普通池基址 0x9d720000、步长 0x980、数量 0x3800
++ *      时覆盖到 0x9f830000，与 jumbo 池基址 0x9f3a0000 重叠；数量
++ *      0x3000 才正好收在 0x9f3a0000。本库不采用任何默认池参数，
++ *      普通池必须整体低于 jumbo 池（normal.base + stride*count <=
++ *      jumbo.base）；jumbo 池在下方的布局不接受。
++ *
++ * 原厂观测、未真机验证的默认值（只写在注释里，代码不采用）：
++ *   普通池：base 0x9d720000、stride 0x980、count 0x3800
++ *   jumbo 池：base 0x9f3a0000、stride 0x2600、count 0x200
++ *   TX 环：DMA+0x50（队列 0）、DMA+0x60（队列 1），环深 4096
++ *   RX 环：PP+0xf0，环深 4096，描述符 16 字节
++ *
++ * TX 描述符 32 字节（亲验字段）：
++ *   word0：原厂写 0x8000。
++ *   word1：bits[22:14] 原厂写 7，bit31 在部分路径置位。
++ *   word2：bits[31:16] BMU 缓冲索引，bits[15:0] 原厂端口信息。
++ *   word3：bits[28:15] 长度（14 位），原厂基值 0x20000023；
++ *          pp_data_raw_send 另置 bit14，提交时的基值为 0x20004023。
++ *   word4：原厂普通路径写 0，GSO 路径写 1。
++ *   word6：原厂写 4。
++ *
++ * RX 描述符 16 字节（亲验字段，由硬件写、CPU 只解析）：
++ *   word2：bits[17:2] BMU 缓冲索引，bits[31:18] 长度（14 位）。
++ *   word3：bit30 为 jumbo 标记。
++ *   word0：包分类标志，本库只提供原值读取，不解释未证位。
++ */
++
++#ifndef __ZX279131_PP_H
++#define __ZX279131_PP_H
++
++#include <linux/bits.h>
++#include <linux/byteorder/generic.h>
++#include <linux/dma-mapping.h>
++#include <linux/io.h>
++#include <linux/types.h>
++
++/* PP 子块偏移（相对 PP 寄存器窗口基址，亲验） */
++#define ZX279131_PP_BMU_OFFSET		0x10000
++#define ZX279131_PP_DMA_OFFSET		0x18000
++#define ZX279131_PP_CLA_OFFSET		0x4000
++#define ZX279131_PP_RED_OFFSET		0xc000
++
++/* BMU 寄存器（相对 BMU 子块，亲验） */
++#define ZX279131_PP_BMU_CTRL		0x0000
++#define ZX279131_PP_BMU_CFG0		0x0004
++#define ZX279131_PP_BMU_CFG1		0x0008
++#define ZX279131_PP_BMU_CFG2		0x0014
++#define ZX279131_PP_BMU_POOL_COUNT	0x0048
++#define ZX279131_PP_BMU_JUMBO_COUNT	0x004c
++#define ZX279131_PP_BMU_CREDIT		0x0058
++#define ZX279131_PP_BMU_CREDIT2		0x005c
++#define ZX279131_PP_BMU_TABLE0		0x00e8
++#define ZX279131_PP_BMU_TABLE1		0x00ec
++#define ZX279131_PP_BMU_POOL_BASE	0x00f4
++#define ZX279131_PP_BMU_JUMBO_BASE	0x00f8
++#define ZX279131_PP_BMU_STRIDE		0x00fc
++
++/* DMA 寄存器（相对 DMA 子块，亲验） */
++#define ZX279131_PP_DMA_CFG0		0x0004
++#define ZX279131_PP_DMA_CFG1		0x0020
++#define ZX279131_PP_DMA_CFG2		0x0024
++#define ZX279131_PP_DMA_CFG3		0x0028
++#define ZX279131_PP_DMA_CFG4		0x002c
++#define ZX279131_PP_DMA_CFG5		0x0030
++#define ZX279131_PP_DMA_CFG6		0x0034
++#define ZX279131_PP_DMA_CFG7		0x003c
++#define ZX279131_PP_DMA_TX_RING_BASE0	0x0050
++#define ZX279131_PP_DMA_TX_RING_BASE1	0x0060
++#define ZX279131_PP_DMA_TX_DOORBELL0	0x0054
++#define ZX279131_PP_DMA_TX_DOORBELL1	0x0064
++#define ZX279131_PP_DMA_TX_DONE0		0x0058
++#define ZX279131_PP_DMA_TX_DONE1		0x0068
++#define ZX279131_PP_DMA_RX_COUNT		0x011c
++
++/* CLA 寄存器（相对 CLA 子块，亲验） */
++#define ZX279131_PP_CLA_CFG0		0x0048
++#define ZX279131_PP_CLA_CFG1		0x004c
++#define ZX279131_PP_CLA_RX_RELEASE_CTRL	0x0064
++#define ZX279131_PP_CLA_RX_RELEASE_VALUE	0x0068
++
++/* RED 寄存器（相对 RED 子块，亲验） */
++#define ZX279131_PP_RED_CTRL		0x0004
++#define ZX279131_PP_RED_QUEUE_CTRL	0x0014
++#define ZX279131_PP_RED_QUEUE_STATUS	0x0018
++#define ZX279131_PP_RED_QUEUE_CFG0	0x001c
++#define ZX279131_PP_RED_QUEUE_CFG1	0x0020
++#define ZX279131_PP_RED_QUEUE_CFG2	0x0024
++#define ZX279131_PP_RED_QUEUE_CFG3	0x0028
++#define ZX279131_PP_RED_SCHED		0x0060
++
++/* PP 顶层寄存器：RX 环基址（高置信推断，未真机验证） */
++#define ZX279131_PP_RX_RING_BASE		0x00f0
++
++/* 描述符与环规格（亲验） */
++#define ZX279131_PP_TX_DESC_SIZE		32
++#define ZX279131_PP_RX_DESC_SIZE		16
++#define ZX279131_PP_TX_RING_ENTRIES		4096
++#define ZX279131_PP_RX_RING_ENTRIES		4096
++
++/* TX 描述符字段（亲验） */
++#define ZX279131_PP_TX_DESC_WORD0_MAGIC		0x00008000
++#define ZX279131_PP_TX_DESC_QUEUE_MASK		GENMASK(22, 14)
++#define ZX279131_PP_TX_DESC_QUEUE_SHIFT		14
++#define ZX279131_PP_TX_DESC_BUF_MASK		GENMASK(31, 16)
++#define ZX279131_PP_TX_DESC_BUF_SHIFT		16
++#define ZX279131_PP_TX_DESC_PORT_MASK		GENMASK(15, 0)
++#define ZX279131_PP_TX_DESC_LEN_MASK		GENMASK(28, 15)
++#define ZX279131_PP_TX_DESC_LEN_SHIFT		15
++#define ZX279131_PP_TX_DESC_LEN_MAX		0x3fff
++#define ZX279131_PP_TX_DESC_WORD3_BASE		0x20004023
++#define ZX279131_PP_TX_DESC_WORD6		4
++
++/* RX 描述符字段（亲验） */
++#define ZX279131_PP_RX_DESC_BUF_MASK		GENMASK(17, 2)
++#define ZX279131_PP_RX_DESC_BUF_SHIFT		2
++#define ZX279131_PP_RX_DESC_LEN_MASK		GENMASK(31, 18)
++#define ZX279131_PP_RX_DESC_LEN_SHIFT		18
++#define ZX279131_PP_RX_DESC_LEN_MAX		0x3fff
++#define ZX279131_PP_RX_DESC_JUMBO		BIT(30)
++
++/* 硬件字段宽度 */
++#define ZX279131_PP_BUF_INDEX_MAX		0xffff
++#define ZX279131_PP_COUNT_MAX			0xffff
++
++/**
++ * struct zx279131_pp_tx_desc - PP 的 32 字节 TX 描述符
++ * @word0: 控制字，原厂写 0x8000
++ * @word1: bits[22:14] 队列/标记，bit31 在部分路径置位
++ * @word2: bits[31:16] BMU 缓冲索引，bits[15:0] 端口信息
++ * @word3: bits[28:15] 长度，其余位为标志
++ * @word4: 原厂普通路径 0、GSO 路径 1
++ * @word5: 原厂未用
++ * @word6: 原厂写 4
++ * @word7: 原厂未用
++ */
++struct zx279131_pp_tx_desc {
++	__le32 word0;
++	__le32 word1;
++	__le32 word2;
++	__le32 word3;
++	__le32 word4;
++	__le32 word5;
++	__le32 word6;
++	__le32 word7;
++};
++
++/**
++ * struct zx279131_pp_rx_desc - PP 的 16 字节 RX 描述符
++ * @word0: 包分类标志，硬件写
++ * @word1: 原厂未用
++ * @word2: bits[17:2] BMU 缓冲索引，bits[31:18] 长度
++ * @word3: bit30 为 jumbo 标记，其余位为标志
++ */
++struct zx279131_pp_rx_desc {
++	__le32 word0;
++	__le32 word1;
++	__le32 word2;
++	__le32 word3;
++};
++
++/**
++ * struct zx279131_pp_pool - 一个 BMU 缓冲池的参数
++ * @base: 池的 DMA 基址，必须落在 32 位地址空间
++ * @stride: 每个缓冲的步长，最大 0xffff
++ * @count: 缓冲数量，最大 0xffff
++ */
++struct zx279131_pp_pool {
++	dma_addr_t base;
++	u32 stride;
++	u32 count;
++};
++
++/**
++ * struct zx279131_pp_bmu_config - BMU 表与两个池的配置
++ * @table0: 普通池 BP 表的 DMA 基址（BMU+0xe8）
++ * @table1: jumbo 池 BP 表的 DMA 基址（BMU+0xec）
++ * @normal: 普通池
++ * @jumbo: jumbo 池
++ *
++ * 普通池必须整体低于 jumbo 池（normal.base + stride*count <=
++ * jumbo.base）；jumbo 池在下方的布局不接受。原厂普通池 0x3800 项按
++ * 0x980 步长会覆盖到 jumbo 池基址，调用者必须自己给出满足该条件的
++ * count。
++ */
++struct zx279131_pp_bmu_config {
++	dma_addr_t table0;
++	dma_addr_t table1;
++	struct zx279131_pp_pool normal;
++	struct zx279131_pp_pool jumbo;
++};
++
++/*
++ * BMU：显式写寄存器。调用前先确认 PP+0xf0 语义、BMU 信用与池容量。
++ */
++int zx279131_pp_bmu_init(void __iomem *pp,
++			 const struct zx279131_pp_bmu_config *cfg);
++int zx279131_pp_bmu_apply_enable(void __iomem *pp, bool enable);
++
++/*
++ * DMA/CLA/RED：显式初始化。参数是调用者已经分配好的 DMA 地址或原厂
++ * 观测值；库不分配任何缓冲。
++ */
++int zx279131_pp_dma_init(void __iomem *pp, dma_addr_t tx_ring0,
++			 dma_addr_t tx_ring1);
++int zx279131_pp_cla_init(void __iomem *pp);
++int zx279131_pp_red_set_queue(void __iomem *pp, u32 queue, u32 mode,
++			      const u32 cfg[4]);
++int zx279131_pp_red_init(void __iomem *pp);
++
++/*
++ * 环基址：写进硬件的是 DMA 地址的低 32 位，基址须 64 字节对齐。
++ * rx_base 的 PP+0xf0 语义是高置信推断，未真机验证。
++ */
++int zx279131_pp_apply_rx_ring_base(void __iomem *pp, dma_addr_t rx_base);
++int zx279131_pp_apply_tx_ring_base(void __iomem *pp, unsigned int queue,
++				   dma_addr_t tx_base);
++
++/*
++ * 门铃与计数。
++ */
++int zx279131_pp_tx_doorbell(void __iomem *pp, unsigned int queue, u32 count);
++u32 zx279131_pp_tx_done_count(void __iomem *pp, unsigned int queue);
++u32 zx279131_pp_rx_pending_count(void __iomem *pp);
++int zx279131_pp_rx_release_doorbell(void __iomem *pp, u32 value);
++
++/*
++ * TX 描述符：按原厂普通路径填一条描述符。端口信息与队列号由调用者
++ * 给出；长度、缓冲索引、队列号或端口信息超范围时返回 -EINVAL 且不写
++ * 描述符。
++ */
++int zx279131_pp_tx_desc_set(struct zx279131_pp_tx_desc *desc, u32 buf_index,
++			    u32 len, u32 queue, u32 port);
++
++static inline u32 zx279131_pp_tx_desc_len(const struct zx279131_pp_tx_desc *desc)
++{
++	return (le32_to_cpu(desc->word3) & ZX279131_PP_TX_DESC_LEN_MASK) >>
++	       ZX279131_PP_TX_DESC_LEN_SHIFT;
++}
++
++static inline u32
++zx279131_pp_tx_desc_buf_index(const struct zx279131_pp_tx_desc *desc)
++{
++	return (le32_to_cpu(desc->word2) & ZX279131_PP_TX_DESC_BUF_MASK) >>
++	       ZX279131_PP_TX_DESC_BUF_SHIFT;
++}
++
++static inline u32 zx279131_pp_tx_desc_port(const struct zx279131_pp_tx_desc *desc)
++{
++	return le32_to_cpu(desc->word2) & ZX279131_PP_TX_DESC_PORT_MASK;
++}
++
++/*
++ * RX 描述符：硬件写、CPU 解析。rx_desc_set 只用于测试或预填，正常 RX
++ * 路径不要用它覆盖硬件写好的描述符。
++ */
++int zx279131_pp_rx_desc_set(struct zx279131_pp_rx_desc *desc, u32 buf_index,
++			    u32 len, bool jumbo);
++
++static inline u32 zx279131_pp_rx_desc_word0(const struct zx279131_pp_rx_desc *desc)
++{
++	return le32_to_cpu(desc->word0);
++}
++
++static inline u32 zx279131_pp_rx_desc_buf_index(const struct zx279131_pp_rx_desc *desc)
++{
++	return (le32_to_cpu(desc->word2) & ZX279131_PP_RX_DESC_BUF_MASK) >>
++	       ZX279131_PP_RX_DESC_BUF_SHIFT;
++}
++
++static inline u32 zx279131_pp_rx_desc_len(const struct zx279131_pp_rx_desc *desc)
++{
++	return (le32_to_cpu(desc->word2) & ZX279131_PP_RX_DESC_LEN_MASK) >>
++	       ZX279131_PP_RX_DESC_LEN_SHIFT;
++}
++
++static inline bool zx279131_pp_rx_desc_jumbo(const struct zx279131_pp_rx_desc *desc)
++{
++	return (le32_to_cpu(desc->word3) & ZX279131_PP_RX_DESC_JUMBO) != 0;
++}
++
++#endif /* __ZX279131_PP_H */
