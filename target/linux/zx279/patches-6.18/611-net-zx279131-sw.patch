@@ -1,0 +1,700 @@
+From: ZCode <noreply@localhost>
+Subject: [PATCH] net: ethernet: zte: add ZX279131 switch init library
+
+ZX279131 SW 初始化库，只导出函数，加载时不写寄存器。
+
+Signed-off-by: ZCode <noreply@localhost>
+---
+--- a/drivers/net/ethernet/zte/Kconfig
++++ b/drivers/net/ethernet/zte/Kconfig
+@@ -11,6 +11,15 @@
+ 
+ if NET_VENDOR_ZTE
+ 
++config ZTE_ZX279131_SW
++	bool "ZTE ZX279131 交换子块初始化库"
++	depends on NET_VENDOR_ZTE && HAS_IOMEM
++	help
++	  ZX279131 交换子块（SPA/BRG/SQMG/SIPC/SMAC）的寄存器级初始化库。
++	  只导出函数，不在加载时写寄存器、不注册 platform_driver 或 netdev。
++	  调用者必须先确认 CPU 口编号与 VLAN/SVID 真值；库不默认启用任何
++	  端口或 VLAN 规则。
++
+ config ZTE_ZX279133_ETH
+ 	tristate "ZTE ZX279133 NPPT Ethernet support"
+ 	depends on OF && HAS_IOMEM && HAS_DMA
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -5,6 +5,8 @@
+ 	       zx279133-mac.o zx279133-netdev.o zx279133-offload.o \
+ 	       zx279133-ptp.o zxpon.o zx279133-pon.o zx279133-omci.o
+ 
++obj-$(CONFIG_ZTE_ZX279131_SW) += zx279131-sw.o
++
+ obj-$(CONFIG_ZTE_ZX279133_LAN_CONDUIT) += zx279133-lan-conduit.o
+ obj-$(CONFIG_ZTE_ZX279133_SWITCH) += zx279133-switch.o
+ obj-$(CONFIG_ZTE_ZX279131_NETFABRIC) += zx279131-netfabric.o
+--- /dev/null
++++ b/drivers/net/ethernet/zte/zx279131-sw.c
+@@ -0,0 +1,475 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * 中兴微 ZX279131 交换子块（SW）初始化库。
++ *
++ * 寄存器序列取自原厂 plat-zxylzb_9131.ko 的 tm_switch_init 与
++ * switch_*_init（build/net-review/plat-reloc.dis:9463、10610、12125、
++ * 12731、13784、13987、14054、14286），并与
++ * docs/01-OPENWRT-PORT-ANALYSIS.md §1.8 的偏移互相核对。
++ *
++ * 本对象不提供 module_init：加载时不写寄存器、不注册 platform_driver 或
++ * netdev。IDM 初始化需要 DMA 描述符，故意不放在本库；调用
++ * zx279131_sw_init_after_idm() 前必须先由集成者完成 IDM 初始化，并确认
++ * CPU 口编号与 VLAN/SVID 真值（原因见 zx279131-sw.h 的文件头）。
++ */
++
++#include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/errno.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/types.h>
++
++#include "zx279131-sw.h"
++
++/* BRG/SQMG RAM 窗口轮询：原厂 BRG 为 50x50 次、SQMG/SADM 为 5x5 次。 */
++#define ZX279131_SW_RAM_POLL_US		10
++#define ZX279131_SW_RAM_TIMEOUT_US	1000
++
++/* SMAC 就绪轮询：原厂每轮 __const_udelay(0x418958)，即 1000 us，最多 999 轮。 */
++#define ZX279131_SW_SMAC_READY_POLL_US		1000
++#define ZX279131_SW_SMAC_READY_TIMEOUT_US	1000000
++
++/* SMAC 单口序列使用的 SW 相对偏移。 */
++#define ZX279131_SW_SMAC_MODE_BASE	0x60
++#define ZX279131_SW_SMAC_RESET		0x2c0004
++#define ZX279131_SW_SOPC_HALF_MODE	0x283f0
++#define ZX279131_SW_SMAC_READY_STATUS(port)	(0x28294 + (port) * 4)
++#define ZX279131_SW_SMAC_READY_ACK(port)	(0x282a8 + (port) * 4)
++
++/* 全局中断寄存器。SW+0x48 的位语义未核，只按原厂序列写 0。 */
++#define ZX279131_SW_GLOBAL_INT_REG	0x04
++#define ZX279131_SW_GLOBAL_INT_CLEAR	0x48
++
++/* switch_smac_init 循环体里的常量。 */
++#define ZX279131_SW_SMAC_MODE_INIT	0x1000000
++#define ZX279131_SW_SMAC_MODE_CLEAR	0xfc7fffff
++#define ZX279131_SW_SMAC_CTRL_DEFAULT	0x0070e203
++#define ZX279131_SW_SMAC_CTRL_ENABLE	0x00000002
++#define ZX279131_SW_SMAC_REG8_VALUE	0x80000001
++#define ZX279131_SW_SMAC_REGE0_VALUE	0x00011200
++#define ZX279131_SW_SMAC_REGD00_ENABLE	0x00000002
++#define ZX279131_SW_SMAC_REGD30_ENABLE	0x00000020
++
++struct zx279131_sw_reg_value {
++	u16 offset;
++	u32 value;
++};
++
++static u32 zx279131_sw_ram_command(u16 index, u8 selector, bool read)
++{
++	u32 command = (u32)index & ZX279131_SW_RAM_INDEX_MASK;
++
++	command |= ((u32)selector & ZX279131_SW_RAM_SELECTOR_MASK) <<
++		   ZX279131_SW_RAM_SELECTOR_SHIFT;
++	if (read)
++		command |= ZX279131_SW_RAM_READ;
++
++	return command;
++}
++
++static int zx279131_sw_ram_wait_ready(void __iomem *base)
++{
++	u32 status;
++
++	return readl_poll_timeout(base + ZX279131_SW_RAM_STATUS, status,
++				  status & ZX279131_SW_RAM_STATUS_READY,
++				  ZX279131_SW_RAM_POLL_US,
++				  ZX279131_SW_RAM_TIMEOUT_US);
++}
++
++static int zx279131_sw_ram_read(void __iomem *base, u16 index, u8 selector,
++				u32 data[3])
++{
++	int ret;
++
++	if (!data)
++		return -EINVAL;
++
++	ret = zx279131_sw_ram_wait_ready(base);
++	if (ret)
++		return ret;
++
++	writel(zx279131_sw_ram_command(index, selector, true),
++	       base + ZX279131_SW_RAM_CMD);
++
++	ret = zx279131_sw_ram_wait_ready(base);
++	if (ret)
++		return ret;
++
++	data[0] = readl(base + ZX279131_SW_RAM_DATA0);
++	data[1] = readl(base + ZX279131_SW_RAM_DATA1);
++	data[2] = readl(base + ZX279131_SW_RAM_DATA2);
++
++	return 0;
++}
++
++static int zx279131_sw_ram_set(void __iomem *base, u16 index, u8 selector,
++			       const u32 data[3])
++{
++	int ret;
++
++	if (!data)
++		return -EINVAL;
++
++	ret = zx279131_sw_ram_wait_ready(base);
++	if (ret)
++		return ret;
++
++	writel(zx279131_sw_ram_command(index, selector, false),
++	       base + ZX279131_SW_RAM_CMD);
++	writel(data[2], base + ZX279131_SW_RAM_DATA2);
++	writel(data[1], base + ZX279131_SW_RAM_DATA1);
++	writel(data[0], base + ZX279131_SW_RAM_DATA0);
++
++	return 0;
++}
++
++int zx279131_sw_brg_ram_read(void __iomem *sw_base, u16 index, u8 selector,
++			     u32 data[3])
++{
++	return zx279131_sw_ram_read(sw_base + ZX279131_SW_BRG_OFFSET, index,
++				    selector, data);
++}
++EXPORT_SYMBOL_GPL(zx279131_sw_brg_ram_read);
++
++int zx279131_sw_brg_ram_set(void __iomem *sw_base, u16 index, u8 selector,
++			    const u32 data[3])
++{
++	return zx279131_sw_ram_set(sw_base + ZX279131_SW_BRG_OFFSET, index,
++				   selector, data);
++}
++EXPORT_SYMBOL_GPL(zx279131_sw_brg_ram_set);
++
++int zx279131_sw_brg_vlan_read(void __iomem *sw_base, u16 vid,
++			      struct zx279131_sw_vlan_entry *entry)
++{
++	if (!entry)
++		return -EINVAL;
++
++	return zx279131_sw_brg_ram_read(sw_base, vid & GENMASK(11, 0),
++					ZX279131_SW_BRG_VLAN_RAM_SELECTOR,
++					entry->word);
++}
++EXPORT_SYMBOL_GPL(zx279131_sw_brg_vlan_read);
++
++int zx279131_sw_brg_vlan_set(void __iomem *sw_base, u16 vid,
++			     const struct zx279131_sw_vlan_entry *entry)
++{
++	if (!entry)
++		return -EINVAL;
++
++	return zx279131_sw_brg_ram_set(sw_base, vid & GENMASK(11, 0),
++				       ZX279131_SW_BRG_VLAN_RAM_SELECTOR,
++				       entry->word);
++}
++EXPORT_SYMBOL_GPL(zx279131_sw_brg_vlan_set);
++
++int zx279131_sw_sqmg_ram_read(void __iomem *sw_base, u8 index, u8 selector,
++			      u32 data[3])
++{
++	if (index >= ZX279131_SW_SQMG_CFG_RAM_ENTRIES)
++		return -EINVAL;
++
++	return zx279131_sw_ram_read(sw_base + ZX279131_SW_SQMG_OFFSET, index,
++				    selector, data);
++}
++EXPORT_SYMBOL_GPL(zx279131_sw_sqmg_ram_read);
++
++int zx279131_sw_sqmg_ram_set(void __iomem *sw_base, u8 index, u8 selector,
++			     const u32 data[3])
++{
++	if (index >= ZX279131_SW_SQMG_CFG_RAM_ENTRIES)
++		return -EINVAL;
++
++	return zx279131_sw_ram_set(sw_base + ZX279131_SW_SQMG_OFFSET, index,
++				   selector, data);
++}
++EXPORT_SYMBOL_GPL(zx279131_sw_sqmg_ram_set);
++
++void zx279131_sw_spa_init(void __iomem *sw_base)
++{
++	void __iomem *spa = sw_base + ZX279131_SW_SPA_OFFSET;
++
++	/*
++	 * 原厂 switch_spa_init 只把 SPA+0x00/0x04/0x08 写成 0xffffffff；
++	 * 三个寄存器的位语义未核，按原值复现。
++	 */
++	writel(0xffffffff, spa + 0x00);
++	writel(0xffffffff, spa + 0x04);
++	writel(0xffffffff, spa + 0x08);
++}
++EXPORT_SYMBOL_GPL(zx279131_sw_spa_init);
++
++int zx279131_sw_port_isolate_apply(void __iomem *sw_base, unsigned int port,
++				   u32 clear_mask)
++{
++	void __iomem *reg;
++
++	if (port >= ZX279131_SW_PORT_NUM)
++		return -EINVAL;
++
++	reg = sw_base + zx279131_sw_port_isolate_offset(port);
++	writel(readl(reg) & ~clear_mask, reg);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279131_sw_port_isolate_apply);
++
++void zx279131_sw_brg_init(void __iomem *sw_base)
++{
++	static const struct zx279131_sw_reg_value values[] = {
++		{ 0x004, 0x002003ff },
++		{ 0x340, 0x155557ff },
++		{ 0x344, 0x00000018 },
++		{ 0x380, 0x00000319 },
++		{ 0x63c, 0xaaaaaaaa },
++		{ 0x1c0, 0x000003ff },
++		{ 0x1c4, 0x00055555 },
++		{ 0x188, 0x000ff654 },
++		{ 0x2c0, 0xffffffff },
++		{ 0x300, 0x00ffffff },
++		{ 0x304, 0x00000018 },
++		{ 0x050, 0xfffffffa },
++	};
++	void __iomem *brg = sw_base + ZX279131_SW_BRG_OFFSET;
++	unsigned int i;
++
++	/* 原厂 switch_brg_init 的普通寄存器写，顺序照反汇编保留。 */
++	for (i = 0; i < ARRAY_SIZE(values); i++)
++		writel(values[i].value, brg + values[i].offset);
++
++	/* 端口 8/9 的隔离位清零。 */
++	zx279131_sw_port_isolate_apply(sw_base, 8, 0x200);
++	zx279131_sw_port_isolate_apply(sw_base, 9, 0x100);
++	/* +0x14/+0x1c 属于 BRG RAM 窗口。 */
++	writel(0x01000000, brg + 0x014);
++	writel(0x00078001, brg + 0x01c);
++	/* +0x08 是普通 BRG 寄存器，不属于 VLAN RAM 窗口。 */
++	writel(0x00260000, brg + 0x008);
++}
++EXPORT_SYMBOL_GPL(zx279131_sw_brg_init);
++
++static int zx279131_sw_sqmg_cfg_write_all(void __iomem *sw_base, u8 selector,
++					  u32 value)
++{
++	u32 data[3] = { value, 0, 0 };
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < ZX279131_SW_SQMG_CFG_RAM_ENTRIES; i++) {
++		ret = zx279131_sw_sqmg_ram_set(sw_base, i, selector, data);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++int zx279131_sw_sqmg_init(void __iomem *sw_base)
++{
++	void __iomem *sqmg = sw_base + ZX279131_SW_SQMG_OFFSET;
++	int ret;
++
++	/*
++	 * 原厂 switch_sqmg_init 先以 selector 2 写 0..0x4f 为 0x80，再写
++	 * +0x40/+0x44，然后以 selector 0 重写同一批条目，最后写
++	 * +0x6c/+0x34/+0x38。selector 的语义未核，按原值复现。
++	 */
++	ret = zx279131_sw_sqmg_cfg_write_all(sw_base, 2, 0x80);
++	if (ret)
++		return ret;
++
++	writel(0x400, sqmg + 0x44);
++	writel(0x400, sqmg + 0x40);
++
++	ret = zx279131_sw_sqmg_cfg_write_all(sw_base, 0, 0x80);
++	if (ret)
++		return ret;
++
++	writel(0x800, sqmg + 0x6c);
++	writel(0x1, sqmg + 0x34);
++	writel(0x1, sqmg + 0x38);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279131_sw_sqmg_init);
++
++void zx279131_sw_sipc_init(void __iomem *sw_base)
++{
++	/* 原厂 switch_sipc_init 只写 SIPC+0 = 0x20000031。 */
++	writel(0x20000031, sw_base + ZX279131_SW_SIPC_OFFSET);
++}
++EXPORT_SYMBOL_GPL(zx279131_sw_sipc_init);
++
++void zx279131_sw_apply_global(void __iomem *sw_base, u32 int_reg_value)
++{
++	/*
++	 * 由集成者在 IRQ handler 注册后调用；本库不解除中断屏蔽。
++	 * int_reg_value 是写入 SW+0x4 的完整寄存器值，不是要解除的位掩码。
++	 * 原厂顺序：先写 SW+0x4，再写 SW+0x48=0。
++	 */
++	writel(int_reg_value, sw_base + ZX279131_SW_GLOBAL_INT_REG);
++	writel(0x0, sw_base + ZX279131_SW_GLOBAL_INT_CLEAR);
++}
++EXPORT_SYMBOL_GPL(zx279131_sw_apply_global);
++
++static void zx279131_sw_smac_mode_set(void __iomem *sw_base, unsigned int port,
++				      u32 mode)
++{
++	void __iomem *reg = sw_base + ZX279131_SW_SMAC_MODE_BASE +
++			    port * sizeof(u32);
++	u32 value = readl(reg);
++
++	value &= ZX279131_SW_SMAC_MODE_CLEAR;
++	value |= mode;
++	writel(value, reg);
++}
++
++static void zx279131_sw_smac_reset(void __iomem *sw_base, unsigned int port)
++{
++	void __iomem *reg = sw_base + ZX279131_SW_SMAC_RESET;
++	u32 value = readl(reg);
++	u32 bit = BIT(port);
++
++	writel(value & ~bit, reg);
++	usleep_range(200, 300);
++	writel(value | bit, reg);
++	usleep_range(100, 200);
++}
++
++int zx279131_sw_smac_init(void __iomem *sw_base, unsigned int port)
++{
++	void __iomem *block;
++	u32 value;
++	int ret;
++
++	if (port >= ZX279131_SW_SMAC_PORT_NUM)
++		return -EINVAL;
++
++	zx279131_sw_smac_mode_set(sw_base, port, ZX279131_SW_SMAC_MODE_INIT);
++	zx279131_sw_smac_reset(sw_base, port);
++
++	block = sw_base + zx279131_sw_smac_block_offset(port);
++	writel(ZX279131_SW_SMAC_CTRL_DEFAULT, block + 0x00);
++	writel(ZX279131_SW_SMAC_REG8_VALUE, block + 0x08);
++	writel(ZX279131_SW_SMAC_REGE0_VALUE, block + 0xe0);
++	writel(readl(block + 0xd00) | ZX279131_SW_SMAC_REGD00_ENABLE,
++	       block + 0xd00);
++	writel(readl(block + 0xd30) | ZX279131_SW_SMAC_REGD30_ENABLE,
++	       block + 0xd30);
++
++	/* smac_init(port, 0) 走 mode==0 分支：清 SW+0x283f0 的端口位。 */
++	value = readl(sw_base + ZX279131_SW_SOPC_HALF_MODE);
++	value &= ~BIT(port);
++	writel(value, sw_base + ZX279131_SW_SOPC_HALF_MODE);
++
++	ret = readl_poll_timeout(sw_base + ZX279131_SW_SMAC_READY_STATUS(port),
++				 value, value & BIT(0),
++				 ZX279131_SW_SMAC_READY_POLL_US,
++				 ZX279131_SW_SMAC_READY_TIMEOUT_US);
++	if (ret)
++		return ret;
++
++	writel(0x1, sw_base + ZX279131_SW_SMAC_READY_ACK(port));
++	writel(readl(block) | ZX279131_SW_SMAC_CTRL_ENABLE, block);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279131_sw_smac_init);
++
++int zx279131_sw_smac_init_all(void __iomem *sw_base)
++{
++	unsigned int port;
++	int first_error = 0;
++	int ret;
++
++	/*
++	 * 原厂 switch_smac_init 在循环前把 SOPC 半双工寄存器整体清零。
++	 * 循环后的 phy_process()、register_phy_int()、IDO 校准与定时器
++	 * 属于 GEPHY/中断域，不在本库。
++	 */
++	writel(0x0, sw_base + ZX279131_SW_SOPC_HALF_MODE);
++
++	for (port = 0; port < ZX279131_SW_SMAC_PORT_NUM; port++) {
++		ret = zx279131_sw_smac_init(sw_base, port);
++		if (ret && !first_error)
++			first_error = ret;
++	}
++
++	return first_error;
++}
++EXPORT_SYMBOL_GPL(zx279131_sw_smac_init_all);
++
++int zx279131_sw_port_to_svid_index(unsigned int port, unsigned int *index)
++{
++	if (!index)
++		return -EINVAL;
++
++	if (port <= 6) {
++		*index = port;
++		return 0;
++	}
++	if (port == 8) {
++		*index = 7;
++		return 0;
++	}
++	if (port == 9) {
++		*index = 8;
++		return 0;
++	}
++	if (port == 7)
++		return -ENODEV;
++
++	return -EINVAL;
++}
++EXPORT_SYMBOL_GPL(zx279131_sw_port_to_svid_index);
++
++int zx279131_sw_set_svid(void __iomem *sw_base, unsigned int index, u16 vid)
++{
++	void __iomem *reg;
++	u32 value;
++
++	if (index > 8)
++		return -EINVAL;
++	if (vid > ZX279131_SW_SPA_SVID_MASK)
++		return -EINVAL;
++
++	reg = sw_base + zx279131_sw_spa_svid_offset(index);
++	value = readl(reg);
++	value &= ~ZX279131_SW_SPA_SVID_MASK;
++	value |= (u32)vid;
++	writel(value, reg);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279131_sw_set_svid);
++
++int zx279131_sw_init_after_idm(void __iomem *sw_base)
++{
++	int ret;
++
++	/*
++	 * 原厂 tm_switch_init 顺序为 IDM -> SPA -> BRG -> SQMG -> SIPC ->
++	 * SADM -> SMAC。IDM 需要 DMA 描述符，故意留给集成者先做；
++	 * switch_sadm_init 在原厂是空函数（plat-reloc.dis:14286），无写。
++	 * 这里不调用 zx279131_sw_apply_global()：全局中断屏蔽要等集成者
++	 * 注册 IRQ handler 后由它显式解除。
++	 */
++	zx279131_sw_spa_init(sw_base);
++	zx279131_sw_brg_init(sw_base);
++
++	ret = zx279131_sw_sqmg_init(sw_base);
++	if (ret)
++		return ret;
++
++	zx279131_sw_sipc_init(sw_base);
++
++	return zx279131_sw_smac_init_all(sw_base);
++}
++EXPORT_SYMBOL_GPL(zx279131_sw_init_after_idm);
++
++MODULE_DESCRIPTION("ZTE ZX279131 switch sub-block initialization library");
++MODULE_LICENSE("GPL");
+--- /dev/null
++++ b/drivers/net/ethernet/zte/zx279131-sw.h
+@@ -0,0 +1,183 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * 中兴微 ZX279131 交换子块（SW）初始化库。
++ *
++ * 本文件只提供常量、纯计算/只读辅助与显式写寄存器的函数。
++ * 模块加载时不写任何寄存器，不注册 platform_driver 或 netdev。
++ *
++ * 调用任何 init/apply/set 函数之前，集成者必须先确认两件事：
++ *
++ * 1. CPU 口编号。原厂 tm_switch_init 不写 CPU 口，CPU 口由用户态 VLAN 配置
++ *    决定；本库不假定任何端口是 CPU 口。
++ *
++ * 2. VLAN/SVID 真值。原厂默认 VLAN 的 VID、每口 2 bit 模式与 SVID 由
++ *    tm.ko/switch.ko 用户态下发，plat 初始化没有写全，不能从复位值推定。
++ *    本库不默认启用任何端口或 VLAN 规则。
++ *
++ * sw_base 必须是 SW 窗口的 __iomem 基址，映射至少覆盖到 0x2c0008
++ * （SMAC 复位寄存器）；设备树里的 SW 窗口为 0x1000000。
++ *
++ * 所有 MMIO 函数要求调用方串行化：同一 SW 窗口不得并发调用。
++ * 函数可能睡眠（RAM 窗口与 SMAC 就绪轮询使用 usleep_range），
++ * 不得在 atomic 上下文调用。
++ *
++ * 导出函数的命名约定：改变配置/状态的写函数带 init/apply/set；
++ * 读事务函数带 read；私有 static 辅助不受此约定限制。
++ * zx279131_sw_brg_vlan_read()/zx279131_sw_sqmg_ram_read() 为完成读
++ * 事务会写 RAM 窗口命令寄存器，但不修改表内容。
++ */
++#ifndef _ZX279131_SW_H
++#define _ZX279131_SW_H
++
++#include <linux/bits.h>
++#include <linux/io.h>
++#include <linux/types.h>
++
++/*
++ * SW 子块偏移，相对 SW 基址。取值来自 docs/01-OPENWRT-PORT-ANALYSIS.md
++ * §1.8 与 plat-reloc.dis 的 tm_switch_init/switch_*_init。
++ */
++#define ZX279131_SW_IDM_OFFSET		0x08000
++#define ZX279131_SW_SIPC_OFFSET		0x0c000
++#define ZX279131_SW_SPA_OFFSET		0x14000
++#define ZX279131_SW_SADM_OFFSET		0x18000
++#define ZX279131_SW_BRG_OFFSET		0x1c000
++#define ZX279131_SW_SQMG_OFFSET		0x20000
++#define ZX279131_SW_SSCH_OFFSET		0x24000
++
++/* SMAC0..3 的块偏移；端口 n 的寄存器块在 SMAC0 + n * 0x40000。 */
++#define ZX279131_SW_SMAC0_OFFSET	0x40000
++#define ZX279131_SW_SMAC1_OFFSET	0x80000
++#define ZX279131_SW_SMAC2_OFFSET	0xc0000
++#define ZX279131_SW_SMAC3_OFFSET	0x100000
++#define ZX279131_SW_SMAC_STRIDE		0x40000
++#define ZX279131_SW_SMAC_PORT_NUM	4
++
++/* SW 侧端口数：原厂 switch_port_isolate/switch_add_port_to_vlan 接受 0..9。 */
++#define ZX279131_SW_PORT_NUM		10
++
++/* 端口隔离寄存器：SW + 0x1c3c0 + port * 4。 */
++#define ZX279131_SW_PORT_ISOLATE_OFFSET	0x1c3c0
++
++/* SPA SVID 寄存器：SW + 0x140d0 + index * 4，SVID 在低 12 位。 */
++#define ZX279131_SW_SPA_SVID_OFFSET	0x140d0
++#define ZX279131_SW_SPA_SVID_MASK	GENMASK(11, 0)
++
++/* BRG/SQMG 共用的间接 RAM 窗口。 */
++#define ZX279131_SW_RAM_CMD		0x14
++#define ZX279131_SW_RAM_STATUS		0x18
++#define ZX279131_SW_RAM_DATA0		0x1c
++#define ZX279131_SW_RAM_DATA1		0x20
++#define ZX279131_SW_RAM_DATA2		0x24
++#define ZX279131_SW_RAM_READ		BIT(27)
++#define ZX279131_SW_RAM_SELECTOR_SHIFT	22
++#define ZX279131_SW_RAM_SELECTOR_MASK	GENMASK(4, 0)
++#define ZX279131_SW_RAM_INDEX_MASK	GENMASK(21, 0)
++#define ZX279131_SW_RAM_STATUS_READY	BIT(0)
++
++/* BRG VLAN 表用 selector 8 访问；每口 2 bit 模式，bit 0 为条目有效位。 */
++#define ZX279131_SW_BRG_VLAN_RAM_SELECTOR	8
++#define ZX279131_SW_VLAN_PORT_MODE_MASK		GENMASK(1, 0)
++#define ZX279131_SW_VLAN_VALID			BIT(0)
++
++/* SQMG 配置 RAM 的已验证条目数：原厂 loop 为 0..0x4f。 */
++#define ZX279131_SW_SQMG_CFG_RAM_ENTRIES	0x50
++
++struct zx279131_sw_vlan_entry {
++	u32 word[3];
++};
++
++static inline u32 zx279131_sw_smac_block_offset(unsigned int port)
++{
++	return ZX279131_SW_SMAC0_OFFSET + port * ZX279131_SW_SMAC_STRIDE;
++}
++
++static inline u32 zx279131_sw_port_isolate_offset(unsigned int port)
++{
++	return ZX279131_SW_PORT_ISOLATE_OFFSET + port * sizeof(u32);
++}
++
++static inline u32 zx279131_sw_spa_svid_offset(unsigned int index)
++{
++	return ZX279131_SW_SPA_SVID_OFFSET + index * sizeof(u32);
++}
++
++static inline void
++zx279131_sw_vlan_entry_init(struct zx279131_sw_vlan_entry *entry)
++{
++	entry->word[0] = 0;
++	entry->word[1] = 0;
++	entry->word[2] = 0;
++}
++
++static inline u32
++zx279131_sw_vlan_port_mode_get(const struct zx279131_sw_vlan_entry *entry,
++			       unsigned int port)
++{
++	u32 shift;
++
++	if (port >= ZX279131_SW_PORT_NUM)
++		return 0;
++
++	shift = 1 + port * 2;
++
++	return (entry->word[0] >> shift) & ZX279131_SW_VLAN_PORT_MODE_MASK;
++}
++
++static inline void
++zx279131_sw_vlan_port_mode_set(struct zx279131_sw_vlan_entry *entry,
++			       unsigned int port, u32 mode)
++{
++	u32 shift;
++
++	if (port >= ZX279131_SW_PORT_NUM)
++		return;
++
++	shift = 1 + port * 2;
++	entry->word[0] &= ~(ZX279131_SW_VLAN_PORT_MODE_MASK << shift);
++	entry->word[0] |= (mode & ZX279131_SW_VLAN_PORT_MODE_MASK) << shift;
++	entry->word[0] |= ZX279131_SW_VLAN_VALID;
++}
++
++int zx279131_sw_brg_ram_read(void __iomem *sw_base, u16 index, u8 selector,
++			     u32 data[3]);
++int zx279131_sw_brg_ram_set(void __iomem *sw_base, u16 index, u8 selector,
++			    const u32 data[3]);
++int zx279131_sw_brg_vlan_read(void __iomem *sw_base, u16 vid,
++			      struct zx279131_sw_vlan_entry *entry);
++int zx279131_sw_brg_vlan_set(void __iomem *sw_base, u16 vid,
++			     const struct zx279131_sw_vlan_entry *entry);
++int zx279131_sw_sqmg_ram_read(void __iomem *sw_base, u8 index, u8 selector,
++			      u32 data[3]);
++int zx279131_sw_sqmg_ram_set(void __iomem *sw_base, u8 index, u8 selector,
++			     const u32 data[3]);
++
++void zx279131_sw_spa_init(void __iomem *sw_base);
++void zx279131_sw_brg_init(void __iomem *sw_base);
++int zx279131_sw_sqmg_init(void __iomem *sw_base);
++void zx279131_sw_sipc_init(void __iomem *sw_base);
++
++int zx279131_sw_smac_init(void __iomem *sw_base, unsigned int port);
++int zx279131_sw_smac_init_all(void __iomem *sw_base);
++
++/*
++ * 原厂 SPA SVID 寄存器按 SVID index 排列，不是按端口号：
++ * port 0..6 -> index 同值，port 8 -> 7，port 9 -> 8；
++ * port 7 原厂不写 SVID，返回 -ENODEV。
++ */
++int zx279131_sw_port_to_svid_index(unsigned int port, unsigned int *index);
++int zx279131_sw_set_svid(void __iomem *sw_base, unsigned int index, u16 vid);
++
++/*
++ * 由集成者在 IRQ handler 注册后调用；本库不解除中断屏蔽。
++ * int_reg_value 是写入 SW+0x4 的完整寄存器值，不是要解除的位掩码。
++ * 原厂顺序：先写 SW+0x4，再写 SW+0x48=0。
++ */
++void zx279131_sw_apply_global(void __iomem *sw_base, u32 int_reg_value);
++
++int zx279131_sw_port_isolate_apply(void __iomem *sw_base, unsigned int port,
++				   u32 clear_mask);
++
++int zx279131_sw_init_after_idm(void __iomem *sw_base);
++
++#endif /* _ZX279131_SW_H */
