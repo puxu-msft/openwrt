@@ -1,0 +1,112 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] mtd: spinand: skyhigh: S35ML02G300 的 OTP 布局与只读 OTP 方法
+
+给 S35ML02G300 加 OTP 区的布局与只读方法，配合补丁 445 的 spinand.strict_otp_read=1：
+
+- 出厂区 2 页，行地址 0x180（unique ID，数据手册 002-19205 Rev. T 第 3.9 节）与 0x181（参数页，第 3.12 节，开头是 ONFI 签名 4Fh 4Eh 46h 49h）；用户区 62 页，Block 6 的第 2 至 63 页，行地址 0x182 至 0x1BF（第 3.10、3.10.1、3.10.2 节）。第 3.10.1、3.10.2 节把行地址范围写成 0x182h-0x19Fh，只有 30 页，与同节的 62 页矛盾，这里按 62 页；上机时逐页读用户区、与原厂归档里主阵列 Block 6 的对应页比对，判别是否读到了主阵列。
+- 一页 OTP 是 2048 字节数据加 128 字节 OOB，出厂区 4352 字节、用户区 134912 字节。
+- info：每个区报一条；出厂区 locked=1；用户区的锁定状态要经锁定用的配置（Config[2:0]=110b）才看得到，手册没给只读的查法，报 locked=0，表示未查、不表示可写。
+- read：都走 spinand_strict_otp_read()；不提供写、锁、擦。
+- 标志 SPINAND_STRICT_OTP_READ 只加给 S35ML02G300：同族其余型号没有本机证据。
+
+类别：长远可用方案（新增能力）。边界：用户区页数按手册的 62 页，手册内部矛盾待上机判别；用户区锁定状态不报。根因归属：不适用。适用范围：器件层（S35ML02G300）。验证层级：主机侧内核编译，未上机。
+
+--- a/drivers/mtd/nand/spi/skyhigh.c
++++ b/drivers/mtd/nand/spi/skyhigh.c
+@@ -16,6 +16,14 @@
+ #define SKYHIGH_STATUS_ECC_UNCOR_ERROR		(3 << 4)
+ #define SKYHIGH_CONFIG_PROTECT_EN		BIT(1)
+ 
++/*
++ * OTP 区按数据手册 002-19205 Rev. T：B0h 写 0x50 后用 PAGE READ（13h）按行地址读，0x180 是 unique ID 页（3.9 节）、0x181 是参数页（3.12 节，开头是 ONFI 签名 4Fh 4Eh 46h 49h），用户 OTP 是 Block 6 的第 2 至 63 页、共 62 页（3.10、3.10.1、3.10.2 节），即行地址 0x182 至 0x1BF；3.10.1 与 3.10.2 节把行地址范围写成 0x182h-0x19Fh，只有 30 页，与同节的 62 页矛盾，这里按 62 页。
++ */
++#define SKYHIGH_FACT_OTP_START_PAGE		0x180
++#define SKYHIGH_FACT_OTP_PAGES			2
++#define SKYHIGH_USER_OTP_START_PAGE		0x182
++#define SKYHIGH_USER_OTP_PAGES			62
++
+ static int skyhigh_spinand_check_read_only(struct spinand_device *spinand);
+ 
+ static SPINAND_OP_VARIANTS(read_cache_variants,
+@@ -82,6 +90,62 @@
+ 	return -EINVAL;
+ }
+ 
++/*
++ * 一个区域报一条。出厂区 unique ID 与参数页是出厂写定的，报 locked=1；用户区的锁定状态要经锁定用的配置（Config[2:0]=110b）才看得到，数据手册没给只读的查法，这里不去查，报 locked=0，表示“未查”，不表示可写：本驱动不提供 OTP 的写、锁、擦。
++ */
++static int skyhigh_spinand_otp_info(struct spinand_device *spinand, size_t len,
++				    struct otp_info *buf, size_t *retlen,
++				    bool is_fact)
++{
++	if (len < sizeof(*buf))
++		return -EINVAL;
++
++	buf->start = 0;
++	buf->length = is_fact ? spinand_fact_otp_size(spinand) :
++				spinand_user_otp_size(spinand);
++	buf->locked = is_fact;
++	*retlen = sizeof(*buf);
++	return 0;
++}
++
++static int skyhigh_spinand_fact_otp_info(struct spinand_device *spinand,
++					 size_t len, struct otp_info *buf,
++					 size_t *retlen)
++{
++	return skyhigh_spinand_otp_info(spinand, len, buf, retlen, true);
++}
++
++static int skyhigh_spinand_user_otp_info(struct spinand_device *spinand,
++					 size_t len, struct otp_info *buf,
++					 size_t *retlen)
++{
++	return skyhigh_spinand_otp_info(spinand, len, buf, retlen, false);
++}
++
++static int skyhigh_spinand_fact_otp_read(struct spinand_device *spinand,
++					 loff_t from, size_t len,
++					 size_t *retlen, u8 *buf)
++{
++	return spinand_strict_otp_read(spinand, from, len, retlen, buf, true);
++}
++
++static int skyhigh_spinand_user_otp_read(struct spinand_device *spinand,
++					 loff_t from, size_t len,
++					 size_t *retlen, u8 *buf)
++{
++	return spinand_strict_otp_read(spinand, from, len, retlen, buf, false);
++}
++
++static const struct spinand_fact_otp_ops skyhigh_spinand_fact_otp_ops = {
++	.info = skyhigh_spinand_fact_otp_info,
++	.read = skyhigh_spinand_fact_otp_read,
++};
++
++static const struct spinand_user_otp_ops skyhigh_spinand_user_otp_ops = {
++	.info = skyhigh_spinand_user_otp_info,
++	.read = skyhigh_spinand_user_otp_read,
++};
++
+ static const struct spinand_info skyhigh_spinand_table[] = {
+ 	SPINAND_INFO("S35ML01G301",
+ 		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0x15),
+@@ -110,10 +174,16 @@
+ 		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
+ 					      &write_cache_variants,
+ 					      &update_cache_variants),
+-		     SPINAND_NO_RAW_ACCESS,
++		     SPINAND_NO_RAW_ACCESS | SPINAND_STRICT_OTP_READ,
+ 		     SPINAND_ECCINFO(&skyhigh_spinand_ooblayout,
+ 				     skyhigh_spinand_ecc_get_status),
+-		     SPINAND_CHECK_READ_ONLY(skyhigh_spinand_check_read_only)),
++		     SPINAND_CHECK_READ_ONLY(skyhigh_spinand_check_read_only),
++		     SPINAND_FACT_OTP_INFO(SKYHIGH_FACT_OTP_PAGES,
++					   SKYHIGH_FACT_OTP_START_PAGE,
++					   &skyhigh_spinand_fact_otp_ops),
++		     SPINAND_USER_OTP_INFO(SKYHIGH_USER_OTP_PAGES,
++					   SKYHIGH_USER_OTP_START_PAGE,
++					   &skyhigh_spinand_user_otp_ops)),
+ 	SPINAND_INFO("S35ML04G300",
+ 		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0x35),
+ 		     NAND_MEMORG(1, 2048, 128, 64, 4096, 80, 2, 1, 1),
