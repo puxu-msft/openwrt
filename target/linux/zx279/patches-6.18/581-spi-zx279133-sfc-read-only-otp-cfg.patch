@@ -1,0 +1,135 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] spi: zx279133-sfc: 只读时另放行 SET FEATURE 把 B0h 写成 0x10 或 0x50
+
+控制器的 zte,read-only（补丁 440）原本拒一切带数据输出段的指令。补丁 445 读 OTP 区要在配置寄存器 B0h 的 0x10（平时）与 0x50（OTP 访问）之间切换，这里只放行这一种：SET FEATURE（1Fh），命令、地址、数据各段单线，地址恰好一个字节且为 B0h，没有 dummy，数据恰好一个字节且为 0x10 或 0x50（zx_sfc_read_only_set_feature()）。A0h 块保护、C0h 状态、关 ECC、Config[2:0] 的锁 OTP 与 PBP 锁定这些写入照旧在送上总线之前被拒，WRITE ENABLE、PROGRAM LOAD/EXECUTE、BLOCK ERASE 不变。
+
+zx_sfc_exec_op() 先把整个 op 拷成栈上的副本，核对与执行都只用这份；数据字节只读一次，存进栈上的变量，副本的数据段指向它，核对之后上层再改 op 或缓冲区也送不出别的值；控制器走 PIO，不涉及 DMA。debugfs 的 zx279133-sfc/opcodes 另按值计放行的 B0h 写入（set-feature-b0 0x10 与 0x50 两行），与按操作码的计数同处、在真正启动控制器时加一，1Fh 照旧计进按操作码的计数。
+
+放行不看 spinand.strict_otp_read：控制器不知道上层的内核参数；两个值只决定页读读主阵列还是 OTP 区，都不改芯片上存的数据。check-images.py 要求的两条只读标记串保持不变。
+
+类别：长远可用方案（新增能力）。边界：只要节点带 zte,read-only，这两个值的 B0h 写入就放行，不随内核参数关；要更严时可另加设备树属性。根因归属：不适用。适用范围：控制器驱动（ZX279133 与 ZX279131 共用这道闸门）。验证层级：主机侧内核编译（W=1，CONFIG_WERROR），未上机。
+
+--- a/Documentation/devicetree/bindings/spi/zte,zx279133-sfc.yaml
++++ b/Documentation/devicetree/bindings/spi/zte,zx279133-sfc.yaml
+@@ -79,7 +79,7 @@
+ 
+   zte,read-only:
+     type: boolean
+-    description: 只发读 SPI-NAND 的指令（READ ID、GET FEATURE、PAGE READ、各种 READ FROM CACHE 与 RESET），从不带数据输出段；其余操作一律返回 -EROFS。与 spi-nand 子节点的 read-only 属性配合使用。
++    description: 只发读 SPI-NAND 的指令（READ ID、GET FEATURE、PAGE READ、各种 READ FROM CACHE 与 RESET）；带数据输出段的只放行 SET FEATURE 把配置寄存器 B0h 写成 0x10 或 0x50（读 OTP 区时切换用）；其余操作一律返回 -EROFS。与 spi-nand 子节点的 read-only 属性配合使用。
+ 
+ required:
+   - compatible
+--- a/drivers/spi/spi-zx279133-sfc.c
++++ b/drivers/spi/spi-zx279133-sfc.c
+@@ -5,7 +5,7 @@
+  * 驱动取自 cnjn 的 SR1010 主线树（linux-mainline-zte-zxslc-sr1010 的 drivers/spi/spi-zx279133-sfc.c，与 coolsnowwolf/lede target/linux/zte/patches-7.3/180-spi-zx279133-sfc.patch 同文），改了两处：
+  *
+  * - SPI 时钟保持固件设好的样子，不调 clk_set_rate()：LSP 的 SPIFC 时钟寄存器里分频位在哪还没定（时钟驱动按 bit6 起，ZXHN F7615MV3 原厂设备树写的是 bit11 起），写错位会改到别的位；不写就沿用原厂内核或 U-Boot 留下的、原厂自己读闪存用的频率。
+- * - 带 zte,read-only 属性时，控制器是 SPI-NAND 严格只读的最后一道：只放行读的指令（zx_sfc_read_only_opcode()），从不带数据输出段，所以不论上层要什么，WRITE ENABLE、PROGRAM LOAD/EXECUTE、BLOCK ERASE、SET FEATURE 都到不了芯片。驱动交给控制器启动的每条指令按操作码计数、被拒的另计，debugfs 的 zx279133-sfc/opcodes 可读：这是驱动侧的记录（驱动放行过什么），不是总线上的实测。
++ * - 带 zte,read-only 属性时，控制器是 SPI-NAND 严格只读的最后一道：只放行读的指令（zx_sfc_read_only_opcode()），带数据输出段的指令只放行一种——SET FEATURE 把配置寄存器 B0h 写成 0x10 或 0x50（zx_sfc_read_only_set_feature()，读 OTP 区时在两者之间切换），所以不论上层要什么，WRITE ENABLE、PROGRAM LOAD/EXECUTE、BLOCK ERASE、写块保护寄存器、关 ECC、锁 OTP 都到不了芯片。驱动交给控制器启动的每条指令按操作码计数、被拒的另计，B0h 的两种写入按值另计，debugfs 的 zx279133-sfc/opcodes 可读：这是驱动侧的记录（驱动放行过什么），不是总线上的实测。
+  *
+  * ZX279131（zte,zx279131-sfc）的控制器寄存器与 ZX279133 相同，按 compatible 的 zx_sfc_soc_data 照它的原厂 4.1.25 内核另做两处：时钟、复位与片选沿用引导程序留下的状态；每条指令照原厂的命令序列走（zx_sfc_exec_vendor_polled()：不用中断、轮询 STATUS 的 bit0 等结束，TRIGGER、CTRL、CFG 读改写，FIFO 逐字收发）。只读与指令计数两种 SoC 一样。
+  */
+@@ -101,6 +101,8 @@
+ 	/* 交给控制器启动的与被拒的指令计数，受 @lock 保护 */
+ 	u64 issued[256];
+ 	u64 refused;
++	/* 只读时放行、交给控制器启动了的 B0h 写入（与 @issued 同处计数），[0] 是 0x10、[1] 是 0x50，受 @lock 保护 */
++	u64 cfg_writes[2];
+ 	struct dentry *debugfs;
+ };
+ 
+@@ -126,6 +128,28 @@
+ 	}
+ }
+ 
++#define ZX_SFC_SET_FEATURE		0x1f
++#define ZX_SFC_FEATURE_CFG		0xb0
++#define ZX_SFC_CFG_NORMAL		0x10
++#define ZX_SFC_CFG_OTP			0x50
++
++/*
++ * 只读时唯一放行的带数据输出段的指令：SET FEATURE（1Fh）写配置寄存器 B0h，值只能是 0x10（OTP 访问关、片上 ECC 开，平时的状态）或 0x50（另开 OTP 访问，读出厂与用户 OTP 区用，见 spinand 的 spinand.strict_otp_read）。命令、地址、数据各段都是单线，地址恰好一个字节、没有 dummy、数据恰好一个字节；别的寄存器（A0h 块保护、C0h 状态）、别的值（关 ECC、Config[2:0] 的锁 OTP 与 PBP 锁定）一概不放。数据字节只读一次，存进 @value，送上总线的是这份副本，核对之后上层再改缓冲区也送不出别的值；@op 是 zx_sfc_exec_op() 先拷出的副本，核对的各段与送上总线的是同一份。
++ */
++static bool zx_sfc_read_only_set_feature(const struct spi_mem_op *op,
++					 u8 *value)
++{
++	if (op->cmd.opcode != ZX_SFC_SET_FEATURE || op->cmd.buswidth != 1 ||
++	    op->addr.nbytes != 1 || op->addr.buswidth != 1 ||
++	    op->addr.val != ZX_SFC_FEATURE_CFG || op->dummy.nbytes ||
++	    op->data.dir != SPI_MEM_DATA_OUT || op->data.nbytes != 1 ||
++	    op->data.buswidth != 1)
++		return false;
++
++	*value = READ_ONCE(*(const u8 *)op->data.buf.out);
++	return *value == ZX_SFC_CFG_NORMAL || *value == ZX_SFC_CFG_OTP;
++}
++
+ static inline u32 zx_sfc_read(struct zx279133_sfc *sfc, unsigned int reg)
+ {
+ 	return readl(sfc->base + reg);
+@@ -462,12 +486,17 @@
+ 					 ZX_SFC_DONE_TIMEOUT_MS * USEC_PER_MSEC);
+ }
+ 
+-static int zx_sfc_exec_op(struct spi_mem *mem, const struct spi_mem_op *op)
++static int zx_sfc_exec_op(struct spi_mem *mem, const struct spi_mem_op *orig)
+ {
+ 	struct zx279133_sfc *sfc = spi_controller_get_devdata(mem->spi->controller);
++	/* 核对与执行都只用这份副本：送上总线的各段就是核对过的那些 */
++	struct spi_mem_op checked = *orig;
++	const struct spi_mem_op *op = &checked;
+ 	u32 format = 0;
+ 	u32 mode = 0;
+ 	unsigned int data_len = op->data.nbytes;
++	bool cfg_write = false;
++	u8 cfg_value;
+ 	int stop_ret;
+ 	int ret;
+ 
+@@ -475,9 +504,13 @@
+ 		return -EOPNOTSUPP;
+ 
+ 	mutex_lock(&sfc->lock);
+-	if (sfc->read_only &&
+-	    (!zx_sfc_read_only_opcode(op->cmd.opcode) ||
+-	     op->data.dir == SPI_MEM_DATA_OUT)) {
++	if (sfc->read_only && zx_sfc_read_only_set_feature(op, &cfg_value)) {
++		/* 数据段指向核对过的那个字节 */
++		checked.data.buf.out = &cfg_value;
++		cfg_write = true;
++	} else if (sfc->read_only &&
++		   (!zx_sfc_read_only_opcode(op->cmd.opcode) ||
++		    op->data.dir == SPI_MEM_DATA_OUT)) {
+ 		sfc->refused++;
+ 		dev_err_ratelimited(sfc->dev,
+ 				    "read-only: refused opcode 0x%02x\n",
+@@ -491,6 +524,8 @@
+ 			goto out_unlock;
+ 		zx_sfc_op_regs(op, &mode, &format);
+ 		sfc->issued[op->cmd.opcode]++;
++		if (cfg_write)
++			sfc->cfg_writes[cfg_value == ZX_SFC_CFG_OTP]++;
+ 		ret = zx_sfc_exec_vendor_polled(sfc, op, mode, format);
+ 		goto out_unlock;
+ 	}
+@@ -511,6 +546,8 @@
+ 	reinit_completion(&sfc->done);
+ 	sfc->irq_status = 0;
+ 	sfc->issued[op->cmd.opcode]++;
++	if (cfg_write)
++		sfc->cfg_writes[cfg_value == ZX_SFC_CFG_OTP]++;
+ 	zx_sfc_write(sfc, ZX_SFC_TRIGGER, 1);
+ 	zx_sfc_write(sfc, ZX_SFC_COMMAND, op->cmd.opcode);
+ 	zx_sfc_write(sfc, ZX_SFC_CFG, ZX_SFC_CFG_DEFAULT);
+@@ -563,6 +600,9 @@
+ 	mutex_lock(&sfc->lock);
+ 	seq_printf(s, "read-only %d\nrefused %llu\n", sfc->read_only,
+ 		   sfc->refused);
++	seq_printf(s, "set-feature-b0 0x%02x %llu\nset-feature-b0 0x%02x %llu\n",
++		   ZX_SFC_CFG_NORMAL, sfc->cfg_writes[0],
++		   ZX_SFC_CFG_OTP, sfc->cfg_writes[1]);
+ 	for (i = 0; i < ARRAY_SIZE(sfc->issued); i++)
+ 		if (sfc->issued[i])
+ 			seq_printf(s, "0x%02x %llu\n", i, sfc->issued[i]);

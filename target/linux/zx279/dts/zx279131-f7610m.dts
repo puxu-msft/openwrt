@@ -139,7 +139,7 @@
 
 /*
  * SPI NAND 严格只读。整片 NAND 是本机唯一的启动入口（u-boot、bootrom 与 parameter tags 一类是启动相关存储，刷写红线），写坏只能上编程器，所以“不写”在内核里分三层强制，不靠上层自觉：
- *   - 控制器 zte,read-only（补丁 440）：只放行读指令（9Fh、0Fh、13h、各种 READ FROM CACHE、FFh），任何带数据输出段的操作、写使能、编程、擦除、SET FEATURE 都在送上总线之前被拒；放行与被拒的按操作码计数（debugfs zx279133-sfc/opcodes，驱动侧记录）；
+ *   - 控制器 zte,read-only（补丁 440、581）：只放行读指令（9Fh、0Fh、13h、各种 READ FROM CACHE、FFh），带数据输出段的只放行 SET FEATURE 把配置寄存器 B0h 写成 0x10 或 0x50（补丁 445 读 OTP 区时切换，只对带 SPINAND_STRICT_OTP_READ 标志的芯片且内核参数 spinand.strict_otp_read=1 时才发；本机的 HYF2GQ4UAACAE 不带这个标志，不会发），写使能、编程、擦除、别的 SET FEATURE 都在送上总线之前被拒；放行与被拒的按操作码计数，B0h 的两种写入按值另计（debugfs zx279133-sfc/opcodes，驱动侧记录）；
  *   - 闪存 read-only（补丁 441，芯片的钩子在补丁 590）：spinand 核心的写特性寄存器、写使能、写页、擦块入口一律 -EROFS，MTD 主设备不可写，只登记下面的分区、不登记整片主设备；探测时芯片须 OTP 关、ECC 开、不忙、写使能锁存位为 0，不满足就不起（原厂内核交接时留下的是 B0h = 0x18，补丁 590 的说明）；
  *   - 每个分区 read-only：MTD 核心的写、擦、标坏块、panic 写都先查 MTD_WRITEABLE。
  * 内核配置另把 mtdblock、JFFS2、按名字把分区当根设备与 rootfs 拆分都关了（target 的 config-6.18），UBI 也不开，没有能把这些分区挂成可写文件系统的路径；原厂有个分区就叫 rootfs，不关拆分的话 OpenWrt 内核会去拆它。
