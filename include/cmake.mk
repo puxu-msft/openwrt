@@ -90,9 +90,11 @@ else
   CMAKE_OPTIONS += -DCMAKE_GENERATOR="Unix Makefiles"
 endif
 
+# 目标与主机的 configure 都先删掉 CMakeCache.txt、从空缓存开始（Buildroot 的 pkg-cmake.mk 同样做法）：缓存里记的编译器与这次命令行给的对不上时（树换了位置；开 ccache 时 CMAKE_C_COMPILER 是裸名，按 PATH 解析到新位置），CMake 自己删缓存重跑，重跑时丢掉命令行上的 -D（CMAKE_FIND_ROOT_PATH 等），交叉构建随之找到 staging_dir/host 里主机的库与头文件；缓存还会留住失败过的探测结果（check_function_exists 判否后不再重查）。只在 configure 戳记失效时跑，代价是每次重新探测一遍
 define Build/Configure/Default
 	mkdir -p $(CMAKE_BINARY_DIR)
 	(cd $(CMAKE_BINARY_DIR); \
+		rm -f CMakeCache.txt; \
 		CFLAGS="$(TARGET_CFLAGS) $(EXTRA_CFLAGS) $(TARGET_CPPFLAGS) $(EXTRA_CPPFLAGS)" \
 		CXXFLAGS="$(TARGET_CXXFLAGS) $(EXTRA_CXXFLAGS) $(TARGET_CPPFLAGS) $(EXTRA_CPPFLAGS)" \
 		LDFLAGS="$(TARGET_LDFLAGS) $(EXTRA_LDFLAGS)" \
@@ -153,6 +155,7 @@ Build/InstallDev = $(if $(CMAKE_INSTALL),$(Build/InstallDev/cmake))
 define Host/Configure/Default
 	mkdir -p "$(HOST_CMAKE_BINARY_DIR)"
 	(cd $(HOST_CMAKE_BINARY_DIR); \
+		rm -f CMakeCache.txt; \
 		CFLAGS="$(HOST_CFLAGS)" \
 		CXXFLAGS="$(HOST_CFLAGS)" \
 		LDFLAGS="$(HOST_LDFLAGS)" \
