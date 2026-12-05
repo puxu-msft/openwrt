@@ -1,0 +1,784 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] spi: zx279133-sfc: 不只读时按区间放行编程与擦除（写入门）
+
+F7615MV3 要把我们的 OpenWrt 装进板载 SPI-NAND（zte-f7615mv3 的 docs/12）：板级设备树缺省仍带 zte,read-only（440、581 的控制器只读）；板载一级与安装用的那一次测试启动由 U-Boot 去掉它，这时控制器不能退回“不设限”，要按区间放行。这里加写入门，判定在新文件 spi-zx279133-sfc-gate.h（纯函数，驱动与主机侧测试共用）：
+
+- 门由三项属性打开：zte,writable-geometry = <页字节数 每块页数 块数>、zte,writable-ranges（可写区间）、zte,redline-ranges（拒写清单，至少一段），区间都是 <字节偏移 字节数>、按块对齐、在芯片之内、最多 8 段，可写区间不能与拒写清单相交。属性写错时控制器退回 zte,read-only 的行为并说明原因（宁可不能写）。三项都没有时与上游驱动一样不设限。
+- 门打开时只放行：读指令（同 440，不许带数据输出段）；写使能 06h、写禁止 04h；往芯片缓存装数 02h/32h/84h/34h（只到页缓存，不落阵列）；SET FEATURE 只放行 B0h 写 0x10 或 0x50，数据字节只读一次、送上总线的是核对过的副本（同 581）；A0h（块保护）一律拒：按区间写的 spinand 不写它，放行等于给芯片的块保护留一个能在内核里解开的口子；编程执行 10h 与块擦除 D8h 要求单线命令、单线 3 字节行地址（没有 24 位之外的高位）、无 dummy、无数据段；块号越过芯片（几何的块数）就拒，因为芯片可能忽略高位、落到别的块；行地址换成所在整块的字节区间后：与拒写清单有交集就拒，不完整落在一段可写区间里就拒，B0h 不是已知的平时状态（Config[2:0] 即 bit7、bit6、bit1 有一位置 1——OTP 区、锁 OTP、锁 PBP——或者还不知道）就拒，因为 OTP 模式下的编程执行写的是 OTP 区。别的指令一律拒。被拒返回 -EROFS。
+- B0h 的状态由驱动跟踪：经本控制器写入的值、以规范形式（单线、一字节地址、无 dummy、一字节数据）GET FEATURE 读回的值；RESET 之后、写读 B0h 出错之后、以别的形式读 B0h 之后记为未知；探测前未知，spinand 探测时读一次 B0h 就知道了。门配好而带 zte,read-only 时也跟踪，只用来回答查询。
+- 计数与查询：debugfs 的 zx279133-sfc/gate 列出门的配置、此刻的 B0h、按可写区间计的放行擦写、按拒写清单分段计的被拒擦写、按原因计的被拒指令；zx279133-sfc/query 写进“操作码 行地址”（十六进制，只收 10 与 d8），读出这条指令此刻会怎样判——只算不发，上机核对门时不往被保护的块发任何写；带 zte,read-only 时照样按设备树里的门判、注明此刻只读。opcodes 文件的格式不变，被拒的总数照旧计进它的 refused。
+- 带 zte,read-only 时（F7615MV3 的缺省与 F7610M）放行与拒绝和本补丁之前逐条相同：只读的两个分支在前、没动。
+
+类别：长远可用方案。动机已确定（板载 NAND 是 F7615MV3 唯一的启动入口，可写之后要按区间限住写，docs/12 §5.1）。边界：只按行地址判，芯片内部没有块映射时才等价于物理位置（SkyHigh S35ML02G300 没有）；芯片大小与页、块的几何取自设备树，几何写错时判定随之错（check-images.py 写死核对）；芯片忙时忽略 SET FEATURE B0h（数据手册表 9 注 2）会让跟踪的 B0h 落后于芯片，按区间写时没有谁切换 B0h，碰不到；绕过 SPI-MEM 直接写控制器寄存器不在防护范围。根因归属：不适用（新增能力）。适用范围：控制器驱动（中兴微 ZX279133 与 ZX279131 共用；区间来自板级设备树）。验证层级：主机侧测试（zte-f7615mv3 的 tools/openwrt/sfc-gate-hosttest.sh，ASan/UBSan：终态与试装段两套区间的上下界两侧、NAND 一级两端、片外与 24 位之外的行地址、地址形式与线宽、每个 SET FEATURE 取值、B0h 的 256 个值与未知、规范与非规范形式读 B0h 的跟踪、属性自洽检查；独立评审没有 P0–P2，P3 已按评审改）、内核编译（W=1，CONFIG_WERROR）；上机见 zte-f7615mv3 的 docs/12 §6.2 S1。
+
+--- a/Documentation/devicetree/bindings/spi/zte,zx279133-sfc.yaml
++++ b/Documentation/devicetree/bindings/spi/zte,zx279133-sfc.yaml
+@@ -79,7 +79,37 @@
+ 
+   zte,read-only:
+     type: boolean
+-    description: 只发读 SPI-NAND 的指令（READ ID、GET FEATURE、PAGE READ、各种 READ FROM CACHE 与 RESET）；带数据输出段的只放行 SET FEATURE 把配置寄存器 B0h 写成 0x10 或 0x50（读 OTP 区时切换用）；其余操作一律返回 -EROFS。与 spi-nand 子节点的 read-only 属性配合使用。
++    description: 只发读 SPI-NAND 的指令（READ ID、GET FEATURE、PAGE READ、各种 READ FROM CACHE 与 RESET）；带数据输出段的只放行 SET FEATURE 把配置寄存器 B0h 写成 0x10 或 0x50（读 OTP 区时切换用）；其余操作一律返回 -EROFS。与 spi-nand 子节点的 read-only 属性配合使用。带它时下面三项写入门属性不起作用。
++
++  zte,writable-ranges:
++    description: 写入门：没有 zte,read-only 时，编程执行（10h）与块擦除（D8h）只在所在的整块完整落在这些区间里时放行；每段是 <字节偏移 字节数>，按块对齐，最多 8 段；省略时（门仍由 zte,redline-ranges 打开）一律不放行。门打开后，其余指令只放行读、写使能与写禁止、往芯片缓存装数（02h、32h、84h、34h）与 SET FEATURE 把 B0h 写成 0x10 或 0x50（A0h 块保护一律拒）；10h、D8h 要单线 3 字节行地址，块号越过芯片的拒绝；B0h 不在平时状态（Config[2:0] 有一位置 1，或还不知道）时 10h、D8h 不论地址一律拒绝。被拒的返回 -EROFS。属性写错时控制器退回 zte,read-only 的行为。
++    $ref: /schemas/types.yaml#/definitions/uint32-matrix
++    maxItems: 8
++    items:
++      items:
++        - description: 起点（字节）
++        - description: 长度（字节）
++
++  zte,redline-ranges:
++    description: 写入门里与可写区间无关的拒写清单：所在的整块与任一段有交集的 10h、D8h 一律拒绝，可写区间也不能与它相交；每段 <字节偏移 字节数>，按块对齐、在芯片之内，1 到 8 段。
++    $ref: /schemas/types.yaml#/definitions/uint32-matrix
++    maxItems: 8
++    items:
++      items:
++        - description: 起点（字节）
++        - description: 长度（字节）
++
++  zte,writable-geometry:
++    description: 写入门把行地址换成块号与字节偏移用的 <页字节数 每块页数 块数>；块数定芯片大小，块号越过它的擦写一律拒绝、各区间不得越出芯片。带 zte,writable-ranges 或 zte,redline-ranges 时必须有。
++    $ref: /schemas/types.yaml#/definitions/uint32-array
++    items:
++      - description: 页字节数
++      - description: 每块页数
++      - description: 块数
++
++dependentRequired:
++  zte,writable-ranges: [ zte,writable-geometry ]
++  zte,redline-ranges: [ zte,writable-geometry ]
+ 
+ required:
+   - compatible
+--- /dev/null
++++ b/drivers/spi/spi-zx279133-sfc-gate.h
+@@ -0,0 +1,314 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * 中兴微 ZX279133/ZX279131 SPI 闪存控制器的写入门：节点不带 zte,read-only、带 zte,writable-ranges 或 zte,redline-ranges 时，控制器只放行下面清单里的 SPI-NAND 指令，改动存储阵列的两条（编程执行 10h、块擦除 D8h）再按行地址判。
++ *
++ * 纯判定，不碰寄存器：驱动（spi-zx279133-sfc.c）与主机侧测试共用。包含者提供 u8/u32/u64、bool 与 errno 的 EINVAL。
++ *
++ * 判定（zx_gate_check()）：
++ *   - 读的指令（9Fh、0Fh、13h、READ FROM CACHE 的 03h/0Bh/3Bh/6Bh/BBh/EBh、RESET FFh）放行，但不许带数据输出段；
++ *   - 写使能 06h、写禁止 04h 放行，不许带数据段；往芯片缓存装数的 02h/32h/84h/34h 放行（只到芯片的页缓存，不落阵列）；
++ *   - SET FEATURE 1Fh 只放行 B0h 写 0x10（平时）或 0x50（进 OTP 区读，见 spinand 的 strict_otp_read）；形式必须是单线、一字节地址、没有 dummy、恰好一字节数据。A0h（块保护）一律拒：按区间写的 spinand 不写它，放行等于给芯片的块保护留一个能在内核里解开的口子；
++ *   - 10h、D8h：形式必须是单线命令、单线的 3 字节行地址（24 位之外没有高位）、没有 dummy、没有数据段；行地址按所在的整块判：块号越过芯片（zte,writable-geometry 的块数）就拒——芯片可能忽略高位、落到别的块上；所在整块的字节区间与拒写清单（zte,redline-ranges）任一段有交集就拒；不完整落在某一段可写区间（zte,writable-ranges）里就拒；B0h 不是已知的平时状态（Config[2:0] 即 bit7、bit6、bit1 有一位置 1：OTP 区、锁 OTP、锁 PBP；或者还不知道）就拒——OTP 模式下的编程执行写的是 OTP 区；
++ *   - 别的指令一律拒。
++ * 可写区间为空时 10h、D8h 一律拒（只给拒写清单不等于放开别处）。
++ *
++ * B0h 的状态（struct zx_gate 的 cfg）由驱动在每条指令执行之后经 zx_gate_note() 更新：经本控制器写入的 B0h 值、以规范形式（单线、一字节地址、无 dummy、一字节数据）读回的 B0h 值；RESET 之后、写或读 B0h 出错之后、以别的形式读 B0h 之后记为未知。探测之前未知，spinand 探测时读一次 B0h 就知道了。
++ */
++#ifndef _SPI_ZX279133_SFC_GATE_H
++#define _SPI_ZX279133_SFC_GATE_H
++
++#define ZX_GATE_MAX_RANGES		8
++
++#define ZX_GATE_OP_PROG_LOAD		0x02
++#define ZX_GATE_OP_WRITE_DISABLE	0x04
++#define ZX_GATE_OP_WRITE_ENABLE		0x06
++#define ZX_GATE_OP_GET_FEATURE		0x0f
++#define ZX_GATE_OP_PROG_EXEC		0x10
++#define ZX_GATE_OP_SET_FEATURE		0x1f
++#define ZX_GATE_OP_PROG_LOAD_X4		0x32
++#define ZX_GATE_OP_PROG_LOAD_RND_X4	0x34
++#define ZX_GATE_OP_PROG_LOAD_RND	0x84
++#define ZX_GATE_OP_BLOCK_ERASE		0xd8
++#define ZX_GATE_OP_RESET		0xff
++
++#define ZX_GATE_FEAT_PROTECT		0xa0
++#define ZX_GATE_FEAT_CFG		0xb0
++#define ZX_GATE_CFG_NORMAL		0x10
++#define ZX_GATE_CFG_OTP			0x50
++/* B0h 里决定“平时 / OTP 区 / 锁 OTP / 锁 PBP”的 Config[2:0]：bit7、bit6、bit1（SkyHigh 数据手册 002-19205 Rev. T 表 9；通用 SPI-NAND 的 OTP_EN 同在 bit6） */
++#define ZX_GATE_CFG_MODE_MASK		0xc2
++#define ZX_GATE_CFG_UNKNOWN		(-1)
++
++enum zx_gate_dir {
++	ZX_GATE_DATA_NONE,
++	ZX_GATE_DATA_IN,
++	ZX_GATE_DATA_OUT,
++};
++
++struct zx_gate_range {
++	u32 start;	/* 字节偏移 */
++	u32 size;	/* 字节数 */
++};
++
++struct zx_gate {
++	u32 page_size;		/* 页字节数：字节偏移 = 行地址 × 页字节数 */
++	u32 pages_per_block;
++	u32 blocks;		/* 芯片的块数：块号不小于它的行地址不在芯片里 */
++	unsigned int nwritable;
++	unsigned int nredline;
++	struct zx_gate_range writable[ZX_GATE_MAX_RANGES];
++	struct zx_gate_range redline[ZX_GATE_MAX_RANGES];
++	int cfg;		/* 运行期：已知的 B0h，ZX_GATE_CFG_UNKNOWN 为未知 */
++};
++
++/* 判定要看的一条指令的各段；data0 是数据输出段的第一个字节（只对 SET FEATURE 有意义，由调用方读一次、送上总线的也是这一份） */
++struct zx_gate_op {
++	u8 opcode;
++	u8 cmd_buswidth;
++	u8 addr_nbytes;
++	u8 addr_buswidth;
++	u64 addr;
++	u8 dummy_nbytes;
++	enum zx_gate_dir data_dir;
++	u32 data_nbytes;
++	u8 data_buswidth;
++	u8 data0;
++};
++
++enum zx_gate_verdict {
++	ZX_GATE_PASS,			/* 放行：不改阵列的指令 */
++	ZX_GATE_PASS_WRITE,		/* 放行：落在可写区间 range 里的编程执行或块擦除 */
++	ZX_GATE_REFUSE_OPCODE,		/* 不在放行清单里的指令，或读指令带了数据输出段 */
++	ZX_GATE_REFUSE_FEATURE,		/* SET FEATURE 的寄存器、值或形式不在放行清单里 */
++	ZX_GATE_REFUSE_FORM,		/* 编程执行或块擦除不是“单线 3 字节行地址、无 dummy、无数据段” */
++	ZX_GATE_REFUSE_BEYOND,		/* 行地址所在的块越过芯片 */
++	ZX_GATE_REFUSE_REDLINE,		/* 所在的块与拒写清单第 range 段有交集 */
++	ZX_GATE_REFUSE_OUTSIDE,		/* 所在的块不完整落在任何一段可写区间里 */
++	ZX_GATE_REFUSE_CFG,		/* B0h 不是已知的平时状态 */
++	ZX_GATE_NR_VERDICTS,
++};
++
++struct zx_gate_result {
++	enum zx_gate_verdict verdict;
++	int range;		/* PASS_WRITE：可写区间号；REFUSE_REDLINE：拒写清单段号；其余 -1 */
++	u32 row;		/* 编程执行与块擦除：行地址（送上总线的那 3 字节） */
++	u32 block;
++	u64 start;		/* 判定所用的整块 [start, end) */
++	u64 end;
++};
++
++static inline bool zx_gate_refused(enum zx_gate_verdict v)
++{
++	return v != ZX_GATE_PASS && v != ZX_GATE_PASS_WRITE;
++}
++
++static inline bool zx_gate_read_opcode(u8 opcode)
++{
++	switch (opcode) {
++	case 0x03:
++	case 0x0b:
++	case 0x0f:
++	case 0x13:
++	case 0x3b:
++	case 0x6b:
++	case 0x9f:
++	case 0xbb:
++	case 0xeb:
++	case 0xff:
++		return true;
++	default:
++		return false;
++	}
++}
++
++/* 特性寄存器读写的规范形式：单线命令、单线一字节地址、无 dummy、单线恰好一字节数据，方向为 @dir */
++static inline bool zx_gate_feature_form(const struct zx_gate_op *op,
++					enum zx_gate_dir dir)
++{
++	return op->cmd_buswidth == 1 && op->addr_nbytes == 1 &&
++	       op->addr_buswidth == 1 && !op->dummy_nbytes &&
++	       op->data_dir == dir && op->data_nbytes == 1 &&
++	       op->data_buswidth == 1;
++}
++
++static inline bool zx_gate_set_feature_ok(const struct zx_gate_op *op)
++{
++	return zx_gate_feature_form(op, ZX_GATE_DATA_OUT) &&
++	       op->addr == ZX_GATE_FEAT_CFG &&
++	       (op->data0 == ZX_GATE_CFG_NORMAL || op->data0 == ZX_GATE_CFG_OTP);
++}
++
++/* [a, a + alen) 与 [b, b + blen) 有交集；都是 u64，调用方保证不溢出 */
++static inline bool zx_gate_overlap(u64 a, u64 alen, u64 b, u64 blen)
++{
++	return a < b + blen && b < a + alen;
++}
++
++static inline enum zx_gate_verdict zx_gate_check(const struct zx_gate *g,
++						 const struct zx_gate_op *op,
++						 struct zx_gate_result *res)
++{
++	u64 block_bytes = (u64)g->page_size * g->pages_per_block;
++	unsigned int i;
++
++	res->verdict = ZX_GATE_PASS;
++	res->range = -1;
++	res->row = 0;
++	res->block = 0;
++	res->start = 0;
++	res->end = 0;
++
++	switch (op->opcode) {
++	case ZX_GATE_OP_WRITE_ENABLE:
++	case ZX_GATE_OP_WRITE_DISABLE:
++		if (op->data_dir != ZX_GATE_DATA_NONE)
++			res->verdict = ZX_GATE_REFUSE_OPCODE;
++		return res->verdict;
++	case ZX_GATE_OP_PROG_LOAD:
++	case ZX_GATE_OP_PROG_LOAD_X4:
++	case ZX_GATE_OP_PROG_LOAD_RND:
++	case ZX_GATE_OP_PROG_LOAD_RND_X4:
++		return res->verdict;
++	case ZX_GATE_OP_SET_FEATURE:
++		if (!zx_gate_set_feature_ok(op))
++			res->verdict = ZX_GATE_REFUSE_FEATURE;
++		return res->verdict;
++	case ZX_GATE_OP_PROG_EXEC:
++	case ZX_GATE_OP_BLOCK_ERASE:
++		break;
++	default:
++		if (!zx_gate_read_opcode(op->opcode) ||
++		    op->data_dir == ZX_GATE_DATA_OUT)
++			res->verdict = ZX_GATE_REFUSE_OPCODE;
++		return res->verdict;
++	}
++
++	if (op->cmd_buswidth != 1 || op->addr_nbytes != 3 ||
++	    op->addr_buswidth != 1 || op->addr > 0xffffff ||
++	    op->dummy_nbytes || op->data_dir != ZX_GATE_DATA_NONE ||
++	    !block_bytes) {
++		res->verdict = ZX_GATE_REFUSE_FORM;
++		return res->verdict;
++	}
++
++	res->row = (u32)op->addr;
++	res->block = res->row / g->pages_per_block;
++	res->start = (u64)res->block * block_bytes;
++	res->end = res->start + block_bytes;
++	if (res->block >= g->blocks) {
++		res->verdict = ZX_GATE_REFUSE_BEYOND;
++		return res->verdict;
++	}
++
++	for (i = 0; i < g->nredline; i++) {
++		if (zx_gate_overlap(res->start, block_bytes, g->redline[i].start,
++				    g->redline[i].size)) {
++			res->verdict = ZX_GATE_REFUSE_REDLINE;
++			res->range = i;
++			return res->verdict;
++		}
++	}
++
++	res->verdict = ZX_GATE_REFUSE_OUTSIDE;
++	for (i = 0; i < g->nwritable; i++) {
++		u64 w_start = g->writable[i].start;
++		u64 w_end = w_start + g->writable[i].size;
++
++		if (res->start >= w_start && res->end <= w_end) {
++			res->verdict = ZX_GATE_PASS_WRITE;
++			res->range = i;
++			break;
++		}
++	}
++	if (res->verdict != ZX_GATE_PASS_WRITE)
++		return res->verdict;
++
++	if (g->cfg == ZX_GATE_CFG_UNKNOWN || (g->cfg & ZX_GATE_CFG_MODE_MASK)) {
++		res->verdict = ZX_GATE_REFUSE_CFG;
++		res->range = -1;
++	}
++	return res->verdict;
++}
++
++/*
++ * 一条已经交给控制器执行过的指令之后更新已知的 B0h：@ok 为指令是否成功，@rx0 为数据输入段的第一个字节（只对 GET FEATURE 有意义）。
++ * RESET 之后未知（SkyHigh 手册 3.7 说 RESET 只清 B0[7,1,0]，3.9 又说清 Config 位回到平时，两处说法不一，按未知处理，等下一次读回）。
++ */
++static inline void zx_gate_note(struct zx_gate *g, const struct zx_gate_op *op,
++				bool ok, u8 rx0)
++{
++	switch (op->opcode) {
++	case ZX_GATE_OP_RESET:
++		g->cfg = ZX_GATE_CFG_UNKNOWN;
++		break;
++	case ZX_GATE_OP_SET_FEATURE:
++		if (op->addr_nbytes == 1 && op->addr == ZX_GATE_FEAT_CFG)
++			g->cfg = ok ? op->data0 : ZX_GATE_CFG_UNKNOWN;
++		break;
++	case ZX_GATE_OP_GET_FEATURE:
++		if (op->addr == ZX_GATE_FEAT_CFG)
++			g->cfg = ok && zx_gate_feature_form(op, ZX_GATE_DATA_IN) ?
++				 rx0 : ZX_GATE_CFG_UNKNOWN;
++		break;
++	default:
++		break;
++	}
++}
++
++/*
++ * 设备树给出的门是否自洽：页字节数是 512..65536 之间的 2 的幂、每块页数是 1..1024 之间的 2 的幂、块数 1..65536、整片不越过 4 GiB；拒写清单至少一段；每段区间非空、起点与长度按块对齐、不越出芯片；可写区间与拒写清单没有交集；段数不超过 ZX_GATE_MAX_RANGES（由解析处保证）。返回 0 或 -EINVAL，@why 指向原因。
++ */
++static inline int zx_gate_validate(const struct zx_gate *g, const char **why)
++{
++	u64 block_bytes = (u64)g->page_size * g->pages_per_block;
++	u64 chip_bytes = block_bytes * g->blocks;
++	unsigned int i, j;
++
++	if (g->page_size < 512 || g->page_size > 65536 ||
++	    (g->page_size & (g->page_size - 1))) {
++		*why = "page size is not a power of two in 512..65536";
++		return -EINVAL;
++	}
++	if (!g->pages_per_block || g->pages_per_block > 1024 ||
++	    (g->pages_per_block & (g->pages_per_block - 1))) {
++		*why = "pages per block is not a power of two in 1..1024";
++		return -EINVAL;
++	}
++	if (!g->blocks || g->blocks > 65536 || chip_bytes > 0x100000000ULL) {
++		*why = "block count is not in 1..65536 or the chip is beyond 4 GiB";
++		return -EINVAL;
++	}
++	if (g->nwritable > ZX_GATE_MAX_RANGES ||
++	    g->nredline > ZX_GATE_MAX_RANGES) {
++		*why = "too many ranges";
++		return -EINVAL;
++	}
++	if (!g->nredline) {
++		*why = "no red-line range";
++		return -EINVAL;
++	}
++	for (i = 0; i < g->nwritable + g->nredline; i++) {
++		const struct zx_gate_range *r = i < g->nwritable ?
++			&g->writable[i] : &g->redline[i - g->nwritable];
++
++		if (!r->size || r->start % block_bytes ||
++		    r->size % block_bytes ||
++		    (u64)r->start + r->size > chip_bytes) {
++			*why = "a range is empty, not block aligned or beyond the chip";
++			return -EINVAL;
++		}
++	}
++	for (i = 0; i < g->nwritable; i++)
++		for (j = 0; j < g->nredline; j++)
++			if (zx_gate_overlap(g->writable[i].start,
++					    g->writable[i].size,
++					    g->redline[j].start,
++					    g->redline[j].size)) {
++				*why = "a writable range overlaps the red line";
++				return -EINVAL;
++			}
++	*why = NULL;
++	return 0;
++}
++
++#endif
+--- a/drivers/spi/spi-zx279133-sfc.c
++++ b/drivers/spi/spi-zx279133-sfc.c
+@@ -2,10 +2,11 @@
+ /*
+  * 中兴微 ZX279133 的 SPI 闪存控制器（SPI-MEM，经 64 字节 FIFO 走 PIO）。
+  *
+- * 驱动取自 cnjn 的 SR1010 主线树（linux-mainline-zte-zxslc-sr1010 的 drivers/spi/spi-zx279133-sfc.c，与 coolsnowwolf/lede target/linux/zte/patches-7.3/180-spi-zx279133-sfc.patch 同文），改了两处：
++ * 驱动取自 cnjn 的 SR1010 主线树（linux-mainline-zte-zxslc-sr1010 的 drivers/spi/spi-zx279133-sfc.c，与 coolsnowwolf/lede target/linux/zte/patches-7.3/180-spi-zx279133-sfc.patch 同文），改了三处：
+  *
+  * - SPI 时钟保持固件设好的样子，不调 clk_set_rate()：LSP 的 SPIFC 时钟寄存器里分频位在哪还没定（时钟驱动按 bit6 起，ZXHN F7615MV3 原厂设备树写的是 bit11 起），写错位会改到别的位；不写就沿用原厂内核或 U-Boot 留下的、原厂自己读闪存用的频率。
+  * - 带 zte,read-only 属性时，控制器是 SPI-NAND 严格只读的最后一道：只放行读的指令（zx_sfc_read_only_opcode()），带数据输出段的指令只放行一种——SET FEATURE 把配置寄存器 B0h 写成 0x10 或 0x50（zx_sfc_read_only_set_feature()，读 OTP 区时在两者之间切换），所以不论上层要什么，WRITE ENABLE、PROGRAM LOAD/EXECUTE、BLOCK ERASE、写块保护寄存器、关 ECC、锁 OTP 都到不了芯片。驱动交给控制器启动的每条指令按操作码计数、被拒的另计，B0h 的两种写入按值另计，debugfs 的 zx279133-sfc/opcodes 可读：这是驱动侧的记录（驱动放行过什么），不是总线上的实测。
++ * - 不带 zte,read-only、带 zte,writable-ranges 或 zte,redline-ranges 时打开写入门（判定在 spi-zx279133-sfc-gate.h）：只放行清单里的指令，编程执行与块擦除按行地址所在的整块判，在芯片之内、落在可写区间里、不碰拒写清单、B0h 在平时状态才放行。带 zte,read-only 时走上一条，写入门属性不起作用；这三项都没有时控制器不设限（上游驱动的行为）。门放行的擦写按可写区间分段计数、被拒的按原因与拒写清单分段计数，debugfs 的 zx279133-sfc/gate 可读；zx279133-sfc/query 是只算不发的查询：写进“操作码 行地址”（十六进制，如 d8 dc0），读出这条指令此刻会被放行还是拒绝、为什么，不往总线发任何东西，供上机核对门而不碰被保护的块。
+  *
+  * ZX279131（zte,zx279131-sfc）的控制器寄存器与 ZX279133 相同，按 compatible 的 zx_sfc_soc_data 照它的原厂 4.1.25 内核另做两处：时钟、复位与片选沿用引导程序留下的状态；每条指令照原厂的命令序列走（zx_sfc_exec_vendor_polled()：不用中断、轮询 STATUS 的 bit0 等结束，TRIGGER、CTRL、CFG 读改写，FIFO 逐字收发）。只读与指令计数两种 SoC 一样。
+  */
+@@ -32,6 +33,9 @@
+ #include <linux/spi/spi.h>
+ #include <linux/spi/spi-mem.h>
+ #include <linux/string.h>
++#include <linux/uaccess.h>
++
++#include "spi-zx279133-sfc-gate.h"
+ 
+ /* The controller exposes a 64-byte FIFO as sixteen 32-bit words. */
+ #define ZX_SFC_CTRL			0x04
+@@ -104,6 +108,21 @@
+ 	/* 只读时放行、交给控制器启动了的 B0h 写入（与 @issued 同处计数），[0] 是 0x10、[1] 是 0x50，受 @lock 保护 */
+ 	u64 cfg_writes[2];
+ 	struct dentry *debugfs;
++	/*
++	 * 写入门（zte,writable-ranges、zte,redline-ranges、zte,writable-geometry），受 @lock 保护。
++	 * @gate_configured：三项属性解析成功、门自洽；带 zte,read-only 时也解析，只用来跟踪 B0h 与回答查询，不参与放行。
++	 * @gated：没有 zte,read-only、门已配好，按门放行。属性在而解析失败时 @gate_error 是原因，控制器退回只读。
++	 */
++	bool gate_configured;
++	bool gated;
++	const char *gate_error;
++	struct zx_gate gate;
++	u64 gate_refused[ZX_GATE_NR_VERDICTS];	/* 按原因计的被拒指令数 */
++	u64 gate_prog[ZX_GATE_MAX_RANGES];	/* 按可写区间计的放行的 10h */
++	u64 gate_erase[ZX_GATE_MAX_RANGES];	/* 按可写区间计的放行的 D8h */
++	u64 gate_red_prog[ZX_GATE_MAX_RANGES];	/* 按拒写清单分段计的被拒的 10h */
++	u64 gate_red_erase[ZX_GATE_MAX_RANGES];	/* 按拒写清单分段计的被拒的 D8h */
++	char query[160];			/* 上一次只算不发的查询结果 */
+ };
+ 
+ /*
+@@ -150,6 +169,69 @@
+ 	return *value == ZX_SFC_CFG_NORMAL || *value == ZX_SFC_CFG_OTP;
+ }
+ 
++static const char *const zx_gate_verdict_names[ZX_GATE_NR_VERDICTS] = {
++	[ZX_GATE_PASS] = "pass",
++	[ZX_GATE_PASS_WRITE] = "pass writable",
++	[ZX_GATE_REFUSE_OPCODE] = "refuse opcode",
++	[ZX_GATE_REFUSE_FEATURE] = "refuse set-feature",
++	[ZX_GATE_REFUSE_FORM] = "refuse address-form",
++	[ZX_GATE_REFUSE_BEYOND] = "refuse beyond-chip",
++	[ZX_GATE_REFUSE_REDLINE] = "refuse redline",
++	[ZX_GATE_REFUSE_OUTSIDE] = "refuse outside-writable",
++	[ZX_GATE_REFUSE_CFG] = "refuse cfg-not-normal",
++};
++
++/* 把一条 spi_mem_op 换成写入门看的各段；数据输出段恰好一个字节时读一次存进 data0（SET FEATURE 送上总线的就是这一份） */
++static void zx_sfc_gate_op(const struct spi_mem_op *op, struct zx_gate_op *g)
++{
++	g->opcode = op->cmd.opcode;
++	g->cmd_buswidth = op->cmd.buswidth;
++	g->addr_nbytes = op->addr.nbytes;
++	g->addr_buswidth = op->addr.buswidth;
++	g->addr = op->addr.val;
++	g->dummy_nbytes = op->dummy.nbytes;
++	g->data_nbytes = op->data.nbytes;
++	g->data_buswidth = op->data.buswidth;
++	g->data0 = 0;
++	if (!op->data.nbytes || op->data.dir == SPI_MEM_NO_DATA) {
++		g->data_dir = ZX_GATE_DATA_NONE;
++	} else if (op->data.dir == SPI_MEM_DATA_IN) {
++		g->data_dir = ZX_GATE_DATA_IN;
++	} else {
++		g->data_dir = ZX_GATE_DATA_OUT;
++		if (op->data.nbytes == 1)
++			g->data0 = READ_ONCE(*(const u8 *)op->data.buf.out);
++	}
++}
++
++/* 门放行、交给控制器启动的指令：擦写按可写区间计，B0h 的两种写入按值计（与只读时同一组计数） */
++static void zx_sfc_gate_count_pass(struct zx279133_sfc *sfc,
++				   const struct zx_gate_op *g,
++				   const struct zx_gate_result *res)
++{
++	if (res->verdict == ZX_GATE_PASS_WRITE) {
++		if (g->opcode == ZX_GATE_OP_PROG_EXEC)
++			sfc->gate_prog[res->range]++;
++		else
++			sfc->gate_erase[res->range]++;
++	} else if (g->opcode == ZX_GATE_OP_SET_FEATURE) {
++		sfc->cfg_writes[g->data0 == ZX_SFC_CFG_OTP]++;
++	}
++}
++
++static void zx_sfc_gate_count_refused(struct zx279133_sfc *sfc,
++				      const struct zx_gate_op *g,
++				      const struct zx_gate_result *res)
++{
++	sfc->gate_refused[res->verdict]++;
++	if (res->verdict == ZX_GATE_REFUSE_REDLINE) {
++		if (g->opcode == ZX_GATE_OP_PROG_EXEC)
++			sfc->gate_red_prog[res->range]++;
++		else
++			sfc->gate_red_erase[res->range]++;
++	}
++}
++
+ static inline u32 zx_sfc_read(struct zx279133_sfc *sfc, unsigned int reg)
+ {
+ 	return readl(sfc->base + reg);
+@@ -497,6 +579,10 @@
+ 	unsigned int data_len = op->data.nbytes;
+ 	bool cfg_write = false;
+ 	u8 cfg_value;
++	struct zx_gate_op gop = {};
++	struct zx_gate_result gres = { .verdict = ZX_GATE_PASS, .range = -1 };
++	bool gate_note = false;
++	u8 gate_byte;
+ 	int stop_ret;
+ 	int ret;
+ 
+@@ -504,10 +590,13 @@
+ 		return -EOPNOTSUPP;
+ 
+ 	mutex_lock(&sfc->lock);
++	if (sfc->gate_configured)
++		zx_sfc_gate_op(op, &gop);
+ 	if (sfc->read_only && zx_sfc_read_only_set_feature(op, &cfg_value)) {
+ 		/* 数据段指向核对过的那个字节 */
+ 		checked.data.buf.out = &cfg_value;
+ 		cfg_write = true;
++		gop.data0 = cfg_value;
+ 	} else if (sfc->read_only &&
+ 		   (!zx_sfc_read_only_opcode(op->cmd.opcode) ||
+ 		    op->data.dir == SPI_MEM_DATA_OUT)) {
+@@ -517,7 +606,26 @@
+ 				    op->cmd.opcode);
+ 		ret = -EROFS;
+ 		goto out_unlock;
++	} else if (sfc->gated) {
++		if (gop.opcode == ZX_GATE_OP_SET_FEATURE &&
++		    gop.data_dir == ZX_GATE_DATA_OUT && gop.data_nbytes == 1) {
++			/* 同上：送上总线的是判定时读出的那个字节 */
++			gate_byte = gop.data0;
++			checked.data.buf.out = &gate_byte;
++		}
++		if (zx_gate_refused(zx_gate_check(&sfc->gate, &gop, &gres))) {
++			sfc->refused++;
++			zx_sfc_gate_count_refused(sfc, &gop, &gres);
++			dev_err_ratelimited(sfc->dev,
++					    "write gate: %s, opcode 0x%02x row 0x%06x\n",
++					    zx_gate_verdict_names[gres.verdict],
++					    gop.opcode, gres.row);
++			ret = -EROFS;
++			goto out_unlock;
++		}
+ 	}
++	/* 门已配好时（只读也算）记下这条指令执行后的 B0h 状态，见 out_unlock */
++	gate_note = sfc->gate_configured;
+ 	if (sfc->soc->vendor_polled) {
+ 		ret = zx_sfc_select_chip(sfc, spi_get_chipselect(mem->spi, 0));
+ 		if (ret)
+@@ -526,6 +634,8 @@
+ 		sfc->issued[op->cmd.opcode]++;
+ 		if (cfg_write)
+ 			sfc->cfg_writes[cfg_value == ZX_SFC_CFG_OTP]++;
++		if (sfc->gated)
++			zx_sfc_gate_count_pass(sfc, &gop, &gres);
+ 		ret = zx_sfc_exec_vendor_polled(sfc, op, mode, format);
+ 		goto out_unlock;
+ 	}
+@@ -548,6 +658,8 @@
+ 	sfc->issued[op->cmd.opcode]++;
+ 	if (cfg_write)
+ 		sfc->cfg_writes[cfg_value == ZX_SFC_CFG_OTP]++;
++	if (sfc->gated)
++		zx_sfc_gate_count_pass(sfc, &gop, &gres);
+ 	zx_sfc_write(sfc, ZX_SFC_TRIGGER, 1);
+ 	zx_sfc_write(sfc, ZX_SFC_COMMAND, op->cmd.opcode);
+ 	zx_sfc_write(sfc, ZX_SFC_CFG, ZX_SFC_CFG_DEFAULT);
+@@ -582,6 +694,10 @@
+ 		ret = zx_sfc_status_error(sfc);
+ 
+ out_unlock:
++	if (gate_note)
++		zx_gate_note(&sfc->gate, &gop, !ret,
++			     !ret && gop.data_dir == ZX_GATE_DATA_IN ?
++			     *(const u8 *)op->data.buf.in : 0);
+ 	mutex_unlock(&sfc->lock);
+ 	return ret;
+ }
+@@ -611,6 +727,195 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(zx_sfc_opcodes);
+ 
++static int zx_sfc_gate_show(struct seq_file *s, void *data)
++{
++	struct zx279133_sfc *sfc = s->private;
++	const struct zx_gate *g = &sfc->gate;
++	unsigned int i;
++
++	mutex_lock(&sfc->lock);
++	if (!sfc->gate_configured) {
++		seq_printf(s, "mode %s\n", sfc->gate_error ? "invalid" : "none");
++		if (sfc->gate_error)
++			seq_printf(s, "error %s\n", sfc->gate_error);
++		goto out;
++	}
++	seq_printf(s, "mode %s\n", sfc->gated ? "gated" : "read-only");
++	seq_printf(s, "geometry %u %u %u\n", g->page_size, g->pages_per_block,
++		   g->blocks);
++	if (g->cfg == ZX_GATE_CFG_UNKNOWN)
++		seq_puts(s, "cfg unknown\n");
++	else
++		seq_printf(s, "cfg 0x%02x\n", g->cfg);
++	for (i = 0; i < g->nwritable; i++)
++		seq_printf(s, "writable 0x%08x 0x%08x program %llu erase %llu\n",
++			   g->writable[i].start, g->writable[i].size,
++			   sfc->gate_prog[i], sfc->gate_erase[i]);
++	for (i = 0; i < g->nredline; i++)
++		seq_printf(s, "redline 0x%08x 0x%08x refused-program %llu refused-erase %llu\n",
++			   g->redline[i].start, g->redline[i].size,
++			   sfc->gate_red_prog[i], sfc->gate_red_erase[i]);
++	for (i = ZX_GATE_REFUSE_OPCODE; i < ZX_GATE_NR_VERDICTS; i++)
++		seq_printf(s, "%s %llu\n", zx_gate_verdict_names[i],
++			   sfc->gate_refused[i]);
++out:
++	mutex_unlock(&sfc->lock);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(zx_sfc_gate);
++
++/*
++ * 只算不发的查询：写进“操作码 行地址”（十六进制，操作码只收 10 与 d8），按此刻的门与 B0h 状态判一次，结果留到下次读；不往总线发任何东西。
++ * 带 zte,read-only 时照样按设备树里的门判（去掉只读标志之后会怎样），结果前面注明此刻是只读。
++ */
++static ssize_t zx_sfc_query_write(struct file *file, const char __user *ubuf,
++				  size_t len, loff_t *ppos)
++{
++	struct zx279133_sfc *sfc = file->private_data;
++	struct zx_gate_op gop = {
++		.cmd_buswidth = 1, .addr_nbytes = 3, .addr_buswidth = 1,
++		.data_dir = ZX_GATE_DATA_NONE,
++	};
++	struct zx_gate_result res;
++	char buf[48];
++	unsigned int opcode, row;
++
++	if (len >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, len))
++		return -EFAULT;
++	buf[len] = '\0';
++	if (sscanf(buf, "%x %x", &opcode, &row) != 2 ||
++	    (opcode != ZX_GATE_OP_PROG_EXEC && opcode != ZX_GATE_OP_BLOCK_ERASE) ||
++	    row > 0xffffff)
++		return -EINVAL;
++	gop.opcode = opcode;
++	gop.addr = row;
++
++	mutex_lock(&sfc->lock);
++	if (!sfc->gate_configured) {
++		snprintf(sfc->query, sizeof(sfc->query),
++			 "%02x row 0x%06x: no gate (%s)\n", opcode, row,
++			 sfc->gate_error ? sfc->gate_error :
++			 sfc->read_only ? "read-only, no gate properties" :
++			 "controller unrestricted");
++	} else {
++		const struct zx_gate_range *r = NULL;
++
++		zx_gate_check(&sfc->gate, &gop, &res);
++		if (res.verdict == ZX_GATE_PASS_WRITE)
++			r = &sfc->gate.writable[res.range];
++		else if (res.verdict == ZX_GATE_REFUSE_REDLINE)
++			r = &sfc->gate.redline[res.range];
++		snprintf(sfc->query, sizeof(sfc->query),
++			 "%02x row 0x%06x block %u bytes [0x%08llx, 0x%08llx): %s%s",
++			 opcode, res.row, res.block, res.start, res.end,
++			 sfc->gated ? "" : "(read-only now) ",
++			 zx_gate_verdict_names[res.verdict]);
++		if (r)
++			snprintf(sfc->query + strlen(sfc->query),
++				 sizeof(sfc->query) - strlen(sfc->query),
++				 " %d 0x%08x+0x%08x", res.range, r->start,
++				 r->size);
++		strlcat(sfc->query, "\n", sizeof(sfc->query));
++	}
++	mutex_unlock(&sfc->lock);
++	return len;
++}
++
++static ssize_t zx_sfc_query_read(struct file *file, char __user *ubuf,
++				 size_t len, loff_t *ppos)
++{
++	struct zx279133_sfc *sfc = file->private_data;
++	char buf[sizeof(sfc->query)];
++
++	mutex_lock(&sfc->lock);
++	strscpy(buf, sfc->query, sizeof(buf));
++	mutex_unlock(&sfc->lock);
++	return simple_read_from_buffer(ubuf, len, ppos, buf, strlen(buf));
++}
++
++static const struct file_operations zx_sfc_query_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.read = zx_sfc_query_read,
++	.write = zx_sfc_query_write,
++	.llseek = default_llseek,
++};
++
++/*
++ * 解析写入门的三项属性。三项都没有时不设门；有任何一项就要全部自洽，否则记下原因 @gate_error，没有 zte,read-only 的控制器退回只读（宁可不能写，不开没有门或门写错的控制器）。
++ */
++static void zx_sfc_gate_parse(struct zx279133_sfc *sfc)
++{
++	static const char *const names[2] = {
++		"zte,writable-ranges", "zte,redline-ranges",
++	};
++	struct device *dev = sfc->dev;
++	struct zx_gate *g = &sfc->gate;
++	u32 cells[2 * ZX_GATE_MAX_RANGES];
++	u32 geo[3];
++	const char *why = NULL;
++	unsigned int k, i;
++	int n;
++
++	if (!device_property_present(dev, "zte,writable-geometry") &&
++	    !device_property_present(dev, names[0]) &&
++	    !device_property_present(dev, names[1]))
++		return;
++
++	memset(g, 0, sizeof(*g));
++	g->cfg = ZX_GATE_CFG_UNKNOWN;
++	if (device_property_count_u32(dev, "zte,writable-geometry") != 3 ||
++	    device_property_read_u32_array(dev, "zte,writable-geometry", geo,
++					   3)) {
++		why = "zte,writable-geometry is not <page-size pages-per-block blocks>";
++		goto bad;
++	}
++	g->page_size = geo[0];
++	g->pages_per_block = geo[1];
++	g->blocks = geo[2];
++	for (k = 0; k < 2; k++) {
++		struct zx_gate_range *r = k ? g->redline : g->writable;
++		unsigned int *nr = k ? &g->nredline : &g->nwritable;
++
++		if (!device_property_present(dev, names[k]))
++			continue;
++		n = device_property_count_u32(dev, names[k]);
++		if (n <= 0 || n % 2 || n > (int)ARRAY_SIZE(cells) ||
++		    device_property_read_u32_array(dev, names[k], cells, n)) {
++			why = k ? "zte,redline-ranges is not 1 to 8 <start size> pairs" :
++				  "zte,writable-ranges is not 1 to 8 <start size> pairs";
++			goto bad;
++		}
++		for (i = 0; i < n / 2; i++) {
++			r[i].start = cells[2 * i];
++			r[i].size = cells[2 * i + 1];
++		}
++		*nr = n / 2;
++	}
++	if (zx_gate_validate(g, &why))
++		goto bad;
++
++	sfc->gate_configured = true;
++	sfc->gated = !sfc->read_only;
++	dev_info(dev, "write gate %s: %u writable and %u red-line ranges, geometry %u x %u x %u\n",
++		 sfc->gated ? "active" : "configured (inactive, read-only)",
++		 g->nwritable, g->nredline, g->page_size, g->pages_per_block,
++		 g->blocks);
++	return;
++
++bad:
++	sfc->gate_error = why;
++	if (!sfc->read_only) {
++		sfc->read_only = true;
++		dev_err(dev, "write gate: %s; falling back to read-only opcodes\n",
++			why);
++	} else {
++		dev_err(dev, "write gate: %s (read-only anyway)\n", why);
++	}
++}
++
+ static void zx_sfc_debugfs_remove(void *data)
+ {
+ 	struct zx279133_sfc *sfc = data;
+@@ -723,6 +1028,7 @@
+ 	rate = clk_get_rate(sfc->clk);
+ resources_done:
+ 	sfc->read_only = device_property_read_bool(dev, "zte,read-only");
++	zx_sfc_gate_parse(sfc);
+ 
+ 	/* 照原厂的序列走的 SoC 轮询收尾，不要中断（原厂同样不 request_irq） */
+ 	if (!sfc->soc->vendor_polled) {
+@@ -755,6 +1061,10 @@
+ 	sfc->debugfs = debugfs_create_dir("zx279133-sfc", NULL);
+ 	debugfs_create_file("opcodes", 0400, sfc->debugfs, sfc,
+ 			    &zx_sfc_opcodes_fops);
++	debugfs_create_file("gate", 0400, sfc->debugfs, sfc,
++			    &zx_sfc_gate_fops);
++	debugfs_create_file("query", 0600, sfc->debugfs, sfc,
++			    &zx_sfc_query_fops);
+ 	ret = devm_add_action_or_reset(dev, zx_sfc_debugfs_remove, sfc);
+ 	if (ret)
+ 		return ret;
