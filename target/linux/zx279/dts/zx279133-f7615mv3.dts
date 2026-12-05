@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
 /*
  * 中兴 ZXHN F7615MV3（中国移动定制光猫，SoC 中兴微 ZX279133）。板级事实取自本机原厂运行时设备树（/sys/firmware/fdt，2026-11-26 只读取证）。
- * 从原厂系统 kexec 进来、只在内存里跑：开串口、USB、看门狗、GPIO、LAN 网口（NPPT + 内建 9132 交换）与核电压 PWM、CPU 调频；板载 SPI-NAND 严格只读，只为读原厂的 MAC 地址。
+ * 测试系统（网络或 U 盘启动、内存里或 U 盘上的根）与板载系统（UBI 里的 FIT 与 squashfs，docs/12）共用这一份：开串口、USB、看门狗、GPIO、LAN 网口（NPPT + 内建 9132 交换）与核电压 PWM、CPU 调频；板载 SPI-NAND 缺省严格只读，由 U-Boot 去掉只读标志时按区间可写（见下面 &spifc 前的说明）。
  * 行号引用：runtime-dts = captures/20261126-runtime-facts/f7615mv3-runtime.dts；facts = captures/20261126-usb-busybox/F7615MV3-facts.txt（原厂 5.4.196 的启动日志与运行期读数，原件只留磁盘，grep 要加 -a）。
  */
 /dts-v1/;
@@ -19,8 +19,12 @@
 	};
 
 	chosen {
-		/* earlycon 用中兴寄存器布局的 zteuart（补丁 220），不能用按标准 PL011 布局写的 pl011 */
-		bootargs = "console=ttyAMA0,115200 earlycon=zteuart,mmio32,0x10d0d000";
+		/*
+		 * earlycon 用中兴寄存器布局的 zteuart（补丁 220），不能用按标准 PL011 布局写的 pl011。
+		 * 这里是板载系统与测试系统共用的内核参数的唯一来源：自研 U-Boot 的板载一级（boot_ubi）原样用它、只在后面加 ubi.mtd= 与 homeiot.bootsrc；测试系统的 boot.scr 另加开发期的试验参数（boot.conf 的 CMDLINE_APPEND）。
+		 * watchdog_thresh=4：软、硬锁死检测 4 s 起报（缺省 10 s），配合内核配置的锁死即 panic，挂死时尽快复位（docs/12 §4.1 从 CMDLINE_APPEND 挪来）。
+		 */
+		bootargs = "console=ttyAMA0,115200 earlycon=zteuart,mmio32,0x10d0d000 watchdog_thresh=4";
 		stdout-path = "serial0:115200n8";
 	};
 
@@ -132,20 +136,34 @@
 };
 
 /*
- * SPI-NAND（SkyHigh S35ML02G300，256 MiB）严格只读：只为从 parameter tags 分区读原厂的 MAC 地址（下面 NPPT 的 nvmem-cells）。整片 NAND 是本机唯一的启动入口，mtd1 是原厂 U-Boot（刷写红线），写坏只能上编程器，所以“不写”在内核里分三层强制，不靠上层自觉：
+ * SPI-NAND（SkyHigh S35ML02G300，256 MiB）。整片 NAND 是本机唯一的启动入口，mtd1 是原厂首级与原厂 U-Boot、mtd3 是设备身份与配置密钥（刷写红线），写坏只能上编程器，所以写的限制在内核里分层强制，不靠上层自觉。
+ *
+ * 缺省（本设备树原样，测试系统都这样起）严格只读，三层：
  *   - 控制器 zte,read-only（补丁 440、581）：只放行读指令（9Fh、0Fh、13h、各种 READ FROM CACHE、FFh），带数据输出段的只放行 SET FEATURE 把配置寄存器 B0h 写成 0x10 或 0x50（读 OTP 区时切换），写使能、编程、擦除、别的 SET FEATURE 都在送上总线之前被拒；放行与被拒的按操作码计数，B0h 的两种写入按值另计（debugfs zx279133-sfc/opcodes，驱动侧记录）；
  *   - 闪存 read-only（补丁 441、442）：spinand 核心的写特性寄存器、写使能、写页、擦块入口一律 -EROFS，MTD 主设备不可写，只登记下面的分区、不登记整片主设备；探测时芯片须 OTP 关、ECC 开、不忙、写使能锁存位为 0，不满足就不起；内核参数 spinand.strict_otp_read=1 时另以只读方式开放 OTP 区（补丁 445、446，缺省关）：B0h 只在 0x10 与 0x50 之间切换、每次读回核对，写回 0x10 读回不对时发一次 RESET 再核对，仍退不回 0x10 就停掉闪存的一切读取，直到重启或 resume 复位后重新核对；
  *   - 每个分区 read-only：MTD 核心的写、擦、标坏块、panic 写都先查 MTD_WRITEABLE。
- * 内核配置另把 mtdblock、JFFS2、UBI、按名字把分区当根设备与 rootfs 拆分都关了（target 的 config-6.18），没有能把这些分区挂成可写文件系统的路径。
+ *
+ * 板载一级（自研 U-Boot 的 boot_ubi）与安装用的那一次测试启动，由 U-Boot 在交给内核之前去掉控制器的 zte,read-only 与闪存的 read-only（docs/12 §4.1、§5.3），这时按区间可写，仍是三层：
+ *   - 控制器的写入门（补丁 582）：编程执行 10h 与块擦除 D8h 只在单线 3 字节行地址、所在整块在芯片之内（zte,writable-geometry 的块数）、完整落在 zte,writable-ranges 里、与 zte,redline-ranges 不相交、B0h 在平时状态时放行；其余只放行读、写使能与写禁止、往芯片缓存装数与 SET FEATURE 把 B0h 写成 0x10 或 0x50（A0h 块保护一律拒）；按区间与原因计数，debugfs zx279133-sfc/gate；zx279133-sfc/query 只算不发地回答“某条擦写会怎样判”，缺省只读时也能问；
+ *   - 闪存的 writable-ranges（补丁 447）：配置寄存器照严格只读处理，写页与擦块再按同一组区间判一次；块保护寄存器不是全解锁时不放开写；
+ *   - 分区：只有 UBI 分区不带 read-only，保留区、整片视图、wlan 与 nandstage 照旧只读；每份构建只有一个 UBI 分区，盖住它自己的那一段。
+ * zte,redline-ranges 是独立的一层，不从 device.yaml 的 boot.nand_layout 推出，写死：[0, 0x900000) 是原厂首级、原厂 U-Boot 与它的 env 区、others、parameter tags、wlan，[0xfc00000, 0x10000000) 是 NAND 一级；tools/openwrt/check-images.py 同样写死核对（docs/12 §5.1“独立的一层”）。
+ * 可写区间与分区按 boot.nand_layout（docs/12 §3.1，mtd4 原样只读保留，用户 2026-12-06 定）。S1–S5 的试验构建只有试装段 [0x4300000, 0xfc00000) 这一个 UBI 分区 ubi_trial，可写区间只放它，不定义 ubi_main：试装期 [0x900000, 0x4300000) 还是原厂内容，定义了 ubi_main，按名字挂它的（自研 U-Boot 的 boot_ubi、ubi.mtd=ubi_main）会因为 UBI 只看块头而挂上试装段里的 UBI、“半成功”地起来，不定义就干脆找不到。S6 之前换成终态：分区 ubi_trial 换成 ubi_main [0x900000, 0xfc00000)，可写区间跟着换。
+ *
+ * 内核配置开了 UBI、UBIFS 与按名字把 rootfs 卷当根（zx279133 的 config-6.18），mtdblock 与 JFFS2 照旧关；分区名避开 ubi、data、rootfs，不触发 OpenWrt 的自动挂 UBI 与按名字取根。
  * 总线照原厂运行时设备树的 spi-flash@0 单线收发（runtime-dts:1370–1372）；SPI 时钟沿用原厂设好的，驱动不设（补丁 440，分频位见 docs/TASKS.md 的待核项①）。
- * 分区照本机原厂 /proc/mtd 与 /sys/class/mtd/mtdN/offset 的实测（captures/20261126-nand-oob/session-ecc.log:56–69、README 的分区表），次序与原厂相同，mtdN 的编号一一对应；整片、rootfs1/2 与别的分区重叠，同原厂。dtsi 里 SR1010 的分区表删掉。
+ * dtsi 里 SR1010 的分区表删掉；整片视图用 partition@0（与 dtsi 里删掉的节点同名，dtc 放回原位）才排在最前，是 mtd0，其余按下面的次序：mtd1 u-boot、mtd2 others、mtd3 parameter tags、mtd4 wlan、mtd5 UBI 分区（S1–S5 是 ubi_trial，终态是 ubi_main）、mtd6 nandstage。
  */
 &spifc {
 	zte,read-only;
+	zte,writable-geometry = <2048 64 2048>;
+	zte,writable-ranges = <0x4300000 0xb900000>;
+	zte,redline-ranges = <0x0 0x900000>, <0xfc00000 0x400000>;
 	status = "okay";
 
 	flash@0 {
 		read-only;
+		writable-ranges = <0x4300000 0xb900000>;
 		spi-tx-bus-width = <1>;
 		spi-rx-bus-width = <1>;
 		/delete-node/ partitions;
@@ -155,19 +173,21 @@
 			#address-cells = <1>;
 			#size-cells = <1>;
 
-			/* 与 dtsi 里删掉的 SR1010 分区同名的节点，dtc 会放回原位；整片用 partition@0 才排在最前（mtd0） */
+			/* 整片只读视图（只读核对整片区间用，如 tools/rangecmp.py） */
 			partition@0 {
 				label = "whole flash";
 				reg = <0x0 0x10000000>;
 				read-only;
 			};
 
+			/* 原厂首级、原厂 U-Boot 与 env 区 [0x280000, 0x300000)；env 区只经原厂 U-Boot 的 saveenv 写 */
 			u-boot@0 {
 				label = "u-boot";
 				reg = <0x0 0x300000>;
 				read-only;
 			};
 
+			/* 原厂 profile（第 0 块），原样保留（docs/12 §2.4） */
 			partition@300000 {
 				label = "others";
 				reg = <0x300000 0x200000>;
@@ -192,63 +212,35 @@
 				};
 			};
 
+			/* 原厂挂在 /wlan 的 JFFS2，原样只读保留（docs/12 §1）：caldata 是 MT7916 的 EEPROM（196608 字节，前 4 KiB 有效，带 eFuse 给不出的逐片值），paramtag 是 mtd3 那份的板上备份 */
 			partition@700000 {
 				label = "wlan";
 				reg = <0x700000 0x200000>;
 				read-only;
+
+				nvmem-layout {
+					compatible = "zte,jffs2-file";
+					zte,file-name = "caldata";
+					#address-cells = <1>;
+					#size-cells = <1>;
+
+					/* Wi-Fi 移植时 PCIe 下 MT7916 的节点以 nvmem-cells = <&mt7916_eeprom>、nvmem-cell-names = "eeprom" 取它（mt76 的 mt76_get_of_data_from_nvmem()） */
+					mt7916_eeprom: eeprom@0 {
+						reg = <0x0 0x1000>;
+					};
+				};
 			};
 
-			partition@900000 {
-				label = "usercfg";
-				reg = <0x900000 0x800000>;
-				read-only;
+			/* S1–S5 的试装段（kernel、rootfs、rootfs_data 三个卷）：原 kernel2 去掉开头 4 MiB、osgi1、osgi2、plugin_data 去掉片尾 4 MiB，与原厂系统所在的 A 段不冲突；可写区间只放这一段。S6 换成终态的 ubi_main [0x900000, 0xfc00000) */
+			partition@4300000 {
+				label = "ubi_trial";
+				reg = <0x4300000 0xb900000>;
 			};
 
-			partition@1100000 {
-				label = "middle";
-				reg = <0x1100000 0x600000>;
-				read-only;
-			};
-
-			partition@1700000 {
-				label = "kernel1";
-				reg = <0x1700000 0x2800000>;
-				read-only;
-			};
-
-			partition@3f00000 {
-				label = "kernel2";
-				reg = <0x3f00000 0x2800000>;
-				read-only;
-			};
-
-			partition@6700000 {
-				label = "osgi1";
-				reg = <0x6700000 0x3200000>;
-				read-only;
-			};
-
-			partition@9900000 {
-				label = "osgi2";
-				reg = <0x9900000 0x3200000>;
-				read-only;
-			};
-
-			partition@cb00000 {
-				label = "plugin_data";
-				reg = <0xcb00000 0x3500000>;
-				read-only;
-			};
-
-			partition@1c40000 {
-				label = "rootfs1";
-				reg = <0x1c40000 0x22c0000>;
-				read-only;
-			};
-
-			rootfs2@3f00000 {
-				label = "rootfs2";
-				reg = <0x3f00000 0x2800000>;
+			/* NAND 一级：写入段 [0xfc00000, 0xfe20000) 只在原厂 U-Boot 提示符下经 uboot-nandstage.py 写，其余给坏块后移 */
+			partition@fc00000 {
+				label = "nandstage";
+				reg = <0xfc00000 0x400000>;
 				read-only;
 			};
 		};
