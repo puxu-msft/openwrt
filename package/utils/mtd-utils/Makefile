@@ -59,6 +59,17 @@ define Package/nand-utils/description
   Utilities for NAND devices.
 endef
 
+# 只读的 OTP 工具单独成包：flash_otp_write、flash_otp_lock、flash_otp_erase 会编程、锁定或擦除 OTP，改动或销毁的原厂内容无法恢复，镜像里要读原厂 OTP（备份进原厂归档）时只装这一个包；SPI-NOR 也有 OTP 区，所以不随另两个包依赖 NAND_SUPPORT。
+define Package/otp-read-utils
+ $(call Package/mtd-utils/Default)
+  TITLE:=Read-only utilities for MTD OTP regions
+  DEPENDS:=
+endef
+
+define Package/otp-read-utils/description
+  flash_otp_info and flash_otp_dump: list and read the factory and user OTP regions of MTD devices. No OTP write, lock or erase tools.
+endef
+
 MAKE_FLAGS += LDLIBS+="$(LIBGCC_S)"
 
 CONFIGURE_ARGS += \
@@ -93,5 +104,12 @@ define Package/nand-utils/install
 	$(PKG_INSTALL_DIR)/usr/lib/mtd-utils/nandbiterrs $(1)/usr/sbin/
 endef
 
+define Package/otp-read-utils/install
+	$(INSTALL_DIR) $(1)/usr/sbin
+	$(INSTALL_BIN) \
+		$(PKG_INSTALL_DIR)/usr/sbin/{flash_otp_info,flash_otp_dump} $(1)/usr/sbin/
+endef
+
 $(eval $(call BuildPackage,ubi-utils))
 $(eval $(call BuildPackage,nand-utils))
+$(eval $(call BuildPackage,otp-read-utils))
