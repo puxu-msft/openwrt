@@ -1,15 +1,15 @@
 From: xp <a.xp@live.com>
 Subject: [PATCH] mtd: spinand: heyangtek: add HYF2GQ4UAACAE
 
-F7610M 板载的 SPI NAND HYF2GQ4UAACAE（制造商 0xc9、器件 0x52，2 Gb）加进主线的 heyangtek.c（原来只有 0x21 的 HYF1GQ4UDACAE）。参数全部取自数据手册 v2.7（HeYangTek "SPI 2Gb"，2022-04-26，设备的 reference/hyf2gq4-datasheet/，sha256 b90a3edb…）：页 2048 + 128 字节、每块 64 页、2048 块、有效块至少 2008（坏块上限 40）、片上 ECC 每 512 字节 14 位、ECC 状态 C0h[5:4] 四态与 HYF1GQ4 同义（沿用 hyf1gq4_ecc_get_status：01 报强度一半、11 报满强度）、读写指令与 QE 位同 HYF1GQ4；备用区按手册的四段 32 字节（8 字节 meta，其中头 4 字节不受 ECC 保护，加 24 字节 ECC）给 ooblayout，free 是每段的 meta、第 0 段让出 2 字节坏块标记；用户 OTP 4 页（页地址 0–3，B0h 的 OTP_EN 置位后读），info 按 B0h 的 OTP_PRT 报是否锁定。
+F7610M 板载的 SPI NAND HYF2GQ4UAACAE（制造商 0xc9、器件 0x52，2 Gb）加进主线的 heyangtek.c（原来只有 0x21 的 HYF1GQ4UDACAE）。参数全部取自数据手册 v2.7（HeYangTek "SPI 2Gb"，2022-04-26，设备的 reference/hyf2gq4-datasheet/，sha256 b90a3edb…）：页 2048 + 128 字节、每块 64 页、2048 块、有效块至少 2008（坏块上限 40）、片上 ECC 每 512 字节 14 位、ECC 状态 C0h[5:4] 四态与 HYF1GQ4 同义（沿用 hyf1gq4_ecc_get_status：01 报强度一半、11 报满强度）、读写指令与 QE 位同 HYF1GQ4；备用区按手册的四段 32 字节（8 字节 meta，其中头 4 字节不受 ECC 保护，加 24 字节 ECC）给 ooblayout，free 是每段的 meta、第 0 段让出 2 字节坏块标记；用户 OTP 4 页（页地址 0–3，B0h 的 OTP_EN 置位后读；手册没有出厂 OTP 区），info 按 B0h 的 OTP_PRT 报是否锁定。
 
-OTP 只给读：写入与锁定不可逆，本补丁不经 MTD 的 OTP 接口开放（不挂 write/lock 回调），要写时另加显式开关。用途是把原厂没有暴露的 4 页用户 OTP 读出来补进原厂归档（设备 docs/03）。严格只读（闪存节点带 read-only，补丁 441）时核心层不挂 OTP 接口，置 OTP_EN 的 SET FEATURE 也发不出去，读 OTP 要另用不带 read-only 的设备树（以后的显式开关，不在 F7610M 的第一版里）。
+OTP 只给读：写入与锁定不可逆，本补丁不经 MTD 的 OTP 接口开放（不挂 write/lock 回调），要写时另加显式开关。用途是把原厂没有暴露的 4 页用户 OTP 读出来补进原厂归档（设备 docs/03）。读法走补丁 445 的严格只读 OTP 路径：表项带 SPINAND_STRICT_OTP_READ，read 回调是 spinand_strict_otp_read()，只在闪存节点带 read-only（补丁 441）且内核参数 spinand.strict_otp_read=1 时开放（探测时把用户区读一遍自检），B0h 只在 0x10 与 0x50 之间切换、每次读回核对。按手册逐条核过（第 11 页特性寄存器表：bit7 OTP_PRT、bit6 OTP_EN、bit5 保留、bit4 ECC_EN、bit3–1 保留、bit0 QE；第 28 页 OTP 一节）：0x10 是 ECC 开、OTP 关、QE 0、OTP_PRT 写 0，0x50 只多置 OTP_EN，OTP_PRT=0、OTP_EN=1 时芯片允许 PAGE READ 与 PAGE PROGRAM；永久锁定要 SET FEATURE 同置 OTP_EN 与 OTP_PRT 再发 06h、10h，两个值都不置 OTP_PRT，06h、10h 在严格只读下发不出去。手册没写 RESET 对 B0h 的影响（第 27 页），445 退出 OTP 模式写回 0x10 失败时的 RESET 补救在这颗上只认读回值。平时 B0h 不是恰好 0x10 就不开放：原厂内核交接留下的 0x18（保留位 bit3）与 OTP_PRT 读出 1（锁定过）都属此类。非严格只读时带这个标志的芯片不开放 OTP，所以这颗不再走上游的 RAW 读（spinand_user_otp_read()，读时要关 ECC）。
 
-严格只读探测：给 HYF2GQ4UAACAE 挂 check_read_only 钩子（441 要求芯片提供，没有的芯片 probe 直接失败），照 442 给 SkyHigh 的做法：状态寄存器 C0h 不忙（OIP 0）、写使能锁存位 WEL 为 0 才放行，块保护寄存器 A0h 只打印不要求（交接前的原厂内核已解锁，改它要 SET FEATURE）；OTP_EN 关、ECC_EN 开由核心层的 spinand_validate_readonly_cfg() 核。QE 位（B0h bit0）严格只读时不改：核心层只在 QE 与本次收发线宽要的不符时才写，写会 -EROFS、探测失败（闪存不可用，但不会写）。本机原厂 4.1.25 内核的 flash_init_cfg（0xffffffc000374d30）调 _flash_init_cfg 先把 A0h 写 0（全解锁），再对 0xc9 这类制造商把 B0h 写 0x18（0xffffffc000373a10：ECC_EN 1、QE 0、OTP_EN 0），之后的 ECC_ctrl_for_read（0xffffffc000374a58）只按读改写翻 ECC_EN、不动 QE（反汇编亲验）；F7610M 按单线收发，要的 QE 是 0，与原厂留下的一致，不用写。交接时的实际读数未测（上机时看 probe 打印的 cfg/protection/status）。
+严格只读探测：给 HYF2GQ4UAACAE 挂 check_read_only 钩子（441 要求芯片提供，没有的芯片 probe 直接失败），照 442 给 SkyHigh 的做法：状态寄存器 C0h 不忙（OIP 0）、写使能锁存位 WEL 为 0 才放行，块保护寄存器 A0h 只打印不要求（交接前的原厂内核已解锁，改它要 SET FEATURE）；OTP_EN 关、ECC_EN 开由核心层的 spinand_validate_readonly_cfg() 核。QE 位（B0h bit0）严格只读时不改：核心层只在 QE 与本次收发线宽要的不符时才写，写会 -EROFS、探测失败（闪存不可用，但不会写）。本机原厂 4.1.25 内核的 flash_init_cfg（0xffffffc000374d30）调 _flash_init_cfg 先把 A0h 写 0（全解锁），再对 0xc9 这类制造商把 B0h 写 0x18（0xffffffc000373a10：ECC_EN 1、QE 0、OTP_EN 0），之后的 ECC_ctrl_for_read（0xffffffc000374a58）只按读改写翻 ECC_EN、不动 QE（反汇编亲验）；F7610M 按单线收发，要的 QE 是 0，与原厂留下的一致，不用写。交接时的读数（经原厂 U-Boot、自研 U-Boot 起的 OpenWrt，2026-12-03 串口日志）：自研 U-Boot 没碰 NAND 时探测打印 cfg=0x10 protection=0x00 status=0x00（设备 captures/20261203-serial/uboot-openwrt-20261203-044056.log 等 6 次），即原厂一级引导与原厂 U-Boot 留下的 B0h 是 0x10（保留位 bit3 为 0，与原厂内核写的 0x18 不同）、OTP_PRT 为 0；自研 U-Boot 做过 `mtd list` 时探测报 target 0 has on-die ECC disabled、-EROFS 失败（同目录 -110712.log 起 9 次）：U-Boot 的 spinand_init 末尾关片上 ECC，交出时 B0h 的 ECC_EN 是 0。
 
 与原厂的口径差异，取舍如下：原厂 4.1.25 内核的 spifc 驱动报 OOB 64 字节、"ECC capbility is 8 bits"，同时 ecc->strength 14、ecc->size 512、bitflip_threshold 11（启动日志 captures/20261127-bootrom-probe/dmesg.txt 第 195–203、223 行）。OOB 取手册的 128 字节（片上实有，原厂只暴露了一半；原厂暴露的是 128 字节里的哪 64 字节未与原厂核对）；ECC 强度取手册与原厂 ecc->strength 一致的 14，主线据此算出的 bitflip_threshold（14 的 3/4 上取整）也是 11，与原厂相同；"8 bits" 只出现在原厂驱动自己的打印里，手册写明出厂缺省是 14 位、其余档位（0/2/4/6/8）要找厂家，扩展寄存器的读法手册没有给，没再追。数据区的读取与 OOB 口径无关（片上 ECC 纠错后给出数据）；原厂 JFFS2 写在 OOB 里的 cleanmarker 位置与本 ooblayout 是否一致未核对：只读地读原厂 JFFS2 的数据节点不依赖它（推断），以读写方式挂原厂 JFFS2 之前要先核。
 
-层：器件层（HYF2GQ4UAACAE 颗粒，与 SoC 无关）。放在中兴微 target 的 patches-6.18 里而不是 generic：组里眼下只有 F7610M 用这颗芯片，补丁改的是主线文件、不依赖 SoC，提上游被收之后删；别的 target 的设备用到它时挪进 generic。验证：主机侧编译；未上机（识别、坏块与读出要在交接后的内核上验）。
+层：器件层（HYF2GQ4UAACAE 颗粒，与 SoC 无关）。放在中兴微 target 的 patches-6.18 里而不是 generic：组里眼下只有 F7610M 用这颗芯片，补丁改的是主线文件、不依赖 SoC，提上游被收之后删；别的 target 的设备用到它时挪进 generic。验证：识别与严格只读探测上过真机（自研 U-Boot 起的 OpenWrt，上面“交接时的读数”那几次：认出 256 MiB、页 2048、OOB 128，严格只读探测打印 cfg=0x10）；坏块、主阵列读出与 OTP 读出没上机，OTP 的严格只读路径只到主机侧内核编译（W=1，CONFIG_WERROR）。
 
 --- a/drivers/mtd/nand/spi/heyangtek.c
 +++ b/drivers/mtd/nand/spi/heyangtek.c
@@ -23,7 +23,7 @@ OTP 只给读：写入与锁定不可逆，本补丁不经 MTD 的 OTP 接口开
  static SPINAND_OP_VARIANTS(read_cache_variants,
  		SPINAND_PAGE_READ_FROM_CACHE_1S_4S_4S_OP(0, 1, NULL, 0, 0),
  		SPINAND_PAGE_READ_FROM_CACHE_1S_1S_4S_OP(0, 1, NULL, 0, 0),
-@@ -107,6 +110,104 @@
+@@ -107,6 +110,114 @@
  	return -EINVAL;
  }
  
@@ -64,7 +64,11 @@ OTP 只给读：写入与锁定不可逆，本补丁不经 MTD 的 OTP 接口开
 +	.free = hyf2gq4_ooblayout_free,
 +};
 +
-+/* 用户 OTP：4 整页，页地址 0–3，置 B0h 的 OTP_EN（bit6）后按普通页读（数据手册 v2.7 第 28 页） */
++/*
++ * 用户 OTP：4 整页，页地址 0–3，置 B0h 的 OTP_EN（bit6）后按普通页读（数据手册 v2.7 第 28 页）；手册只有这一个用户区，没有出厂 OTP 区。
++ * 读法走 spinand 核心的严格只读 OTP 路径（SPINAND_STRICT_OTP_READ，内核参数 spinand.strict_otp_read=1）：B0h 在 0x10 与 0x50 之间切换。依据第 11 页的特性寄存器表，B0h 是 bit7 OTP_PRT、bit6 OTP_EN、bit4 ECC_EN、bit0 QE，其余位保留，所以 0x10 是“ECC 开、OTP 关、QE 0、OTP_PRT 写 0”，0x50 只多置 OTP_EN；第 28 页的状态表里 OTP_PRT=0、OTP_EN=1 是“可访问 OTP 区，允许 PAGE READ 与 PAGE PROGRAM”，OTP_PRT 已是 1（锁定过）时只能读。永久锁定要 SET FEATURE 同置 OTP_EN 与 OTP_PRT 再发 06h、10h，这里写的两个值都不置 OTP_PRT，06h、10h 在严格只读下也发不出去。
++ * 平时 B0h 必须恰为 0x10 才开放（核心层核）：原厂 4.1.25 内核把 B0h 写成 0x18（保留位 bit3 置 1，用途未知），从原厂内核交接时就是这个值，这时不开放 OTP、只报出，不去改保留位；OTP_PRT 读出 1（锁定过）时同样不开放。
++ */
 +static int hyf2gq4_user_otp_info(struct spinand_device *spinand, size_t len,
 +				 struct otp_info *buf, size_t *retlen)
 +{
@@ -86,12 +90,18 @@ OTP 只给读：写入与锁定不可逆，本补丁不经 MTD 的 OTP 接口开
 +	return 0;
 +}
 +
++static int hyf2gq4_user_otp_read(struct spinand_device *spinand, loff_t from,
++				 size_t len, size_t *retlen, u8 *buf)
++{
++	return spinand_strict_otp_read(spinand, from, len, retlen, buf, false);
++}
++
 +/*
-+ * 只给读：OTP 的写入与锁定不可逆（锁定后 OTP_PRT 永久为 1），不经 MTD 的OTP 接口开放；要写时另加显式开关，不跟着驱动缺省带上。
++ * 只给读：OTP 的写入与锁定不可逆（锁定后 OTP_PRT 永久为 1），不经 MTD 的 OTP 接口开放；要写时另加显式开关，不跟着驱动缺省带上。
 + */
 +static const struct spinand_user_otp_ops hyf2gq4_user_otp_ops = {
 +	.info = hyf2gq4_user_otp_info,
-+	.read = spinand_user_otp_read,
++	.read = hyf2gq4_user_otp_read,
 +};
 +
 +/*
@@ -128,7 +138,7 @@ OTP 只给读：写入与锁定不可逆，本补丁不经 MTD 的 OTP 接口开
  static const struct spinand_info heyangtek_spinand_table[] = {
  	SPINAND_INFO("HYF1GQ4UDACAE",
  		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0x21),
-@@ -118,6 +219,24 @@
+@@ -118,6 +229,24 @@
  		     SPINAND_HAS_QE_BIT,
  		     SPINAND_ECCINFO(&hyf1gq4_ooblayout,
  				     hyf1gq4_ecc_get_status)),
@@ -145,7 +155,7 @@ OTP 只给读：写入与锁定不可逆，本补丁不经 MTD 的 OTP 接口开
 +		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
 +					      &write_cache_variants,
 +					      &update_cache_variants),
-+		     SPINAND_HAS_QE_BIT,
++		     SPINAND_HAS_QE_BIT | SPINAND_STRICT_OTP_READ,
 +		     SPINAND_ECCINFO(&hyf2gq4_ooblayout,
 +				     hyf1gq4_ecc_get_status),
 +		     SPINAND_USER_OTP_INFO(4, 0, &hyf2gq4_user_otp_ops),

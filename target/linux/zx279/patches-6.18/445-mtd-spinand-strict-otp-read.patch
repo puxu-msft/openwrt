@@ -1,18 +1,18 @@
 From: xp <a.xp@live.com>
 Subject: [PATCH] mtd: spinand: 严格只读下按内核参数只读开放 OTP 区
 
-用途：F7615MV3 的 SPI-NAND（SkyHigh S35ML02G300）的 unique ID 页与参数页只在 OTP 区，主阵列读不到；原厂归档要补上它们与 62 页用户 OTP。闪存按严格只读工作（补丁 441），核心层原本不挂 OTP 接口，读 OTP 要的 SET FEATURE 也发不出去。
+用途：把 SPI-NAND 主阵列之外、只在 OTP 区的内容读进原厂归档。F7615MV3 的 SkyHigh S35ML02G300 的 unique ID 页与参数页只在出厂 OTP 区，另有 62 页用户 OTP（补丁 446）；F7610M 的 HeYangTek HYF2GQ4UAACAE 只有 4 页用户 OTP（补丁 590）。闪存按严格只读工作（补丁 441），核心层原本不挂 OTP 接口，读 OTP 要的 SET FEATURE 也发不出去。
 
 做法：
-- 开关：内核参数 spinand.strict_otp_read=1，缺省关；只对带 SPINAND_STRICT_OTP_READ 标志、闪存节点 read-only、单 die 的芯片生效。不开时发出的指令与本补丁之前相同。
+- 开关：内核参数 spinand.strict_otp_read=1，缺省关；只对带 SPINAND_STRICT_OTP_READ 标志、闪存节点 read-only、单 die 的芯片生效。不开时发出的指令与本补丁之前相同。加这个标志的前提（include/linux/mtd/spinand.h 里标志的注释）：B0h 的 bit6 置 1 进 OTP 区、bit4 是片上 ECC 开关，0x10 与 0x50 不碰别的位；芯片的 OTP ops 只给 info 与 read。
 - 唯一新增的写：spinand_strict_otp_set_cfg() 把配置寄存器 B0h 写成 0x10（平时）或 0x50（OTP 访问），别的值、别的寄存器 WARN 后 -EROFS；不论写指令成没成都再读一次 B0h，以读回值为准更新 cfg_cache。spinand_write_reg_op() 照旧一律 -EROFS。
-- 进入 OTP 模式先读 B0h，必须恰好是 0x10，否则清 read_ready；写 0x50 后读回不是 0x50（控制器拒了、WP# 为低、写入不完整）就写回 0x10 并核对。
-- 退出 OTP 模式先等芯片就绪（数据手册表 9 注 2：写 B0h 要在 OIP 就绪时发；页读中途出错时芯片可能还忙），写 0x10 后读回核对；不是 0x10 就发一次 RESET（FFh，手册 3.1：清 Config[2:0]、不动其余特性寄存器，spinand_strict_otp_reset()）再读回核对。两样都回不到 0x10 就清 read_ready：芯片还停在 OTP 区，之后的页读读到的不是主阵列，所以主阵列与 OTP 的读一律 -EIO，直到重启重新探测，或 resume 复位后重新核对；探测期间出现则探测失败。
-- 读：每页数据区连同 OOB、片上 ECC 开着读（MTD_OPS_PLACE_OOB，经一页加 OOB 大小的中转缓冲按偏移拷出），一页 OTP 按上游的口径是数据加 OOB（spinand_otp_page_size()）。不走 spinand_otp_rw()：它用 RAW 读，严格只读不能关 ECC；它的读只填数据段，一页末尾的 OOB 部分拷出的是 prepare_io_req 填的 0xFF（读 core.c 得出，未上机比对）。有页 ECC 纠不过来时照样读完其余页，最后返回 -EBADMSG。
-- 探测：先核对探测时读到的 B0h 恰为 0x10（不是就不开放 OTP，如之前的固件置了 AVBP_LD_EN），读路径就绪后把出厂 OTP 区整个读一遍自检，成功才挂上芯片 OTP ops 里的 info 与 read（写、锁、擦不挂）；出厂区有页 ECC 纠不过来时只挂用户区的；别的自检读失败与自检缓冲分配不到时只报出、不开放 OTP，主阵列照常。只有读路径被关掉时探测失败（这时主阵列的读也不可信）。之后 mtd_otp_nvmem_add() 照常把 factory-otp、user-otp 登记成 root 只读的 nvmem 设备（有 CONFIG_NVMEM_SYSFS 才有 /sys/bus/nvmem/devices/*/nvmem 文件）；它在探测时还会把出厂区读一遍（上游本意是喂熵池，但它把返回值 0 当长度传给 add_device_randomness()，实际不加熵）。
+- 进入 OTP 模式先读 B0h，必须恰好是 0x10，否则清 read_ready；写 0x50 后读回不是 0x50（控制器拒了、芯片不收、写入不完整）就写回 0x10 并核对。
+- 退出 OTP 模式先等芯片就绪（SkyHigh 数据手册表 9 注 2：写 B0h 要在 OIP 就绪时发；页读中途出错时芯片可能还忙），写 0x10 后读回核对；不是 0x10 就发一次 RESET（FFh，spinand_strict_otp_reset()；SkyHigh 手册 3.1：清 Config[2:0]、不动其余特性寄存器；HeYangTek 手册没写 RESET 对 B0h 的影响）再读回核对。两样都回不到 0x10 就清 read_ready：芯片还停在 OTP 区，之后的页读读到的不是主阵列，所以主阵列与 OTP 的读一律 -EIO，直到重启重新探测，或 resume 复位后重新核对；探测期间出现则探测失败。
+- 读：每页数据区连同 OOB、片上 ECC 开着读（MTD_OPS_PLACE_OOB，经一页加 OOB 大小的中转缓冲按偏移拷出），一页 OTP 按上游的口径是数据加 OOB（spinand_otp_page_size()）。不走 spinand_otp_rw()：它用 RAW 读，严格只读不能关 ECC；它的读只填数据段，一页末尾的 OOB 部分拷出的是 prepare_io_req 填的 0xFF（读 core.c 得出，未上机比对）。有页 ECC 纠不过来时照样读完其余页，按页打一行告警（区内页号），最后返回 -EBADMSG；经字符设备读 OTP 时 mtdchar 把 -EBADMSG 当作“数据照给”吞掉，那条路径上只剩这行告警。
+- 探测：先核对探测时读到的 B0h 恰为 0x10（不是就不开放 OTP，如之前的固件置了 SkyHigh 的 AVBP_LD_EN，或原厂内核给 HeYangTek 留下的 0x18），读路径就绪后把一个区整个读一遍自检：有出厂区的读出厂区，只有用户区的读用户区；成功才挂上芯片 OTP ops 里的 info 与 read（写、锁、擦不挂）。出厂区有页 ECC 纠不过来时只挂用户区的；只有用户区的芯片自检有页纠不过来时照常挂上并告警（读到坏页时返回 -EBADMSG）；别的自检读失败与自检缓冲分配不到时只报出、不开放 OTP，主阵列照常。只有读路径被关掉时探测失败（这时主阵列的读也不可信）。之后 mtd_otp_nvmem_add() 照常把 factory-otp、user-otp 登记成 root 只读的 nvmem 设备（有 CONFIG_NVMEM_SYSFS 才有 /sys/bus/nvmem/devices/*/nvmem 文件）；它在探测时还会把出厂区读一遍（上游本意是喂熵池，但它把返回值 0 当长度传给 add_device_randomness()，实际不加熵），用户区它只取大小、不读。
 - 非严格只读时，带这个标志的芯片不开放 OTP（与本补丁之前相同）。
 
-类别：长远可用方案（新增能力，不是缺陷修复）。边界：只覆盖平时 B0h 恰为 0x10 的单 die 芯片；用户 OTP 的锁定状态不读；探测时 mtd_otp_nvmem_add() 的那次读若失败（自检刚读成功之后）会让探测失败，这与上游非严格只读时的行为相同；SoC 热复位（看门狗、reboot）恰好落在一次 OTP 读当中时芯片带着 B0h=0x50 复位，BootROM 与原厂 U-Boot 读闪存前发不发 RESET 未核实，上电复位清 B0h，断电重插即恢复。升级条件：别的芯片要用时按它平时的配置值另加常量与标志。根因归属：不适用；设计依据是数据手册 002-19205 Rev. T 第 3.9、3.10、3.12 节与表 9，以及 6.18.60 的 core.c、otp.c、mtdcore.c 读码（亲验代码，未上机）。适用范围：器件层（带标志的芯片），机制在 spinand 核心。验证层级：主机侧内核编译（W=1，CONFIG_WERROR），未上机。
+类别：长远可用方案（新增能力，不是缺陷修复）。边界：只覆盖平时 B0h 恰为 0x10 的单 die 芯片；用户 OTP 的锁定状态由芯片的 info 决定（S35ML02G300 不读，HYF2GQ4UAACAE 读 B0h 的 OTP_PRT）；探测时 mtd_otp_nvmem_add() 的那次读若失败（自检刚读成功之后）会让探测失败，这与上游非严格只读时的行为相同；SoC 热复位（看门狗、reboot）恰好落在一次 OTP 读当中时芯片带着 B0h=0x50 复位，BootROM 与原厂 U-Boot 读闪存前发不发 RESET 未核实，上电复位清 B0h，断电重插即恢复。升级条件：别的芯片要用时先按标志注释的前提逐条核数据手册，平时的配置值不是 0x10 的另加常量。根因归属：不适用；设计依据是 SkyHigh 数据手册 002-19205 Rev. T 第 3.9、3.10、3.12 节与表 9、HeYangTek HY SPI 2G v2.7 第 11、27、28 页，以及 6.18.60 的 core.c、otp.c、mtdcore.c 读码（亲验代码）。适用范围：器件层（带标志的芯片），机制在 spinand 核心。验证层级：F7615MV3 上机（出厂区自检的路径，2026-12-03）；只有用户区的自检路径只到主机侧内核编译（W=1，CONFIG_WERROR）。
 
 --- a/Documentation/devicetree/bindings/mtd/spi-nand.yaml
 +++ b/Documentation/devicetree/bindings/mtd/spi-nand.yaml
@@ -35,7 +35,7 @@ Subject: [PATCH] mtd: spinand: 严格只读下按内核参数只读开放 OTP �
 + * @spinand: the spinand device
 + * @val: SPINAND_STRICT_OTP_CFG_NORMAL or SPINAND_STRICT_OTP_CFG_OTP
 + *
-+ * 严格只读下唯一会发出的 SET FEATURE：只写配置寄存器 B0h，值只能是 0x10 或 0x50，只给带 SPINAND_STRICT_OTP_READ 的单 die 芯片用（spinand_write_reg_op() 照旧一律 -EROFS）。不论写指令本身成没成，都再读一次 B0h 并以读回值为准更新 cfg_cache：控制器拒了、WP# 拉低时芯片不收（数据手册 002-19205 Rev. T 表 9：B0h 在 WP# 为低时受保护），都会表现为读回值不变。
++ * 严格只读下唯一会发出的 SET FEATURE：只写配置寄存器 B0h，值只能是 0x10 或 0x50，只给带 SPINAND_STRICT_OTP_READ 的单 die 芯片用（spinand_write_reg_op() 照旧一律 -EROFS）。不论写指令本身成没成，都再读一次 B0h 并以读回值为准更新 cfg_cache：控制器拒了、芯片不收（如 SkyHigh 数据手册 002-19205 Rev. T 表 9：B0h 在 WP# 为低时受保护），都会表现为读回值不变。
 + *
 + * Return: 0 when B0h reads back as @val, a negative error code otherwise.
 + */
@@ -89,7 +89,7 @@ Subject: [PATCH] mtd: spinand: 严格只读下按内核参数只读开放 OTP �
 + * spinand_strict_otp_reset() - Leave OTP mode by RESET
 + * @spinand: the spinand device
 + *
-+ * 退出 OTP 模式时写回 0x10 读回不对的补救：发 RESET（FFh；严格只读下 spinand_reset_op() 先核对芯片不忙、WEL 未置位），再读 B0h 并以读回值更新 cfg_cache。数据手册 002-19205 Rev. T 3.1：RESET 清 Config[2:0]、回到正常模式，不清其余特性寄存器，ECC_Enable 仍为 1，所以读回应是 0x10。
++ * 退出 OTP 模式时写回 0x10 读回不对的补救：发 RESET（FFh；严格只读下 spinand_reset_op() 先核对芯片不忙、WEL 未置位），再读 B0h 并以读回值更新 cfg_cache。SkyHigh 数据手册 002-19205 Rev. T 3.1：RESET 清 Config[2:0]、回到正常模式，不清其余特性寄存器，ECC_Enable 仍为 1，所以读回应是 0x10；HeYangTek HY SPI 2G v2.7 第 27 页没写 RESET 对 B0h 的影响。不论哪颗，结果都只认读回值。
 + *
 + * Return: 0 when B0h reads back as SPINAND_STRICT_OTP_CFG_NORMAL, a negative error code otherwise.
 + */
@@ -177,12 +177,12 @@ Subject: [PATCH] mtd: spinand: 严格只读下按内核参数只读开放 OTP �
  
  /**
   * spinand_otp_page_size() - Get SPI-NAND OTP page size
-@@ -316,6 +326,217 @@
+@@ -316,6 +326,231 @@
  	return ret;
  }
  
 +/*
-+ * 退出 OTP 模式：先等芯片就绪（页读中途出错时芯片可能还忙，数据手册 002-19205 Rev. T 表 9 注 2：写 B0h 要在 OIP 就绪时发），写回 0x10 并读回核对；读回不是 0x10 时发一次 RESET（FFh）再读回核对（手册 3.1：RESET 清 Config[2:0]、回到正常模式，不动其余特性寄存器）。两样都回不到 0x10 时芯片还停在 OTP 区，之后的页读读到的不是主阵列，所以把读路径关掉（read_ready 清零，主阵列与 OTP 的读一律 -EIO），直到重启重新探测，或 resume 复位后重新核对。
++ * 退出 OTP 模式：先等芯片就绪（页读中途出错时芯片可能还忙；SkyHigh 数据手册 002-19205 Rev. T 表 9 注 2 要求写 B0h 在 OIP 就绪时发，HeYangTek HY SPI 2G v2.7 没写这条，照样等），写回 0x10 并读回核对；读回不是 0x10 时发一次 RESET（FFh）再读回核对（SkyHigh 手册 3.1：RESET 清 Config[2:0]、回到正常模式，不动其余特性寄存器；HeYangTek 手册第 27 页只说 RESET 停掉一切操作，没写它对 B0h 的影响，结果只认读回值）。两样都回不到 0x10 时芯片还停在 OTP 区，之后的页读读到的不是主阵列，所以把读路径关掉（read_ready 清零，主阵列与 OTP 的读一律 -EIO），直到重启重新探测，或 resume 复位后重新核对。
 + */
 +static int spinand_strict_otp_exit(struct spinand_device *spinand)
 +{
@@ -206,7 +206,7 @@ Subject: [PATCH] mtd: spinand: 严格只读下按内核参数只读开放 OTP �
 +}
 +
 +/*
-+ * 进入 OTP 模式：先读 B0h，必须恰好是 0x10（探测时核过的状态）；不是就说明芯片已不在探测时的状态，主阵列的读也不可信，同样关掉读路径。写 0x50 后读回不是 0x50 时（控制器拒了、WP# 为低、写入不完整），照退出流程写回 0x10 并核对。
++ * 进入 OTP 模式：先读 B0h，必须恰好是 0x10（探测时核过的状态）；不是就说明芯片已不在探测时的状态，主阵列的读也不可信，同样关掉读路径。写 0x50 后读回不是 0x50 时（控制器拒了、芯片不收——如 SkyHigh 在 WP# 为低时——或写入不完整），照退出流程写回 0x10 并核对。
 + */
 +static int spinand_strict_otp_enter(struct spinand_device *spinand)
 +{
@@ -244,7 +244,7 @@ Subject: [PATCH] mtd: spinand: 严格只读下按内核参数只读开放 OTP �
 + * @is_fact: read the factory area instead of the user area
 + *
 + * 严格只读不能关片上 ECC、不能发 RAW 读，所以不走 spinand_otp_rw()：每页按 MTD_OPS_PLACE_OOB、片上 ECC 开着读，数据区与 OOB 一起读进一页加 OOB 大小的中转缓冲，再按偏移拷出。spinand_otp_rw() 的读只填数据段，一页 OTP（数据加 OOB）末尾的 OOB 部分拷出的是 prepare_io_req 填的 0xFF，不是芯片上的字节（按 core.c 的 spinand_read_from_cache_op() 读出的结论，未上机比对）。
-+ * 有页 ECC 纠不过来时照样把读到的字节拷出、读完其余的页，最后返回 -EBADMSG；纠正过的位翻转计入 mtd->ecc_stats，返回 0。调用者持 spinand->lock。
++ * 有页 ECC 纠不过来时照样把读到的字节拷出、读完其余的页，按页报一行（区内页号），最后返回 -EBADMSG：经字符设备读 OTP 时 mtdchar 把 -EBADMSG 当作“数据照给”吞掉，这一行是那条路径上唯一的痕迹；纠正过的位翻转计入 mtd->ecc_stats，返回 0。调用者持 spinand->lock。
 + *
 + * Return: 0 on success, -EBADMSG if a page had uncorrectable errors, another negative error code otherwise.
 + */
@@ -253,6 +253,7 @@ Subject: [PATCH] mtd: spinand: 严格只读下按内核参数只读开放 OTP �
 +{
 +	const struct spinand_otp_layout *layout =
 +		is_fact ? &spinand->fact_otp->layout : &spinand->user_otp->layout;
++	struct device *dev = &spinand->spimem->spi->dev;
 +	struct nand_device *nand = spinand_to_nand(spinand);
 +	size_t otp_pagesize = spinand_otp_page_size(spinand);
 +	struct nand_page_io_req req = {};
@@ -297,10 +298,14 @@ Subject: [PATCH] mtd: spinand: 严格只读下按内核参数只读开放 OTP �
 +		size_t n = min_t(size_t, otp_pagesize - offs, len - copied);
 +
 +		ret = spinand_read_page(spinand, &req);
-+		if (ret == -EBADMSG)
++		if (ret == -EBADMSG) {
 +			uncorrectable = true;
-+		else if (ret < 0)
++			dev_warn_ratelimited(dev, "strict_otp_read: %s OTP page %u has uncorrectable errors\n",
++					     is_fact ? "factory" : "user",
++					     req.pos.page - layout->start_page);
++		} else if (ret < 0) {
 +			break;
++		}
 +
 +		ret = 0;
 +		memcpy(buf + copied, bounce + offs, n);
@@ -326,26 +331,32 @@ Subject: [PATCH] mtd: spinand: 严格只读下按内核参数只读开放 OTP �
 + * spinand_strict_otp_init() - Expose the OTP area of a strict read-only chip
 + * @spinand: the spinand device
 + *
-+ * spinand.strict_otp_read=1 且芯片带 SPINAND_STRICT_OTP_READ 时，先核对探测时读到的 B0h 恰为 0x10（不是就不开放 OTP，比如之前的固件置了 AVBP_LD_EN），再把出厂 OTP 区整个读一遍自检：读成功才装上 OTP 的 info 与 read 方法（芯片的 OTP ops 只提供这两样，写、锁、擦不装）；出厂区有页 ECC 纠不过来时只装用户区的（探测时 mtd_otp_nvmem_add() 会把出厂区再读一遍，读出错就让整片探测失败）；别的读失败与自检缓冲分配不到时只报出、不开放 OTP，主阵列照常可读。只有读路径被关掉（进入前 B0h 已不是探测时的 0x10，或退出 OTP 模式写回与 RESET 都回不到 0x10）时返回错误，让探测失败：这时主阵列的读也不可信。
++ * spinand.strict_otp_read=1 且芯片带 SPINAND_STRICT_OTP_READ 时，先核对探测时读到的 B0h 恰为 0x10（不是就不开放 OTP，比如之前的固件置了 SkyHigh 的 AVBP_LD_EN，或留下了 HeYangTek 的保留位 bit3），再把一个区整个读一遍自检：有出厂区的芯片读出厂区，只有用户区的芯片（如 HeYangTek HYF2GQ4UAACAE）读用户区。自检读成功才装上 OTP 的 info 与 read 方法（芯片的 OTP ops 只提供这两样，写、锁、擦不装）。出厂区有页 ECC 纠不过来时只装用户区的（探测时 mtd_otp_nvmem_add() 会把出厂区再读一遍，读出错就让整片探测失败）；只有用户区的芯片自检有页纠不过来时照常装上（mtd_otp_nvmem_add() 不读用户区，坏页留到读的时候报 -EBADMSG）。别的读失败与自检缓冲分配不到时只报出、不开放 OTP，主阵列照常可读。只有读路径被关掉（进入前 B0h 已不是探测时的 0x10，或退出 OTP 模式写回与 RESET 都回不到 0x10）时返回错误，让探测失败：这时主阵列的读也不可信。
 + *
 + * Return: 0 unless the read path had to be disabled (-EIO).
 + */
 +int spinand_strict_otp_init(struct spinand_device *spinand)
 +{
++	const struct spinand_fact_otp_ops *fact_ops = spinand->fact_otp->ops;
 +	const struct spinand_user_otp_ops *user_ops = spinand->user_otp->ops;
 +	struct device *dev = &spinand->spimem->spi->dev;
 +	struct nand_device *nand = spinand_to_nand(spinand);
 +	struct mtd_info *mtd = spinand_to_mtd(spinand);
-+	size_t size, retlen;
++	size_t fact_size = 0, user_size = 0, size, retlen;
++	bool check_fact;
 +	int ret;
 +	u8 *buf;
 +
 +	if (!strict_otp_read)
 +		return 0;
 +
++	if (fact_ops && fact_ops->info && fact_ops->read)
++		fact_size = spinand_fact_otp_size(spinand);
++	if (user_ops && user_ops->info && user_ops->read)
++		user_size = spinand_user_otp_size(spinand);
++
 +	if (!(spinand->flags & SPINAND_STRICT_OTP_READ) ||
-+	    nand->memorg.ntargets != 1 ||
-+	    !spinand->fact_otp->ops || !spinand_fact_otp_size(spinand)) {
++	    nand->memorg.ntargets != 1 || (!fact_size && !user_size)) {
 +		dev_info(dev, "strict_otp_read: not supported on this chip\n");
 +		return 0;
 +	}
@@ -356,30 +367,33 @@ Subject: [PATCH] mtd: spinand: 严格只读下按内核参数只读开放 OTP �
 +		return 0;
 +	}
 +
-+	size = spinand_fact_otp_size(spinand);
++	check_fact = fact_size != 0;
++	size = check_fact ? fact_size : user_size;
 +	buf = kmalloc(size, GFP_KERNEL);
 +	if (!buf)
 +		return 0;
 +
 +	mutex_lock(&spinand->lock);
-+	ret = spinand_strict_otp_read(spinand, 0, size, &retlen, buf, true);
++	ret = spinand_strict_otp_read(spinand, 0, size, &retlen, buf, check_fact);
 +	mutex_unlock(&spinand->lock);
 +	kfree(buf);
 +
 +	if (!spinand->read_ready)
 +		return -EIO;
 +
-+	if (ret == -EBADMSG && user_ops && user_ops->info && user_ops->read) {
++	if (ret == -EBADMSG && check_fact && user_size) {
 +		mtd->_get_user_prot_info = spinand_mtd_user_otp_info;
 +		mtd->_read_user_prot_reg = spinand_mtd_user_otp_read;
 +		dev_warn(dev, "strict_otp_read: factory OTP has uncorrectable pages, only user OTP exposed read-only, %zu bytes\n",
-+			 spinand_user_otp_size(spinand));
++			 user_size);
 +		return 0;
 +	}
 +
-+	if (ret) {
-+		dev_err(dev, "strict_otp_read: factory OTP self-check failed (%d), OTP not exposed\n",
-+			ret);
++	if (ret == -EBADMSG && !check_fact) {
++		dev_warn(dev, "strict_otp_read: user OTP has uncorrectable pages, reads of them return -EBADMSG\n");
++	} else if (ret) {
++		dev_err(dev, "strict_otp_read: %s OTP self-check failed (%d), OTP not exposed\n",
++			check_fact ? "factory" : "user", ret);
 +		return 0;
 +	}
 +
@@ -388,7 +402,7 @@ Subject: [PATCH] mtd: spinand: 严格只读下按内核参数只读开放 OTP �
 +		return ret;
 +
 +	dev_info(dev, "strict_otp_read: OTP exposed read-only, factory %zu bytes, user %zu bytes\n",
-+		 size, spinand->user_otp->ops ? spinand_user_otp_size(spinand) : 0);
++		 fact_size, user_size);
 +	return 0;
 +}
 +
@@ -410,18 +424,19 @@ Subject: [PATCH] mtd: spinand: 严格只读下按内核参数只读开放 OTP �
  /* status register */
  #define REG_STATUS		0xc0
  #define STATUS_BUSY		BIT(0)
-@@ -419,6 +425,10 @@
+@@ -419,6 +425,11 @@
  #define SPINAND_HAS_PROG_PLANE_SELECT_BIT		BIT(2)
  #define SPINAND_HAS_READ_PLANE_SELECT_BIT		BIT(3)
  #define SPINAND_NO_RAW_ACCESS				BIT(4)
 +/*
 + * OTP 区只在严格只读（闪存节点 read-only）且内核命令行带 spinand.strict_otp_read=1 时开放、只读：读时配置寄存器在 SPINAND_STRICT_OTP_CFG_NORMAL 与 SPINAND_STRICT_OTP_CFG_OTP 之间切换，每次切换都读回核对；按页连同 OOB 一起、片上 ECC 开着读。非严格只读时这类芯片不开放 OTP。取高位，避开上游以后新增的标志。
++ * 加这个标志的前提要逐条对着芯片的数据手册核过：配置寄存器 B0h 的 bit6 置 1 进 OTP 区、bit4 是片上 ECC 开关，0x10 与 0x50 不碰别的位（锁定、保护、四线一类）；芯片的 OTP ops 只给 info 与 read，read 调 spinand_strict_otp_read()。出厂区与用户区可以只有其一。
 + */
 +#define SPINAND_STRICT_OTP_READ				BIT(16)
  
  /**
   * struct spinand_ondie_ecc_conf - private SPI-NAND on-die ECC engine structure
-@@ -833,4 +843,10 @@
+@@ -833,4 +844,10 @@
  
  int spinand_set_mtd_otp_ops(struct spinand_device *spinand);
  
