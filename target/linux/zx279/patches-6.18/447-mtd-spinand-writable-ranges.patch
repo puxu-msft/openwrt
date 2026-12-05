@@ -1,0 +1,301 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] mtd: spinand: 闪存节点按 writable-ranges 只在区间里写页与擦块
+
+441 的严格只读之外加一种工作方式，给 F7615MV3 的板载 OpenWrt 用（zte-f7615mv3 的 docs/12 §5.1）：闪存节点没有 read-only、有 writable-ranges 时（U-Boot 在板载一级与安装启动时去掉 read-only），
+
+- 配置寄存器照严格只读处理：不写特性寄存器（片上 ECC 固定开、不开连续读与读重试、不挂 OTP ops、不解锁块保护），探测时同样核 OTP 关、ECC 开、不忙、写使能锁存位为 0；只登记 fixed-partitions 里的分区；
+- 写页与擦块的入口（spinand_write_page()、spinand_erase()；标坏块也经写页）先核页号在一块之内（发出的行地址就在判定的那一块里）、所在的整块完整落在 writable-ranges 的某一段里，否则 -EROFS；写使能只在区间可写时放行；
+- 区间是 <字节偏移 字节数> 的 u32 对、1 到 8 段，按擦除块对齐、在器件之内（判定在新文件 include/linux/mtd/spinand-write-ranges.h，纯函数，与主机侧测试共用）；另要求单 die、探测时块保护寄存器 A0h 恰为 0（按区间写不去改它；锁着时写会在芯片上失败，UBI 会把块当坏块）；任一条不满足时闪存照严格只读工作、MTD 不可写，并说明原因；满足时在登记分区之前把 MTD 主设备标成可写，分区照设备树的 read-only 各自派生；
+- OTP 读（445 的 spinand.strict_otp_read）只给闪存节点带 read-only 的严格只读，按区间写时不开放：为此在 spinand_init() 里调 spinand_strict_otp_init() 的那一处加了一个条件，带 read-only 时行为不变。
+带 read-only 时（F7615MV3 的缺省与 F7610M）行为与本补丁之前相同。这一层与控制器的写入门（582）各自拦：可写区间出自同一份设备树，拒写清单只在控制器那一层。
+
+类别：长远可用方案。边界：区间按 MTD 主设备的字节偏移判，不支持多 die；块保护锁着时不写、也不去解锁。根因归属：不适用（新增能力）。适用范围：spinand 核心（公共/基础，只在设备树声明时起作用）。验证层级：主机侧测试（区间判定，zte-f7615mv3 的 tools/openwrt/sfc-gate-hosttest.sh）、内核编译（W=1，CONFIG_WERROR）；上机见 zte-f7615mv3 的 docs/12 §6.2 S1。
+
+--- a/Documentation/devicetree/bindings/mtd/spi-nand.yaml
++++ b/Documentation/devicetree/bindings/mtd/spi-nand.yaml
+@@ -18,6 +18,8 @@
+             - read-only
+         - required:
+             - partitions-only
++        - required:
++            - writable-ranges
+     then:
+       required:
+         - partitions
+@@ -49,6 +51,16 @@
+       registered, so parser failure cannot expose the whole chip.
+       上面“不改特性寄存器”有一处例外：支持的芯片上，内核参数 spinand.strict_otp_read=1 把 OTP 区以只读方式开放，为此只把配置寄存器在平时的值与 OTP 访问的值之间切换，每次切换都读回核对；切回平时的值读回不对时发一次 RESET 再核对，仍不对就停掉全部读。
+ 
++  writable-ranges:
++    description:
++      没有 read-only 时，按区间写：特性寄存器照 read-only 的严格只读处理（不写特性寄存器、片上 ECC 固定开、不开放 OTP），写页与擦块只在所在的整块完整落在这些区间里时才发；每段 <字节偏移 字节数>，按擦除块对齐、在器件之内，最多 8 段。另要求单 die、探测时块保护寄存器为全解锁；任一条不满足时闪存照 read-only 工作。与 read-only 一样只登记 fixed-partitions 里的分区。带 read-only 时不起作用。
++    $ref: /schemas/types.yaml#/definitions/uint32-matrix
++    maxItems: 8
++    items:
++      items:
++        - description: 起点（字节）
++        - description: 长度（字节）
++
+   partitions-only:
+     type: boolean
+     description:
+--- a/drivers/mtd/nand/spi/core.c
++++ b/drivers/mtd/nand/spi/core.c
+@@ -436,7 +436,7 @@
+ {
+ 	struct spi_mem_op op = SPINAND_WR_EN_1S_0_0_OP;
+ 
+-	if (spinand->strict_read_only)
++	if (spinand->strict_read_only && !spinand->range_writable)
+ 		return -EROFS;
+ 
+ 	return spi_mem_exec_op(spinand->spimem, &op);
+@@ -795,6 +795,36 @@
+  * Return: 0 or a positive number of bitflips corrected on success.
+  * A negative error code otherwise.
+  */
++/*
++ * 写页与擦块的入口检查。严格只读：没有 range_writable 时一律 -EROFS；有时页号要在一块之内（发出的行地址就是这一块里的页，与判定的块是同一块），所在的整块要完整落在 write_ranges 的某一段里（闪存节点的 writable-ranges，探测时已核过按块对齐、在器件之内）。不是严格只读时（上游的可写模式）不设限。
++ */
++static int spinand_check_write_range(struct spinand_device *spinand,
++				     const struct nand_pos *pos)
++{
++	struct nand_device *nand = spinand_to_nand(spinand);
++	struct nand_pos block = *pos;
++	u64 offs;
++
++	if (!spinand->strict_read_only)
++		return 0;
++	if (!spinand->range_writable)
++		return -EROFS;
++	if (pos->page >= nanddev_pages_per_eraseblock(nand))
++		return -EROFS;
++
++	block.page = 0;
++	offs = nanddev_pos_to_offs(nand, &block);
++	if (spinand_write_range_contains(spinand->write_ranges,
++					 spinand->nr_write_ranges, offs,
++					 nanddev_eraseblock_size(nand)))
++		return 0;
++
++	dev_err_ratelimited(&spinand->spimem->spi->dev,
++			    "writable-ranges: refused a write to the block at 0x%llx\n",
++			    offs);
++	return -EROFS;
++}
++
+ int spinand_write_page(struct spinand_device *spinand,
+ 		       const struct nand_page_io_req *req)
+ {
+@@ -802,8 +832,9 @@
+ 	u8 status;
+ 	int ret;
+ 
+-	if (spinand->strict_read_only)
+-		return -EROFS;
++	ret = spinand_check_write_range(spinand, &req->pos);
++	if (ret)
++		return ret;
+ 
+ 	ret = nand_ecc_prepare_io_req(nand, (struct nand_page_io_req *)req);
+ 	if (ret)
+@@ -1206,8 +1237,9 @@
+ 	u8 status;
+ 	int ret;
+ 
+-	if (spinand->strict_read_only)
+-		return -EROFS;
++	ret = spinand_check_write_range(spinand, pos);
++	if (ret)
++		return ret;
+ 
+ 	ret = spinand_select_target(spinand, pos->target);
+ 	if (ret)
+@@ -1907,8 +1939,11 @@
+ 	if (spinand->strict_read_only) {
+ 		spinand->read_ready = true;
+ 
+-		/* OTP 读要用上面就绪的读路径；读路径因 B0h 回不到 0x10 被关掉时返回错误，探测失败 */
+-		ret = spinand_strict_otp_init(spinand);
++		/*
++		 * OTP 读要用上面就绪的读路径；读路径因 B0h 回不到 0x10 被关掉时返回错误，探测失败。
++		 * 按区间写的闪存（range_mode）不开放 OTP 读：OTP 读只给闪存节点带 read-only 的严格只读。
++		 */
++		ret = spinand->range_mode ? 0 : spinand_strict_otp_init(spinand);
+ 		if (ret) {
+ 			spinand->read_ready = false;
+ 			goto err_cleanup_ecc_engine;
+@@ -1943,6 +1978,57 @@
+ 	kfree(spinand->scratchbuf);
+ }
+ 
++/*
++ * 按区间写（闪存节点带 writable-ranges、不带 read-only）：配置寄存器照严格只读处理（不写特性寄存器、片上 ECC 固定开、不开连续读与读重试、不挂 OTP），写页与擦块只在 writable-ranges 的区间里放行（spinand_check_write_range()）。
++ * 区间是 <字节偏移 字节数> 的 u32 对，1 到 SPINAND_MAX_WRITE_RANGES 段，按擦除块对齐、在器件之内；另要求单 die、块保护寄存器（A0h）恰为 0（全解锁：按区间写不去改它，锁着时写会在芯片上失败）。
++ * 任一条不满足就保持严格只读（MTD 不可写），说明原因，闪存照常可读。
++ */
++static void spinand_setup_write_ranges(struct spinand_device *spinand)
++{
++	struct device *dev = &spinand->spimem->spi->dev;
++	struct nand_device *nand = spinand_to_nand(spinand);
++	struct mtd_info *mtd = spinand_to_mtd(spinand);
++	struct spinand_write_range *r = spinand->write_ranges;
++	u32 cells[2 * SPINAND_MAX_WRITE_RANGES];
++	unsigned int i;
++	u8 protection = 0;
++	int n, ret;
++
++	n = device_property_count_u32(dev, "writable-ranges");
++	if (n <= 0 || n % 2 || n > (int)ARRAY_SIZE(cells) ||
++	    device_property_read_u32_array(dev, "writable-ranges", cells, n)) {
++		dev_err(dev, "writable-ranges is not 1 to %d <start size> pairs; staying read-only\n",
++			SPINAND_MAX_WRITE_RANGES);
++		return;
++	}
++	for (i = 0; i < n / 2; i++) {
++		r[i].start = cells[2 * i];
++		r[i].size = cells[2 * i + 1];
++	}
++	if (spinand_write_ranges_validate(r, n / 2, nanddev_size(nand),
++					  nanddev_eraseblock_size(nand))) {
++		dev_err(dev, "writable-ranges are empty, not block aligned or beyond the device; staying read-only\n");
++		return;
++	}
++	if (nand->memorg.ntargets != 1) {
++		dev_err(dev, "writable-ranges supports single-die chips only; staying read-only\n");
++		return;
++	}
++	ret = spinand_read_reg_op(spinand, REG_BLOCK_LOCK, &protection);
++	if (ret || protection) {
++		dev_err(dev, "block protection register 0x%02x (%d): blocks are locked; staying read-only\n",
++			protection, ret);
++		return;
++	}
++
++	spinand->nr_write_ranges = n / 2;
++	spinand->range_writable = true;
++	mtd->flags |= MTD_WRITEABLE;
++	for (i = 0; i < spinand->nr_write_ranges; i++)
++		dev_info(dev, "writable range %u: 0x%llx+0x%llx (program and erase allowed only here)\n",
++			 i, r[i].start, r[i].size);
++}
++
+ static int spinand_probe(struct spi_mem *mem)
+ {
+ 	static const char * const ofpart_types[] = { "ofpart", NULL };
+@@ -1961,6 +2047,11 @@
+ 	spinand->spimem = mem;
+ 	spinand->strict_read_only =
+ 		device_property_read_bool(&mem->spi->dev, "read-only");
++	/* writable-ranges 只在没有 read-only 时起作用：配置寄存器照严格只读处理，写在探测之后按区间放开 */
++	spinand->range_mode = !spinand->strict_read_only &&
++		device_property_present(&mem->spi->dev, "writable-ranges");
++	if (spinand->range_mode)
++		spinand->strict_read_only = true;
+ 	partitions_only = spinand->strict_read_only ||
+ 		device_property_read_bool(&mem->spi->dev, "partitions-only");
+ 	spi_mem_set_drvdata(mem, spinand);
+@@ -1973,6 +2064,10 @@
+ 	if (ret)
+ 		return ret;
+ 
++	/* 分区登记之前定下 MTD 可不可写：分区照主设备的标志派生 */
++	if (spinand->range_mode)
++		spinand_setup_write_ranges(spinand);
++
+ 	if (partitions_only) {
+ 		partitions = of_get_child_by_name(mem->spi->dev.of_node,
+ 						  "partitions");
+--- /dev/null
++++ b/include/linux/mtd/spinand-write-ranges.h
+@@ -0,0 +1,52 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * SPI-NAND 的按区间写：闪存节点带 writable-ranges、不带 read-only 时，spinand 核心只在写页与擦块所在的整块完整落在这些区间里时才往下发（spinand.h 的 range_writable）。
++ *
++ * 纯判定，spinand 核心与主机侧测试共用；在内核外包含时由包含者提供 u64、bool 与 EINVAL。
++ */
++#ifndef __LINUX_MTD_SPINAND_WRITE_RANGES_H
++#define __LINUX_MTD_SPINAND_WRITE_RANGES_H
++
++#ifdef __KERNEL__
++#include <linux/errno.h>
++#include <linux/types.h>
++#endif
++
++#define SPINAND_MAX_WRITE_RANGES	8
++
++struct spinand_write_range {
++	u64 start;	/* 字节偏移 */
++	u64 size;	/* 字节数 */
++};
++
++/* [offs, offs + len) 完整落在某一段里 */
++static inline bool spinand_write_range_contains(const struct spinand_write_range *r,
++						unsigned int n, u64 offs, u64 len)
++{
++	unsigned int i;
++
++	for (i = 0; i < n; i++)
++		if (offs >= r[i].start && len <= r[i].size &&
++		    offs - r[i].start <= r[i].size - len)
++			return true;
++	return false;
++}
++
++/* 1..SPINAND_MAX_WRITE_RANGES 段，每段非空、起点与长度按块对齐、整段在器件之内；返回 0 或 -EINVAL */
++static inline int spinand_write_ranges_validate(const struct spinand_write_range *r,
++						unsigned int n, u64 dev_size,
++						u64 block_size)
++{
++	unsigned int i;
++
++	if (!n || n > SPINAND_MAX_WRITE_RANGES || !block_size)
++		return -EINVAL;
++	for (i = 0; i < n; i++)
++		if (!r[i].size || r[i].start % block_size ||
++		    r[i].size % block_size || r[i].start > dev_size ||
++		    r[i].size > dev_size - r[i].start)
++			return -EINVAL;
++	return 0;
++}
++
++#endif
+--- a/include/linux/mtd/spinand.h
++++ b/include/linux/mtd/spinand.h
+@@ -13,6 +13,7 @@
+ #include <linux/device.h>
+ #include <linux/mtd/mtd.h>
+ #include <linux/mtd/nand.h>
++#include <linux/mtd/spinand-write-ranges.h>
+ #include <linux/spi/spi.h>
+ #include <linux/spi/spi-mem.h>
+ 
+@@ -705,8 +706,15 @@
+  * @user_otp: SPI NAND user OTP info.
+  * @read_retries: the number of read retry modes supported
+  * @set_read_retry: Enable/disable the read retry feature
+- * @strict_read_only: reject all operations that can mutate the device
++ * @strict_read_only: reject all operations that can mutate the device, except
++ *		      program and erase inside @write_ranges when @range_writable
+  * @read_ready: the post-reset read-only configuration has been validated
++ * @range_mode: the flash node has writable-ranges and no read-only property;
++ *		configuration registers are handled as in @strict_read_only
++ * @range_writable: @write_ranges validated and blocks unlocked at probe;
++ *		    program and erase are allowed inside them only
++ * @nr_write_ranges: number of entries in @write_ranges
++ * @write_ranges: byte ranges (block aligned) that may be programmed and erased
+  */
+ struct spinand_device {
+ 	struct nand_device base;
+@@ -751,6 +759,10 @@
+ 
+ 	bool strict_read_only;
+ 	bool read_ready;
++	bool range_mode;
++	bool range_writable;
++	unsigned int nr_write_ranges;
++	struct spinand_write_range write_ranges[SPINAND_MAX_WRITE_RANGES];
+ };
+ 
+ /**
