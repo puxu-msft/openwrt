@@ -60,7 +60,7 @@
 		};
 
 		/*
-		 * 崩溃现场（pstore/ramoops）：oops、panic 与锁死检测触发的 panic 写进前 512 KiB 的 4 条记录，控制台输出写进后 512 KiB，交接后挂死、被看门狗复位回原厂系统后，在原厂系统里用 U 盘上的 ramoops-read.sh 只读读出（或下次我们的内核起来时由 /sys/fs/pstore 读出）。
+		 * 崩溃现场（pstore/ramoops）：oops、panic 与锁死检测触发的 panic 写进前 512 KiB 的 4 条记录，控制台输出写进后 512 KiB，挂死后被看门狗复位，下次我们的内核起来时由 /sys/fs/pstore 读出（DDR 跨看门狗到期复位保留，docs/08 §9 末；原厂系统自 docs/12 §6 的 S2 起不再起来）。
 		 * 放在 0x84400000：在本内核的 memory 节点里、离 kexec 的各段（0x80c00000 起到 0x82010000）够远；原厂这一侧，U-Boot 把内核与设备树放在开头 64 MiB 以内（原厂设备树落在 0x83ff3000，iomem 的 reserved），自身在内存顶端（bootargs 的 patch=9ff70000），原厂 5.4 内核的 memblock 从顶往下分（0x97dff000–0x983fffff），页分配器先给高地址，这一段在原厂开机后最晚被用到。热复位后是否原样保留、原厂开机后多久被覆盖都未实测，读出的签名会说明。
 		 */
 		ramoops@84400000 {
@@ -69,6 +69,15 @@
 			record-size = <0x20000>;
 			console-size = <0x80000>;
 			ecc-size = <16>;
+		};
+
+		/*
+		 * 交接记录区（16 KiB，紧挨 ramoops 之后）：跨 TOPCRM 整机复位与看门狗到期复位保留、冷启动不保留（docs/08 §9 末），启动链各级经它传话——+0x0 是自研 U-Boot 的 reset_cpu 写的复位标记，+0x4 上机工具的哨兵，NAND 一级的 nand_check 把 crc32 存在 +0x1008，以后的一次性启动请求块计划放 +0x3f80（docs/12 §4.4）。
+		 * 起点与长度同自研 U-Boot 控制 DT 的 u-boot,handoff-record = <0x84500000 0x4000>，也同 F7610M 的 handoff-record@84500000。no-map：本内核不映射、不分配它，跨热复位要留的内容不会被当普通内存冲掉。
+		 */
+		handoff-record@84500000 {
+			reg = <0x0 0x84500000 0x0 0x4000>;
+			no-map;
 		};
 	};
 };
@@ -148,22 +157,22 @@
  *   - 闪存的 writable-ranges（补丁 447）：配置寄存器照严格只读处理，写页与擦块再按同一组区间判一次；块保护寄存器不是全解锁时不放开写；
  *   - 分区：只有 UBI 分区不带 read-only，保留区、整片视图、wlan 与 nandstage 照旧只读；每份构建只有一个 UBI 分区，盖住它自己的那一段。
  * zte,redline-ranges 是独立的一层，不从 device.yaml 的 boot.nand_layout 推出，写死：[0, 0x900000) 是原厂首级、原厂 U-Boot 与它的 env 区、others、parameter tags、wlan，[0xfc00000, 0x10000000) 是 NAND 一级；tools/openwrt/check-images.py 同样写死核对（docs/12 §5.1“独立的一层”）。
- * 可写区间与分区按 boot.nand_layout（docs/12 §3.1，mtd4 原样只读保留，用户 2026-12-06 定）。S1–S5 的试验构建只有试装段 [0x4300000, 0xfc00000) 这一个 UBI 分区 ubi_trial，可写区间只放它，不定义 ubi_main：试装期 [0x900000, 0x4300000) 还是原厂内容，定义了 ubi_main，按名字挂它的（自研 U-Boot 的 boot_ubi、ubi.mtd=ubi_main）会因为 UBI 只看块头而挂上试装段里的 UBI、“半成功”地起来，不定义就干脆找不到。S6 之前换成终态：分区 ubi_trial 换成 ubi_main [0x900000, 0xfc00000)，可写区间跟着换。
+ * 可写区间与分区按 boot.nand_layout 的终态（docs/12 §3.1，mtd4 原样只读保留，用户 2026-12-06 定）：唯一的 UBI 分区是 ubi_main [0x900000, 0xfc00000)，可写区间恰是这一段。S1–S5 验收板载路径用的试装段 ubi_trial [0x4300000, 0xfc00000) 在 S6 收进 ubi_main，不再定义：两个 UBI 分区并存时，按名字挂 ubi_main 的（自研 U-Boot 的 boot_ubi、ubi.mtd=ubi_main）会因为 UBI 只看块头而挂上另一段里的 UBI（docs/12 §6，check-images.py 拒绝两个并存）。
  *
  * 内核配置开了 UBI、UBIFS 与按名字把 rootfs 卷当根（zx279133 的 config-6.18），mtdblock 与 JFFS2 照旧关；分区名避开 ubi、data、rootfs，不触发 OpenWrt 的自动挂 UBI 与按名字取根。
  * 总线照原厂运行时设备树的 spi-flash@0 单线收发（runtime-dts:1370–1372）；SPI 时钟沿用原厂设好的，驱动不设（补丁 440，分频位见 docs/TASKS.md 的待核项①）。
- * dtsi 里 SR1010 的分区表删掉；整片视图用 partition@0（与 dtsi 里删掉的节点同名，dtc 放回原位）才排在最前，是 mtd0，其余按下面的次序：mtd1 u-boot、mtd2 others、mtd3 parameter tags、mtd4 wlan、mtd5 UBI 分区（S1–S5 是 ubi_trial，终态是 ubi_main）、mtd6 nandstage。
+ * dtsi 里 SR1010 的分区表删掉；整片视图用 partition@0（与 dtsi 里删掉的节点同名，dtc 放回原位）才排在最前，是 mtd0，其余按下面的次序：mtd1 u-boot、mtd2 others、mtd3 parameter tags、mtd4 wlan、mtd5 ubi_main、mtd6 nandstage。
  */
 &spifc {
 	zte,read-only;
 	zte,writable-geometry = <2048 64 2048>;
-	zte,writable-ranges = <0x4300000 0xb900000>;
+	zte,writable-ranges = <0x900000 0xf300000>;
 	zte,redline-ranges = <0x0 0x900000>, <0xfc00000 0x400000>;
 	status = "okay";
 
 	flash@0 {
 		read-only;
-		writable-ranges = <0x4300000 0xb900000>;
+		writable-ranges = <0x900000 0xf300000>;
 		spi-tx-bus-width = <1>;
 		spi-rx-bus-width = <1>;
 		/delete-node/ partitions;
@@ -231,10 +240,10 @@
 				};
 			};
 
-			/* S1–S5 的试装段（kernel、rootfs、rootfs_data 三个卷）：原 kernel2 去掉开头 4 MiB、osgi1、osgi2、plugin_data 去掉片尾 4 MiB，与原厂系统所在的 A 段不冲突；可写区间只放这一段。S6 换成终态的 ubi_main [0x900000, 0xfc00000) */
-			partition@4300000 {
-				label = "ubi_trial";
-				reg = <0x4300000 0xb900000>;
+			/* 板载系统的 UBI（kernel、rootfs、rootfs_data 三个卷，docs/12 §3.2）：原厂的 usercfg、middle、kernel1/rootfs1、kernel2、osgi1、osgi2 与 plugin_data 去掉片尾 4 MiB 的部分；可写区间就是这一段 */
+			partition@900000 {
+				label = "ubi_main";
+				reg = <0x900000 0xf300000>;
 			};
 
 			/* NAND 一级：写入段 [0xfc00000, 0xfe20000) 只在原厂 U-Boot 提示符下经 uboot-nandstage.py 写，其余给坏块后移 */
