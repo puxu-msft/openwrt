@@ -1,0 +1,416 @@
+#!/bin/sh
+# F7610M 启动控制块（0x84503fc0，64 B，handoff-record@84500000 末尾 64 B）的读写工具。
+# 协议常量与布局的单一真源在 devices/openwrt/zte-f7610m/tools/uboot-persist/boot_control.h，
+# 由 tools/openwrt/test-bootctrl.py 离线交叉核对；任何字段修改须与选择存根和自研 U-Boot 同步。
+#
+# 用法：
+#   f7610m-bootctrl [--addr <十六进制> --no-dt-check] <status|clear-attempts|vendor-once [--reboot]|clear-vendor|clear>
+#
+# 环境变量（供主机单测隔离真实设备，正常设备上不设）：
+#   F7610M_BOOTCTRL_DEVMEM    devmem 命令路径（缺省 devmem）
+#   F7610M_BOOTCTRL_MEMDEV    /dev/mem 字符设备路径（缺省 /dev/mem；设了 DEVMEM 桩时跳过 -c 检查）
+#   F7610M_BOOTCTRL_DT_REG    handoff-record 的 reg 文件路径
+#   F7610M_BOOTCTRL_DT_NOMAP  handoff-record 的 no-map 文件路径
+#   F7610M_BOOTCTRL_DT_STATUS handoff-record 的 status 文件路径
+#   F7610M_BOOTCTRL_DT_SRC    chosen/homeiot,boot-source 路径
+#   F7610M_BOOTCTRL_BOARD     覆盖板名（缺省读 /tmp/sysinfo/board_name）
+#   F7610M_BOOTCTRL_REBOOT    覆盖 reboot 命令（缺省 reboot）
+#   F7610M_BOOTCTRL_LOCKDIR   写操作互斥锁目录（缺省 /run/f7610m-bootctrl.lock）
+
+set -eu
+
+BC_ADDR=0x84503fc0
+BC_SIZE=64
+HANDOFF_BASE=0x84500000
+HANDOFF_SIZE=0x4000
+BC_OFF_TAG=0x00
+BC_OFF_VERSION=0x04
+BC_OFF_VENDOR=0x08
+BC_OFF_VENDOR_INV=0x0c
+BC_OFF_ATTEMPTS=0x10
+BC_OFF_ATTEMPTS_INV=0x14
+BC_OFF_ENTERED=0x18
+BC_OFF_ENTERED_INV=0x1c
+
+BC_TAG=0x48424331
+BC_VERSION=0x00000001
+BC_VENDOR_ONCE=0x564e4452
+BC_ENTERED=0x53454c45
+BC_ATTEMPT_LIMIT=3
+BC_ZERO=0x00000000
+BC_ONES=0xffffffff
+
+EXPECTED_BOARD="zte,f7610m"
+DEFAULT_DT_DIR="/proc/device-tree/reserved-memory/handoff-record@84500000"
+DEFAULT_DT_SRC="/proc/device-tree/chosen/homeiot,boot-source"
+
+DEVMEM_CMD="${F7610M_BOOTCTRL_DEVMEM:-devmem}"
+MEMDEV="${F7610M_BOOTCTRL_MEMDEV:-/dev/mem}"
+DT_REG="${F7610M_BOOTCTRL_DT_REG:-$DEFAULT_DT_DIR/reg}"
+DT_NOMAP="${F7610M_BOOTCTRL_DT_NOMAP:-$DEFAULT_DT_DIR/no-map}"
+DT_STATUS="${F7610M_BOOTCTRL_DT_STATUS:-$DEFAULT_DT_DIR/status}"
+DT_SRC="${F7610M_BOOTCTRL_DT_SRC:-$DEFAULT_DT_SRC}"
+REBOOT_CMD="${F7610M_BOOTCTRL_REBOOT:-reboot}"
+LOCK_DIR="${F7610M_BOOTCTRL_LOCKDIR:-/run/f7610m-bootctrl.lock}"
+LOCK_HELD=0
+
+release_lock() {
+	if [ "$LOCK_HELD" -eq 1 ]; then
+		rmdir "$LOCK_DIR" 2>/dev/null || :
+		LOCK_HELD=0
+	fi
+}
+
+acquire_lock() {
+	tries=0
+	while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+		tries=$((tries + 1))
+		[ "$tries" -lt 50 ] || die "无法取得写锁 $LOCK_DIR（有并发 f7610m-bootctrl 正在运行或残留锁目录）"
+		sleep 0.1 2>/dev/null || sleep 1
+	done
+	LOCK_HELD=1
+	trap release_lock EXIT INT TERM
+}
+
+die() {
+	printf 'f7610m-bootctrl: %s\n' "$*" >&2
+	exit 1
+}
+
+usage() {
+	cat >&2 <<'EOF'
+用法：f7610m-bootctrl [--addr <0x...> --no-dt-check] <命令>
+  status                   只读打印控制块字段与启动来源
+  clear-attempts           标签与版本有效时清 attempts 与 entered（不动 vendor）；无效或已清零时不写
+  vendor-once [--reboot]   置“下次回原厂一次”（标签版本无效时先整块初始化），可选验证通过后 reboot
+  clear-vendor             标签与版本有效时清 vendor 标记
+  clear                    整块重置为合法全清状态（HBC1 / v1 / 全清）
+EOF
+	exit 2
+}
+
+inv32() {
+	printf '0x%08x' "$(( 0xffffffff ^ ($1) ))"
+}
+
+norm32() {
+	printf '0x%08x' "$(( ($1) & 0xffffffff ))"
+}
+
+read_board() {
+	if [ -n "${F7610M_BOOTCTRL_BOARD+x}" ]; then
+		printf '%s' "$F7610M_BOOTCTRL_BOARD"
+		return 0
+	fi
+	if [ -r /tmp/sysinfo/board_name ]; then
+		tr -d '\r\n' < /tmp/sysinfo/board_name
+		return 0
+	fi
+	printf ''
+}
+
+check_devmem_ready() {
+	command -v "$DEVMEM_CMD" >/dev/null 2>&1 || die "找不到 devmem 命令：$DEVMEM_CMD"
+	if [ -z "${F7610M_BOOTCTRL_DEVMEM+x}" ]; then
+		[ -c "$MEMDEV" ] || die "缺少字符设备 $MEMDEV（内核未开 CONFIG_DEVMEM）"
+	fi
+}
+
+resolve_addr() {
+	if [ "$NO_DT_CHECK" -eq 1 ]; then
+		[ -n "$EXPLICIT_ADDR" ] || die "--no-dt-check 必须配合 --addr <十六进制地址>"
+		case "$EXPLICIT_ADDR" in
+			0x[0-9a-fA-F]*|0X[0-9a-fA-F]*)
+				stripped="${EXPLICIT_ADDR#0[xX]}"
+				case "$stripped" in
+					""|*[!0-9a-fA-F]*) die "非法地址：$EXPLICIT_ADDR" ;;
+				esac
+				[ "${#stripped}" -le 8 ] || die "地址超出 32 位：$EXPLICIT_ADDR"
+				;;
+			*) die "非法地址：$EXPLICIT_ADDR" ;;
+		esac
+		BC_ADDR_NUM="$(( EXPLICIT_ADDR ))"
+		[ "$BC_ADDR_NUM" -gt 0 ] || die "地址不能为 0：$EXPLICIT_ADDR"
+		[ "$(( BC_ADDR_NUM & 0x3f ))" -eq 0 ] || die "控制块地址必须 64 字节对齐：$EXPLICIT_ADDR"
+		BC_ADDR_ACTIVE="$(printf '0x%08x' "$BC_ADDR_NUM")"
+		return 0
+	fi
+
+	[ -z "$EXPLICIT_ADDR" ] || die "使用 --addr 须显式带上 --no-dt-check"
+	board="$(read_board)"
+	[ "$board" = "$EXPECTED_BOARD" ] || die "当前板型不是 $EXPECTED_BOARD（实为 '${board:-未知}'），拒绝操作控制块"
+	[ -f "$DT_REG" ] || die "设备树缺少 $DT_REG"
+	[ -e "$DT_NOMAP" ] || die "设备树交接记录区缺少 no-map 属性（$DT_NOMAP），拒绝按非映射区写入"
+	if [ -f "$DT_STATUS" ]; then
+		st="$(tr -d '\0\r\n' < "$DT_STATUS")"
+		case "$st" in
+			okay|ok) ;;
+			*) die "设备树交接记录区未启用（status='$st'），内核可能未保留该区" ;;
+		esac
+	fi
+
+	hex="$(hexdump -v -e '16/1 "%02x"' "$DT_REG")" || die "读取 $DT_REG 失败"
+	[ "${#hex}" -eq 32 ] || die "$DT_REG 长度不是 16 字节（实得 ${#hex} 个十六进制字符）"
+	rest="$hex"
+	bhi="${rest%????????????????????????}" ; rest="${rest#????????}"
+	blo="${rest%????????????????}"         ; rest="${rest#????????}"
+	shi="${rest%????????}"                 ; slo="${rest#????????}"
+	[ "$(( 0x$bhi ))" -eq 0 ] || die "handoff-record 基址高 32 位非 0：0x$bhi"
+	[ "$(( 0x$shi ))" -eq 0 ] || die "handoff-record 长度高 32 位非 0：0x$shi"
+	base_num="$(( 0x$blo ))"
+	size_num="$(( 0x$slo ))"
+	[ "$size_num" -ge "$BC_SIZE" ] || die "handoff-record 长度 $size_num 小于控制块大小 $BC_SIZE"
+	[ "$base_num" -eq "$(( HANDOFF_BASE ))" ] && [ "$size_num" -eq "$(( HANDOFF_SIZE ))" ] || \
+		die "handoff-record 区间 $(printf '0x%08x+0x%x' "$base_num" "$size_num") 与协议约定 $(printf '0x%08x+0x%x' "$(( HANDOFF_BASE ))" "$(( HANDOFF_SIZE ))") 不符"
+	BC_ADDR_NUM="$(( base_num + size_num - BC_SIZE ))"
+	[ "$BC_ADDR_NUM" -eq "$(( BC_ADDR ))" ] || \
+		die "算出的控制块地址 $(printf '0x%08x' "$BC_ADDR_NUM") 与协议常量 $BC_ADDR 不符"
+	BC_ADDR_ACTIVE="$(printf '0x%08x' "$BC_ADDR_NUM")"
+}
+
+read32() {
+	off="$1"
+	a="$(printf '0x%08x' "$(( BC_ADDR_NUM + off ))")"
+	raw="$("$DEVMEM_CMD" "$a" 32)" || die "devmem 读 $a 失败"
+	raw="$(printf '%s' "$raw" | tr -d ' \t\r\n')"
+	case "$raw" in
+		0x[0-9a-fA-F]*|0X[0-9a-fA-F]*)
+			stripped="${raw#0[xX]}"
+			case "$stripped" in
+				""|*[!0-9a-fA-F]*) die "devmem 读 $a 返回非法值：$raw" ;;
+			esac
+			[ "${#stripped}" -le 8 ] || die "devmem 读 $a 超出 32 位：$raw"
+			norm32 "$raw"
+			;;
+		*)
+			die "devmem 读 $a 返回非法值：$raw"
+			;;
+	esac
+}
+
+write32() {
+	off="$1"
+	val="$(norm32 "$2")"
+	a="$(printf '0x%08x' "$(( BC_ADDR_NUM + off ))")"
+	"$DEVMEM_CMD" "$a" 32 "$val" >/dev/null || die "devmem 写 $a=$val 失败"
+}
+
+verify32() {
+	off="$1"
+	want="$(norm32 "$2")"
+	got="$(read32 "$off")"
+	[ "$got" = "$want" ] || die "写后读回不符（偏移 $off）：期望 $want，实读 $got"
+}
+
+read_header() {
+	H_TAG="$(read32 "$BC_OFF_TAG")"
+	H_VER="$(read32 "$BC_OFF_VERSION")"
+	H_VND="$(read32 "$BC_OFF_VENDOR")"
+	H_VND_INV="$(read32 "$BC_OFF_VENDOR_INV")"
+	H_ATT="$(read32 "$BC_OFF_ATTEMPTS")"
+	H_ATT_INV="$(read32 "$BC_OFF_ATTEMPTS_INV")"
+	H_ENT="$(read32 "$BC_OFF_ENTERED")"
+	H_ENT_INV="$(read32 "$BC_OFF_ENTERED_INV")"
+	if [ "$H_TAG" = "$BC_TAG" ] && [ "$H_VER" = "$BC_VERSION" ]; then
+		H_VALID=1
+	else
+		H_VALID=0
+	fi
+}
+
+# 整块初始化/重置：先清 tag（0x00）使旧头失效，再写偏移 0x04..0x3c，最后提交 tag（HBC1），避免中途掉电或复位留下有效旧头与半改字段
+init_full_block() {
+	vnd="$(norm32 "$1")"
+	vnd_inv="$(inv32 "$vnd")"
+	att="$(norm32 "$2")"
+	att_inv="$(inv32 "$att")"
+	ent="$(norm32 "$3")"
+	ent_inv="$(inv32 "$ent")"
+
+	write32 "$BC_OFF_TAG" "$BC_ZERO"
+	for off in 0x20 0x24 0x28 0x2c 0x30 0x34 0x38 0x3c; do
+		write32 "$off" "$BC_ZERO"
+	done
+	write32 "$BC_OFF_ENTERED" "$ent"
+	write32 "$BC_OFF_ENTERED_INV" "$ent_inv"
+	write32 "$BC_OFF_ATTEMPTS" "$att"
+	write32 "$BC_OFF_ATTEMPTS_INV" "$att_inv"
+	write32 "$BC_OFF_VENDOR" "$vnd"
+	write32 "$BC_OFF_VENDOR_INV" "$vnd_inv"
+	write32 "$BC_OFF_VERSION" "$BC_VERSION"
+	write32 "$BC_OFF_TAG" "$BC_TAG"
+
+	verify32 "$BC_OFF_TAG" "$BC_TAG"
+	verify32 "$BC_OFF_VERSION" "$BC_VERSION"
+	verify32 "$BC_OFF_VENDOR" "$vnd"
+	verify32 "$BC_OFF_VENDOR_INV" "$vnd_inv"
+	verify32 "$BC_OFF_ATTEMPTS" "$att"
+	verify32 "$BC_OFF_ATTEMPTS_INV" "$att_inv"
+	verify32 "$BC_OFF_ENTERED" "$ent"
+	verify32 "$BC_OFF_ENTERED_INV" "$ent_inv"
+	for off in 0x20 0x24 0x28 0x2c 0x30 0x34 0x38 0x3c; do
+		verify32 "$off" "$BC_ZERO"
+	done
+}
+
+cmd_status() {
+	read_header
+	vnd_active="no"
+	att_eff=0
+	ent_active="no"
+	if [ "$H_VALID" -eq 1 ]; then
+		if [ "$H_VND" = "$BC_VENDOR_ONCE" ] && [ "$H_VND_INV" = "$(inv32 "$BC_VENDOR_ONCE")" ]; then
+			vnd_active="yes"
+		fi
+		if [ "$H_ATT_INV" = "$(inv32 "$H_ATT")" ] && [ "$(( H_ATT ))" -le "$BC_ATTEMPT_LIMIT" ]; then
+			att_eff="$(( H_ATT ))"
+		fi
+		if [ "$H_ENT" = "$BC_ENTERED" ] && [ "$H_ENT_INV" = "$(inv32 "$BC_ENTERED")" ]; then
+			ent_active="yes"
+		fi
+	fi
+	printf 'addr=%s valid=%d tag=%s version=%s\n' "$BC_ADDR_ACTIVE" "$H_VALID" "$H_TAG" "$H_VER"
+	printf 'vendor=%s inv=%s active=%s\n' "$H_VND" "$H_VND_INV" "$vnd_active"
+	printf 'attempts=%s inv=%s effective=%d limit=%d\n' "$H_ATT" "$H_ATT_INV" "$att_eff" "$BC_ATTEMPT_LIMIT"
+	printf 'entered=%s inv=%s active=%s\n' "$H_ENT" "$H_ENT_INV" "$ent_active"
+	if [ -r "$DT_SRC" ]; then
+		src="$(tr -d '\0\r\n' < "$DT_SRC")"
+		printf 'boot_source=%s\n' "$src"
+	fi
+}
+
+cmd_clear_attempts() {
+	acquire_lock
+	read_header
+	if [ "$H_VALID" -ne 1 ]; then
+		printf 'f7610m-bootctrl: 控制块标签/版本无效（tag=%s version=%s），不写入\n' "$H_TAG" "$H_VER"
+		return 0
+	fi
+	if [ "$H_ATT" = "$BC_ZERO" ] && [ "$H_ATT_INV" = "$BC_ONES" ] && \
+	   [ "$H_ENT" = "$BC_ZERO" ] && [ "$H_ENT_INV" = "$BC_ONES" ]; then
+		printf 'f7610m-bootctrl: attempts 与 entered 已是 0，无需写入\n'
+		return 0
+	fi
+	write32 "$BC_OFF_ATTEMPTS" "$BC_ZERO"
+	write32 "$BC_OFF_ATTEMPTS_INV" "$BC_ONES"
+	write32 "$BC_OFF_ENTERED" "$BC_ZERO"
+	write32 "$BC_OFF_ENTERED_INV" "$BC_ONES"
+
+	verify32 "$BC_OFF_TAG" "$BC_TAG"
+	verify32 "$BC_OFF_VERSION" "$BC_VERSION"
+	verify32 "$BC_OFF_ATTEMPTS" "$BC_ZERO"
+	verify32 "$BC_OFF_ATTEMPTS_INV" "$BC_ONES"
+	verify32 "$BC_OFF_ENTERED" "$BC_ZERO"
+	verify32 "$BC_OFF_ENTERED_INV" "$BC_ONES"
+	printf 'f7610m-bootctrl: 已清零 attempts（原 %s）与 entered（原 %s），保留 vendor=%s\n' "$H_ATT" "$H_ENT" "$H_VND"
+}
+
+cmd_vendor_once() {
+	do_reboot="$1"
+	acquire_lock
+	read_header
+	vnd_inv="$(inv32 "$BC_VENDOR_ONCE")"
+	if [ "$H_VALID" -eq 1 ]; then
+		write32 "$BC_OFF_VENDOR" "$BC_VENDOR_ONCE"
+		write32 "$BC_OFF_VENDOR_INV" "$vnd_inv"
+		verify32 "$BC_OFF_TAG" "$BC_TAG"
+		verify32 "$BC_OFF_VERSION" "$BC_VERSION"
+		verify32 "$BC_OFF_VENDOR" "$BC_VENDOR_ONCE"
+		verify32 "$BC_OFF_VENDOR_INV" "$vnd_inv"
+		printf 'f7610m-bootctrl: 已在现有控制块置下次回原厂一次标记（%s）\n' "$BC_ADDR_ACTIVE"
+	else
+		init_full_block "$BC_VENDOR_ONCE" "$BC_ZERO" "$BC_ZERO"
+		printf 'f7610m-bootctrl: 原控制块无效，已整块初始化并置下次回原厂一次标记（%s）\n' "$BC_ADDR_ACTIVE"
+	fi
+	release_lock
+	if [ "$do_reboot" -eq 1 ]; then
+		"$REBOOT_CMD"
+	fi
+}
+
+cmd_clear_vendor() {
+	acquire_lock
+	read_header
+	if [ "$H_VALID" -ne 1 ]; then
+		printf 'f7610m-bootctrl: 控制块标签/版本无效（tag=%s version=%s），不写入\n' "$H_TAG" "$H_VER"
+		return 0
+	fi
+	write32 "$BC_OFF_VENDOR" "$BC_ZERO"
+	write32 "$BC_OFF_VENDOR_INV" "$BC_ONES"
+	verify32 "$BC_OFF_VENDOR" "$BC_ZERO"
+	verify32 "$BC_OFF_VENDOR_INV" "$BC_ONES"
+	printf 'f7610m-bootctrl: 已清除 vendor 标记（%s）\n' "$BC_ADDR_ACTIVE"
+}
+
+cmd_clear() {
+	acquire_lock
+	init_full_block "$BC_ZERO" "$BC_ZERO" "$BC_ZERO"
+	printf 'f7610m-bootctrl: 已整块清零并初始化控制块（%s）\n' "$BC_ADDR_ACTIVE"
+}
+
+EXPLICIT_ADDR=""
+NO_DT_CHECK=0
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--addr)
+			[ $# -ge 2 ] || usage
+			EXPLICIT_ADDR="$2"
+			shift 2
+			;;
+		--no-dt-check)
+			NO_DT_CHECK=1
+			shift
+			;;
+		-h|--help)
+			usage
+			;;
+		--)
+			shift
+			break
+			;;
+		-*)
+			usage
+			;;
+		*)
+			break
+			;;
+	esac
+done
+
+[ $# -ge 1 ] || usage
+CMD="$1"
+shift
+
+check_devmem_ready
+resolve_addr
+
+case "$CMD" in
+	status)
+		[ $# -eq 0 ] || usage
+		cmd_status
+		;;
+	clear-attempts)
+		[ $# -eq 0 ] || usage
+		cmd_clear_attempts
+		;;
+	vendor-once)
+		do_reboot=0
+		if [ $# -eq 1 ] && [ "$1" = "--reboot" ]; then
+			do_reboot=1
+		elif [ $# -ne 0 ]; then
+			usage
+		fi
+		cmd_vendor_once "$do_reboot"
+		;;
+	clear-vendor)
+		[ $# -eq 0 ] || usage
+		cmd_clear_vendor
+		;;
+	clear)
+		[ $# -eq 0 ] || usage
+		cmd_clear
+		;;
+	*)
+		usage
+		;;
+esac
