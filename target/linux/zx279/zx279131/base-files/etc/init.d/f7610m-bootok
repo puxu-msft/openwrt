@@ -1,0 +1,106 @@
+#!/bin/sh /etc/rc.common
+# F7610M OpenWrt 启动健康检查：系统启动到收尾阶段（START=99）且基本健康判据通过后，
+# 调用 f7610m-bootctrl clear-attempts 清零启动控制块（0x84503fc0）的 attempts 与 entered。
+# 仅在 zte,f7610m 板上执行；若控制块标签/版本无效（如经串口直启未经过选择存根），f7610m-bootctrl 不写入。
+
+START=99
+
+_log() {
+	logger_cmd="${F7610M_BOOTOK_LOGGER:-logger}"
+	if [ -n "$logger_cmd" ] && command -v "$logger_cmd" >/dev/null 2>&1; then
+		"$logger_cmd" -t f7610m-bootok "$*"
+	fi
+	printf 'f7610m-bootok: %s\n' "$*" >&2
+}
+
+_board_name() {
+	if [ -n "${F7610M_BOOTCTRL_BOARD+x}" ]; then
+		printf '%s' "$F7610M_BOOTCTRL_BOARD"
+		return 0
+	fi
+	if [ -r /tmp/sysinfo/board_name ]; then
+		tr -d '\r\n' < /tmp/sysinfo/board_name
+		return 0
+	fi
+	printf ''
+}
+
+# 核对两颗 LSP1 硬件看门狗（14f09000.watchdog、14f0a000.watchdog）均已绑定 zx279133-watchdog 驱动，
+# 且在 /sys/class/watchdog 下各自登记了独立的 watchdogN 与字符设备 /dev/watchdogN（由内核 WDOG_HW_RUNNING 续喂）
+_check_both_watchdogs() {
+	drv_dir="${F7610M_BOOTOK_WDT_DRV_DIR:-/sys/bus/platform/drivers/zx279133-watchdog}"
+	cls_dir="${F7610M_BOOTOK_WDT_CLASS_DIR:-/sys/class/watchdog}"
+	dev_dir="${F7610M_BOOTOK_DEV_DIR:-/dev}"
+
+	for hw in 14f09000.watchdog 14f0a000.watchdog; do
+		if [ ! -e "$drv_dir/$hw" ]; then
+			_log "健康检查未过：硬件看门狗 $hw 未绑定到 zx279133-watchdog（缺 $drv_dir/$hw），保留 attempts 计数"
+			return 1
+		fi
+	done
+
+	dev_w0=""
+	dev_w1=""
+	for wd in "$cls_dir"/watchdog*; do
+		[ -e "$wd" ] || continue
+		[ -L "$wd/device" ] || continue
+		target="$(readlink "$wd/device")" || continue
+		hw="${target##*/}"
+		wname="${wd##*/}"
+		[ -c "$dev_dir/$wname" ] || continue
+		case "$hw" in
+			14f09000.watchdog) dev_w0="$wname" ;;
+			14f0a000.watchdog) dev_w1="$wname" ;;
+		esac
+	done
+
+	if [ -z "$dev_w0" ] || [ -z "$dev_w1" ] || [ "$dev_w0" = "$dev_w1" ]; then
+		_log "健康检查未过：两颗硬件看门狗未各自登记独立字符设备（wdt0='${dev_w0:-缺失}' wdt1='${dev_w1:-缺失}'），保留 attempts 计数"
+		return 1
+	fi
+	return 0
+}
+
+boot() {
+	start "$@"
+}
+
+start() {
+	board="$(_board_name)"
+	[ "$board" = "zte,f7610m" ] || return 0
+
+	memdev="${F7610M_BOOTOK_DEVMEM_DEV:-/dev/mem}"
+	devmem_cmd="${F7610M_BOOTCTRL_DEVMEM:-devmem}"
+	uptime_file="${F7610M_BOOTOK_UPTIME:-/proc/uptime}"
+	ctrl="${F7610M_BOOTOK_CTRL:-/usr/sbin/f7610m-bootctrl}"
+
+	if [ ! -c "$memdev" ]; then
+		_log "健康检查未过：缺少字符设备 $memdev，保留 attempts 计数"
+		return 1
+	fi
+	if ! command -v "$devmem_cmd" >/dev/null 2>&1; then
+		_log "健康检查未过：缺少 $devmem_cmd 命令，保留 attempts 计数"
+		return 1
+	fi
+	_check_both_watchdogs || return 1
+	if [ ! -r "$uptime_file" ]; then
+		_log "健康检查未过：读不到 $uptime_file，保留 attempts 计数"
+		return 1
+	fi
+	if [ ! -x "$ctrl" ]; then
+		_log "健康检查未过：缺少可执行文件 $ctrl，保留 attempts 计数"
+		return 1
+	fi
+
+	if out="$("$ctrl" clear-attempts 2>&1)"; then
+		_log "$out"
+		return 0
+	else
+		_log "清零 attempts 失败：$out"
+		return 1
+	fi
+}
+
+stop() {
+	:
+}
