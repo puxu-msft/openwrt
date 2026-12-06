@@ -164,14 +164,27 @@
 		};
 
 		/*
-		 * vendor-dts:295–332：PP/SW/IDM/GEPHY 的寄存器与中断，网络 fabric 骨架节点。驱动（补丁 600）只 ioremap PP 与 SW、检查 reserved-memory、经 zte,mdio-handle 找 mdio0 并打印 4 个 GEPHY 的地址与中断，不写寄存器、不注册 netdev、不做 DMA。PP 与 SW 的长度都照原厂 DTS 的 0x1000000；IDM 的 0x1a008000 落在 SW 窗口的 +0x8000，单独声明会与 SW 的 reg 重叠，所以不单列一段，用 zte,idm-offset 标出。interrupts 是原厂 DTS 亲验值：PP SPI 39、SW SPI 40、IDM SPI 38、GEPHY SPI 79–82。clocks 暂不写：131 clk 驱动尚未核对这四块的门控序号。板级当前启用 mdio0 与 netfabric 只读 probe；本节点在 dtsi 默认 disabled，由板级打开（memory 只到 0x94000000，原厂 PP 顶端保留区 0x9d200000 起在上限外；IDM 描述符数据面实现时另行分配，不依赖该区间）。
+		 * vendor-dts:321–326 的 pon@10e00000（compatible = "zte,zx279131-pon"）reg 的第一段，块名与用途原厂件里没有，按段叫 pon_reg0；同一原厂节点的 0x17000000 那段是下面的 pon。两段都没有驱动绑定，以太网驱动（补丁 614）经 netfabric 的 zte,pon-reg0、zte,pon 取 reg，各写一个字（+0xc0 = 0x32d40200，原厂 GEPHY 侧初始化 0x880269a4；PON_WORK_MODE +0x18 = 0，原厂 pon_init 0x88009fe8），同自研 U-Boot 的控制 DT。
+		 */
+		pon_reg0: pon@10e00000 {
+			compatible = "zte,zx279131-pon";
+			reg = <0x0 0x10e00000 0x0 0x10000>;
+		};
+
+		pon: pon@17000000 {
+			compatible = "zte,zx279131-pon";
+			reg = <0x0 0x17000000 0x0 0x1000>;
+		};
+
+		/*
+		 * vendor-dts:295–332：网络 fabric，包处理器（PP，0x18000000 起，CLA +0x4000、RED +0xc000、BMU +0x10000、DMA +0x18000）与交换（SW，0x1a000000 起，SMAC n 在 +0x40000·(n+1)）。驱动 drivers/net/ethernet/zte/zx279131-eth.c（补丁 614）照自研 U-Boot 的以太网驱动配置它们、注册 eth0。PP 与 SW 的长度照原厂 DTS 的 0x1000000；第三段 rst 是原厂 pon_reset 写的 CRM_SW_CFG_RST（0x17240004，另一半 CRM_SW_CFG_RST_SW 在 sw 段 +0x2c0004），三段与名字同自研 U-Boot 的控制 DT。zte,topcrm、zte,pon、zte,lsp1crpm、zte,pon-reg0 指驱动另外要写的四个块（TOPCRM+0x4c 的 PP 与 GEPHY 时钟位、PON_WORK_MODE、LSP1CRPM+0x04、pon_reg0+0xc0），驱动只映射、不占用这些区间（TOPCRM、LSP1CRPM 归时钟驱动）。clocks 不写：131 clk 驱动尚未核对这几块的门控序号，驱动照 U-Boot 直接写 TOPCRM+0x4c。interrupts 是原厂 DTS 亲验值（PP SPI 39、SW SPI 40、IDM SPI 38、GEPHY SPI 79–82），驱动现在不用：只发不收，链路按 1 s 轮询。IDM（0x1a008000，SW 窗口 +0x8000）驱动不用。DMA 区（memory-region）、各口的 PHY（ports）由板级给出；本节点在 dtsi 默认 disabled，由板级打开。
 		 */
 		netfabric: netfabric@18000000 {
 			compatible = "zte,zx279131-netfabric";
 			reg = <0x0 0x18000000 0x0 0x1000000>,
-			      <0x0 0x1a000000 0x0 0x1000000>;
-			reg-names = "pp", "sw";
-			zte,idm-offset = <0x8000>;
+			      <0x0 0x1a000000 0x0 0x1000000>,
+			      <0x0 0x17240000 0x0 0x1000>;
+			reg-names = "pp", "sw", "rst";
 			interrupts = <GIC_SPI 39 IRQ_TYPE_LEVEL_HIGH>,
 				     <GIC_SPI 40 IRQ_TYPE_LEVEL_HIGH>,
 				     <GIC_SPI 38 IRQ_TYPE_LEVEL_HIGH>,
@@ -181,7 +194,10 @@
 				     <GIC_SPI 82 IRQ_TYPE_LEVEL_HIGH>;
 			interrupt-names = "pp", "sw", "idm",
 					  "gephy0", "gephy1", "gephy2", "gephy3";
-			zte,mdio-handle = <&mdio0>;
+			zte,topcrm = <&topcrm>;
+			zte,pon = <&pon>;
+			zte,lsp1crpm = <&lsp1crpm>;
+			zte,pon-reg0 = <&pon_reg0>;
 			status = "disabled";
 		};
 
