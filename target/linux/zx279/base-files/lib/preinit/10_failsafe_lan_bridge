@@ -1,0 +1,37 @@
+# failsafe 的网络接到 LAN 的每一个口。
+# 上游的 preinit_config_board（10_indicate_preinit）只把 preinit 地址配在 board.json 里 lan 的第一个口上（F7615MV3 是 lan1，面板的 2.5G 口），主机接在别的 LAN 口上时连不上 failsafe。
+# 进 failsafe 时把 lan 的全部口并进网桥 br-lan、地址从那个口挪到网桥上。只挂在 failsafe 钩子上，正常开机的 preinit 不变（之后 netifd 照常建它自己的 br-lan）；failsafe 只在 sysupgrade 时退出、不会走到 netifd，网桥不用拆。
+# 排在 10_indicate_failsafe 之前（文件名序），“Entering Failsafe!”的网络消息已经从网桥发出去。
+# 不动的情形：preinit 网口是别处定的（CONFIG_TARGET_PREINIT_IFNAME、set_preinit_iface，这时没有 /tmp/board.json 或 pi_ifname 不在 lan 的口里）、lan 只有一个口。
+
+failsafe_lan_bridge() {
+	local ports port n=0 mine=
+
+	[ -n "$pi_ifname" ] && [ -f /tmp/board.json ] || return 0
+	. /usr/share/libubox/jshn.sh
+	json_init
+	json_load "$(cat /tmp/board.json)" || return 0
+	json_select network || return 0
+	json_select lan || return 0
+	json_get_values ports ports
+	json_select ..
+	json_select ..
+	for port in $ports; do
+		n=$((n + 1))
+		[ "$port" = "$pi_ifname" ] && mine=1
+	done
+	[ "$n" -ge 2 ] && [ -n "$mine" ] || return 0
+
+	ip link add name br-lan type bridge || return 0
+	ip -4 address flush dev "$pi_ifname"
+	for port in $ports; do
+		[ -e "/sys/class/net/$port" ] || continue
+		ip link set dev "$port" master br-lan
+		ip link set dev "$port" up
+	done
+	ip link set dev br-lan up
+	ip -4 address add "$pi_ip/$pi_netmask" broadcast "$pi_broadcast" dev br-lan
+	pi_ifname=br-lan
+}
+
+boot_hook_add failsafe failsafe_lan_bridge
