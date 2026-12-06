@@ -1,5 +1,5 @@
 #!/bin/sh
-# 中兴微 ZX279133、ZX279131 各板的默认网口：首次生成 /etc/config/network 时由 board_detect 执行（F7610M 的第一版内核没有网口驱动，不在这里）。
+# 中兴微 ZX279133、ZX279131 各板的默认网口：首次生成 /etc/config/network 时由 board_detect 执行。
 
 . /lib/functions/uci-defaults.sh
 
@@ -19,6 +19,12 @@ zte,f7615mv3)
 	[ -n "$ports" ] || ports=eth0
 	ucidef_set_interface "lan" device "$ports" protocol "static" \
 		ipaddr "192.168.76.15" netmask "255.255.255.0"
+	;;
+zte,f7610m)
+	# eth0 是四个 LAN 口共用的 netdev（补丁 614），这一版只发不收、给内核 netconsole 用（设备树 bootargs 的 netconsole=…/eth0,…）。
+	# 不叫 lan：config_generate 给 lan 一律建网桥 br-lan，eth0 进了网桥 netconsole 就停发（netconsole 收到 NETDEV_JOIN 停用目标）；preinit 与 failsafe 也只认 lan，所以都不碰 eth0。
+	# proto none：netifd 只把 eth0 拉起来、不配地址，netconsole 的源地址 192.168.76.10 在命令行里给；收包做好后再改成静态地址。
+	ucidef_set_interface "netconsole" device "eth0" protocol "none"
 	;;
 esac
 

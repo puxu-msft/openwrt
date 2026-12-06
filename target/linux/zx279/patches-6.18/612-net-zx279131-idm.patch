@@ -7,9 +7,9 @@ Signed-off-by: ZCode <noreply@localhost>
 ---
 --- a/drivers/net/ethernet/zte/Kconfig
 +++ b/drivers/net/ethernet/zte/Kconfig
-@@ -77,4 +77,18 @@
- 	  不是固定地址，留到数据面实现时从现有 RAM 分配 coherent 缓冲并
- 	  编程寄存器。不写寄存器、不注册 netdev、不做 DMA；数据面留到下一步。
+@@ -65,4 +65,18 @@
+ 	  conduit and the transport-VID tagger, because the transport VIDs
+ 	  are the ones the 9132 ports carry as their PVID.
  
 +config ZTE_ZX279131_IDM
 +	bool "ZTE ZX279131 IDM 双环描述符库"
@@ -28,10 +28,10 @@ Signed-off-by: ZCode <noreply@localhost>
  endif
 --- a/drivers/net/ethernet/zte/Makefile
 +++ b/drivers/net/ethernet/zte/Makefile
-@@ -10,3 +10,4 @@
+@@ -9,3 +9,4 @@
+ 
  obj-$(CONFIG_ZTE_ZX279133_LAN_CONDUIT) += zx279133-lan-conduit.o
  obj-$(CONFIG_ZTE_ZX279133_SWITCH) += zx279133-switch.o
- obj-$(CONFIG_ZTE_ZX279131_NETFABRIC) += zx279131-netfabric.o
 +obj-$(CONFIG_ZTE_ZX279131_IDM) += zx279131-idm.o
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279131-idm.c

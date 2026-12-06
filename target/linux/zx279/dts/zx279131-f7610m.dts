@@ -3,9 +3,9 @@
  * 中兴 ZXHN F7610M（中国移动定制光猫，SoC 中兴微 ZX279131）。板级事实取自本机原厂设备树与运行期只读预检：
  * vendor-dts = 设备的 build/vendor-kernel/fdt-131G.dts；预检 = captures/20261129-kexec-preflight/run-20261129-001552/（iomem.txt、mtd.txt、cmdline.txt）；
  * dmesg = captures/20261127-bootrom-probe/dmesg.txt。
- * 由原厂系统里的交接模块装进内存后跳入（设备 docs/04），只开串口、SPI NAND（严格只读，见 &spifc）、两颗看门狗、MDIO 与网口只读 probe。
+ * 由原厂系统里的交接模块装进内存后跳入（设备 docs/04），只开串口、SPI NAND（严格只读，见 &spifc）、两颗看门狗、MDIO 与四个 LAN 口的发包。
  * 两颗看门狗交给驱动续喂（见 &wdt0/&wdt1），回原厂走 wdt0 的 restart handler。
- * 网口只读 probe 已纳入（见 &netfabric），数据面与交换、PCIe 与 Wi-Fi、USB、PON 不在范围。
+ * 四个 LAN 口经 PP 与交换只发不收（见 &netfabric），供内核 netconsole 用；收包、PCIe 与 Wi-Fi、USB、PON 不在范围。
  */
 /dts-v1/;
 
@@ -15,13 +15,18 @@
 	model = "ZTE ZXHN F7610M";
 	compatible = "zte,f7610m", "zte,zx279131";
 
+	/* ethernet0：U-Boot 引导时按这个别名把环境变量 ethaddr 写进 netfabric 节点的 local-mac-address（boot/fdt_support.c 的 fdt_fixup_ethernet()），以太网驱动用它作 eth0 的 MAC */
 	aliases {
 		serial0 = &uart0;
+		ethernet0 = &netfabric;
 	};
 
 	chosen {
-		/* earlycon 用中兴微 ZX 系列寄存器布局（主线 Linux 5.4 的 vendor_zte、ZX_UART011_*）的 zteuart（补丁 220/620）；原厂内核自己用 earlyprintk=pl011,0x10d0d000（vendor-dts:390），它的 pl011_printch 写的也是这种布局的偏移 */
-		bootargs = "console=ttyAMA0,115200 earlycon=zteuart,mmio32,0x10d0d000";
+		/*
+		 * earlycon 用中兴微 ZX 系列寄存器布局（主线 Linux 5.4 的 vendor_zte、ZX_UART011_*）的 zteuart（补丁 220/620）；原厂内核自己用 earlyprintk=pl011,0x10d0d000（vendor-dts:390），它的 pl011_printch 写的也是这种布局的偏移。
+		 * netconsole：内核日志经 eth0（四个 LAN 口，补丁 614）以 UDP 从设备 192.168.76.10:6665 发往主机 192.168.76.2:6666，目标 MAC 缺省为广播（这一版只发不收，设备学不到主机的 MAC）；地址是两边的静态配置，同自研 U-Boot 环境的 ipaddr、serverip。自研 U-Boot 的环境不设 bootargs，引导时不改写这一项（boot/fdt_support.c 的 fdt_chosen()），所以每条启动路径都带它。
+		 */
+		bootargs = "console=ttyAMA0,115200 earlycon=zteuart,mmio32,0x10d0d000 netconsole=@192.168.76.10/eth0,6666@192.168.76.2/";
 		stdout-path = "serial0:115200n8";
 	};
 
@@ -66,10 +71,10 @@
 		};
 
 		/*
-		 * 原厂 PP 顶端保留区 [0x9d200000,0xa0000000) 46 MiB（dmesg 第 12 行，PP ACL 基址 0x9d220000 在第 425 行）。它在上面的 memory 节点之外，不进线性映射、不归页分配器；数据面用 devm_ioremap_wc 映射。当前 no-map 对内核是纯声明：区间不在 memblock.memory 里，memblock_mark_nomap() 是空操作；将来若放宽 memory 上限，NOMAP 才会把它排除出线性映射。开 DMA 前另需实测原厂残留 DMA 静默、U-Boot PSCI 不重叠；自研 U-Boot 的环境载入点 0x9d280000 落在该窗口内，走那条路线时另算冲突（docs/01 §1.7）。
+		 * 包处理器的缓冲池、空闲表与描述符环，布局照原厂 U-Boot 写死在 [0x80000000, 0x80a80000)（设备 docs/09 §2.1），以太网驱动（补丁 614）只认这一段。no-map：不进线性映射，驱动按 Normal-NC 映射（ioremap_wc），没有可缓存的别名。自研 U-Boot 的控制 DT 有同一个保留区（LMB 不往里载入），交给 OS 前 netfabric 停机复位 PP；内核在 0x86000000（image/zx279131.mk 的 KERNEL_LOADADDR），不与它重叠。
 		 */
-		pp_dma@9d200000 {
-			reg = <0x0 0x9d200000 0x0 0x2e00000>;
+		netfabric_dma: dma@80000000 {
+			reg = <0x0 0x80000000 0x0 0xa80000>;
 			no-map;
 		};
 	};
@@ -97,34 +102,34 @@
 /*
  * 4 个 GEPHY 都在 mdio0 上（MDIO 地址 0x0a–0x0d，plat 模块 .data 亲验），mdio1 本机不用。
  * 专用 phylib 驱动（补丁 610）按 compatible zte,zx279131-gephy 匹配；无 compatible 的节点本来就会被 of_mdio 当 PHY，加了厂商 compatible 后必须同时带 ethernet-phy-ieee802.3-c22 才仍被识别（6.18 的 phylib 不允许 phy_driver 带 of_match_table）。
- * 当前 netfabric 尚未注册 netdev：PHY probe 阶段只做绑定与 config_intr，IDO 写入、状态机与 IRQ 要等 MAC attach。
+ * 以太网驱动（补丁 614）经 netfabric 的 ports 找到这四个 PHY、经 MDIO 总线直接读写，不 attach：PHY 驱动只做绑定，它的 IDO 写入、状态机与 IRQ 不跑；IDO 配置由以太网驱动照自研 U-Boot 写。
  * zte,gephy-ido-bin 是 IDO 配置用的 efuse bin，本机实测 1（驱动据此给 0x11 写 0x1c）；中断逐口按原厂 DTS 给 SPI 79–82，level high。
  */
 &mdio0 {
 	status = "okay";
 
-	ethernet-phy@0a {
+	gephy0: ethernet-phy@0a {
 		compatible = "zte,zx279131-gephy", "ethernet-phy-ieee802.3-c22";
 		reg = <0x0a>;
 		interrupts = <GIC_SPI 79 IRQ_TYPE_LEVEL_HIGH>;
 		zte,gephy-ido-bin = <1>;
 	};
 
-	ethernet-phy@0b {
+	gephy1: ethernet-phy@0b {
 		compatible = "zte,zx279131-gephy", "ethernet-phy-ieee802.3-c22";
 		reg = <0x0b>;
 		interrupts = <GIC_SPI 80 IRQ_TYPE_LEVEL_HIGH>;
 		zte,gephy-ido-bin = <1>;
 	};
 
-	ethernet-phy@0c {
+	gephy2: ethernet-phy@0c {
 		compatible = "zte,zx279131-gephy", "ethernet-phy-ieee802.3-c22";
 		reg = <0x0c>;
 		interrupts = <GIC_SPI 81 IRQ_TYPE_LEVEL_HIGH>;
 		zte,gephy-ido-bin = <1>;
 	};
 
-	ethernet-phy@0d {
+	gephy3: ethernet-phy@0d {
 		compatible = "zte,zx279131-gephy", "ethernet-phy-ieee802.3-c22";
 		reg = <0x0d>;
 		interrupts = <GIC_SPI 82 IRQ_TYPE_LEVEL_HIGH>;
@@ -132,9 +137,35 @@
 	};
 };
 
-/* 只读 probe：映射 PP/SW、报告保留区命中与 MDIO/IRQ；不写寄存器、不注册 netdev、不做 DMA。 */
+/* 四个 LAN 口（SMAC0–3）各接 mdio0 上的一个 GEPHY，口号与 PHY 的对应同自研 U-Boot 的控制 DT；DMA 区见 reserved-memory 的 netfabric_dma */
 &netfabric {
+	memory-region = <&netfabric_dma>;
 	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			phy-handle = <&gephy0>;
+		};
+
+		port@1 {
+			reg = <1>;
+			phy-handle = <&gephy1>;
+		};
+
+		port@2 {
+			reg = <2>;
+			phy-handle = <&gephy2>;
+		};
+
+		port@3 {
+			reg = <3>;
+			phy-handle = <&gephy3>;
+		};
+	};
 };
 
 /*

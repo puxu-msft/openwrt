@@ -1,0 +1,1063 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] net: ethernet: zte: add the ZX279131 Ethernet driver
+
+ZX279131 的以太网驱动：包处理器（PP）、交换（SW）的四个 LAN 口（SMAC0–3）与各口的 GEPHY，绑 zte,zx279131-netfabric 节点，注册 eth0。寄存器序列照自研 U-Boot 的 drivers/net/zx279131_eth.c 移植（那份照原厂 U-Boot 逐写移植、上过真机，F7610M 设备文档 docs/09 §0–§4、§8），每一处写入旁注原厂 U-Boot 的运行地址：第一次 open 时做 GEPHY 侧初始化（TOPCRM+0x4c 的 GEPHY 时钟位、LSP1CRPM+0x04、PON 第一段 +0xc0、各 PHY 的 IDO 配置）、halt、pon_init（PP 与交换整体复位、PP 时钟位、RED、DMA、CLA、BMU、RX 队列表、MAC 槽 0、SPA、PVID、BRG、SQMG、SIPC、PON_WORK_MODE），之后每次 open 清 GEPHY 的 BMCR.PDOWN、按 GEPHY 厂商寄存器 0x1a 逐口配 SMAC；从 U-Boot 交出前的停机状态与冷态都走这一个序列。
+
+只发不收（里程碑 1，供内核 netconsole）：发包向 BMU 要缓冲、帧拷到缓冲 +0x10、写 32 B 描述符、敲 DMA+0x64 的门铃，不等完成，发完的缓冲由硬件还给 BMU；SMAC 只开发送位 bit1（推断的语义），不开收包位 bit0（真机验过的语义）：没有收包路径时进来的帧留在 RX 环里、各占一个 BMU 缓冲，2048 个占光后发包要不到缓冲（推断）。链路每秒轮询一次，任一口有链路即报 carrier。
+
+与 U-Boot 不同的地方（代码旁各自注明）：收包位不开；DMA 区在内核里是 no-map 的 reserved-memory，按 Normal-NC 映射，U-Boot 写回缓存行的几处由敲门铃的 writel() 自带的 dma_wmb() 保证先后；按次数的轮询上限改成按时间的上限（RED 就绪 200 µs、SQMG 就绪 1 ms、口就绪 1 s），能睡的地方睡；BMU 要不到缓冲时丢帧计 tx_dropped，发包路径不打日志（日志经 netconsole 又回到发包路径）。DMA 区只认原厂布局 [0x80000000, 0x80a80000)，同 U-Boot。
+
+复用库：PP 库（613）的 RED 队列写、BMU 使能、TX 环基址、RX 队列表、门铃；交换库（611）的 SPA、SIPC、SQMG RAM 写，写序与 U-Boot 逐笔相同。库里与 U-Boot 写序列不同的初始化函数（pp_dma_init、pp_cla_init、pp_red_init、pp_bmu_init、sw_brg_init、sw_set_svid 等）不用。不用 phylib：四个 PHY 由一个 netdev 共用，经 MDIO 总线直接读写，不 attach（genphy 的 config 会软复位 BMCR，冲掉 IDO 配置）。
+
+MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境变量 ethaddr 写进来），没有时用随机地址并告警。解绑时照 U-Boot 交给 OS 前的停机关掉 PP 的 DMA；关机与重启不停机，最后几行日志还要经 netconsole 发出去。
+
+层：芯片层（ZX279131）。验证：checkpatch --strict、主机侧单对象编译、整机构建；真机待上机。
+
+---
+--- a/drivers/net/ethernet/zte/Kconfig
++++ b/drivers/net/ethernet/zte/Kconfig
+@@ -89,4 +89,16 @@
+ 	  通过参数给出，库不采用原厂默认值；调用前必须确认 PP+0xf0 的
+ 	  语义、BMU 信用与池容量。本库不实现 SW/IDM 或 netdev。
+ 
++config ZTE_ZX279131_ETH
++	tristate "ZTE ZX279131 以太网（PP 与交换的四个 LAN 口）"
++	depends on ARM64 && OF && HAS_IOMEM && HAS_DMA && OF_MDIO
++	select ZTE_ZX279131_PP
++	select ZTE_ZX279131_SW
++	help
++	  ZX279131 包处理器（PP）与交换（SW）的四个 LAN 口，注册一个
++	  netdev。寄存器序列照自研 U-Boot 的以太网驱动（照原厂 U-Boot
++	  逐写移植、上过真机），DMA 区是板级 memory-region 给出的原厂
++	  布局 [0x80000000, 0x80a80000)，链路每秒读一次 GEPHY 的厂商
++	  寄存器。这一版只发不收，供内核 netconsole 使用。
++
+ endif
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -11,3 +11,4 @@
+ obj-$(CONFIG_ZTE_ZX279133_SWITCH) += zx279133-switch.o
+ obj-$(CONFIG_ZTE_ZX279131_IDM) += zx279131-idm.o
+ obj-$(CONFIG_ZTE_ZX279131_PP) += zx279131-pp.o
++obj-$(CONFIG_ZTE_ZX279131_ETH) += zx279131-eth.o
+--- /dev/null
++++ b/drivers/net/ethernet/zte/zx279131-eth.c
+@@ -0,0 +1,1018 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * 中兴微 ZX279131 的以太网：包处理器（PP）、交换（SW）的四个 LAN 口
++ * （SMAC0–3）与各口的 GEPHY（MDIO 地址 0x0a–0x0d），绑 zte,zx279131-netfabric
++ * 节点，注册一个 netdev（eth0）。
++ *
++ * 寄存器序列照自研 U-Boot 的 drivers/net/zx279131_eth.c 移植，那份是照原厂
++ * U-Boot 逐写移植、上过真机的（结构与证据见 zte-f7610m 设备目录的
++ * docs/09-UBOOT-NET.md §1–§2、§8）。下面每处注释里的 0x8800xxxx 是原厂 U-Boot
++ * 的运行地址，与 U-Boot 那份一一对应。寄存器语义多数没有原厂文档，只
++ * 按原厂的值与先后照写。
++ *
++ * 这一版（里程碑 1）只发不收，给内核 netconsole 用：
++ *   - 第一次 open 时照 U-Boot 的 start 配 GEPHY、PP 与交换，之后每次 open 只上
++ *     电 PHY、重开有链路的口；从 U-Boot 交出前的停机状态（PP/交换整体复位
++ *     过、时钟位置着）与冷态（时钟位没置）都从同一个序列起来。
++ *   - 发包照 U-Boot：向 BMU 要缓冲，帧拷到缓冲 +0x10，写 32 B 描述符，敲门
++ *     铃，不等完成；发完的缓冲由硬件还给 BMU。
++ *   - SMAC 只开发送位（bit1，推断），收包位（bit0，真机验过）不开：
++ *     没有收包路径时进来的帧留在 RX 环里、各占一个 BMU 缓冲，2048 个
++ *     占光后发包要不到缓冲（推断）。收包是里程碑 2。
++ *   - 链路每秒读一次 GEPHY 厂商寄存器 0x1a（同 phylib 没有中断时的轮询），
++ *     有链路的口按速率与双工配 SMAC，任一口有链路即报 carrier。
++ *
++ * 与 U-Boot 不同的地方（各自在代码旁注明）：
++ *   - 收包位不开（上面第三条）；
++ *   - DMA 区在内核里是 no-map 的 reserved-memory，按 Normal-NC 映射
++ *     （ioremap_wc）：CPU 写不经 D-cache，U-Boot 里写回缓存行的几处（空闲表、
++ *     帧、描述符）在这里由敲门铃的 writel() 自带的屏障保证先后；
++ *   - 轮询有上限的地方用按时间的上限（readl_poll_timeout），能睡的地方睡；
++ *   - 向 BMU 要不到缓冲时丢这一帧、计 tx_dropped（U-Boot 把错误交给网络
++ *     层）。
++ *
++ * 不用 phylib：四个 PHY 由一个 netdev 共用，链路、速率与双工读厂商寄存器
++ * 0x1a，经 MDIO 总线直接读写，不 attach（genphy 的 config 会软复位 BMCR，冲掉
++ * IDO 配置）。
++ *
++ * 复用库函数：PP 库（zx279131-pp.c）的 RED 队列写、BMU 使能、RX 队列表与 TX
++ * 环基址、门铃；SW 库（zx279131-sw.c）的 SPA、SIPC 与 SQMG RAM 写。两个库里与
++ * U-Boot 写序列不同的初始化函数（pp_dma_init、pp_cla_init、pp_red_init、
++ * pp_bmu_init、sw_brg_init、sw_set_svid 等）不用，照 U-Boot 写。
++ */
++
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/etherdevice.h>
++#include <linux/ethtool.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/mii.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/netdevice.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/of_mdio.h>
++#include <linux/of_net.h>
++#include <linux/of_reserved_mem.h>
++#include <linux/phy.h>
++#include <linux/platform_device.h>
++#include <linux/workqueue.h>
++
++#include "zx279131-pp.h"
++#include "zx279131-sw.h"
++
++#define ZX_PORTS		4
++#define ZX_RXQS			8
++
++/* TOPCRM（zte,topcrm） */
++#define ZX_TOPCRM_CLK		0x4c
++#define ZX_TOPCRM_GEPHY_BITS	0x00ff8000	/* bit15–23，0x88026948 */
++#define ZX_TOPCRM_PP_BITS	0x00007e00	/* bit9–14，0x88009fa8、0x8800b740 */
++
++/* GEPHY 侧初始化里各写一个字的两个块（zte,lsp1crpm、zte,pon-reg0） */
++#define ZX_LSP1CRPM_GEPHY	0x04
++#define ZX_LSP1CRPM_GEPHY_VAL	0x0000981b	/* 0x8802697c */
++#define ZX_PON_REG0_GEPHY	0xc0
++#define ZX_PON_REG0_GEPHY_VAL	0x32d40200	/* 0x880269a4 */
++
++/* GEPHY 寄存器：0x1a 的 bit6 链路，bit9:7 速率与双工 */
++#define ZX_GEPHY_IDO_ADDR	0x10
++#define ZX_GEPHY_IDO_DATA	0x11
++#define ZX_GEPHY_STATUS		0x1a
++#define ZX_GEPHY_STATUS_LINK	BIT(6)
++#define ZX_GEPHY_STATUS_MODE	0x380
++#define ZX_GEPHY_PAGE		0x1e
++
++/* PP（reg-names "pp"） */
++#define ZX_PP_MAC_HI		0x04
++#define ZX_PP_MAC_LO		0x08
++#define ZX_PP_FREELIST		0xe8
++#define ZX_PP_JFREELIST		0xec
++#define ZX_PP_POOL		0xf4
++#define ZX_PP_JPOOL		0xf8
++#define ZX_PP_POOL_STRIDE	0xfc
++#define ZX_PP_BMU(off)		(ZX279131_PP_BMU_OFFSET + (off))
++#define ZX_PP_DMA(off)		(ZX279131_PP_DMA_OFFSET + (off))
++#define ZX_PP_CLA(off)		(ZX279131_PP_CLA_OFFSET + (off))
++#define ZX_TXQ			1	/* U-Boot 发包用的环：DMA+0x60，门铃 DMA+0x64 */
++
++/* SW（reg-names "sw"） */
++#define ZX_SW_SMAC(n)		zx279131_sw_smac_block_offset(n)
++#define ZX_SMAC_RX		BIT(0)
++#define ZX_SMAC_TX		BIT(1)
++#define ZX_SMAC_CTRL_INIT	0x0070e203	/* 0x8800c300 */
++#define ZX_SW_RST		0x2c0004
++#define ZX_SW_PVID(p)		zx279131_sw_spa_svid_offset(p)
++#define ZX_SW_BRG(off)		(ZX279131_SW_BRG_OFFSET + (off))
++#define ZX_SW_SQMG(off)		(ZX279131_SW_SQMG_OFFSET + (off))
++#define ZX_SW_HALF_DUPLEX	0x283f0
++#define ZX_SW_PORT_READY(n)	(0x28294 + 4 * (n))
++#define ZX_SW_PORT_GO(n)	(0x282a8 + 4 * (n))
++#define ZX_SQMG_QUEUES		80
++
++/* 第三段 reg（reg-names "rst"）里的 CRM_SW_CFG_RST */
++#define ZX_RST			0x04
++
++/* PON（zte,pon） */
++#define ZX_PON_WORK_MODE	0x18
++
++/*
++ * DMA 区：原厂 U-Boot 的布局（docs/09 §2.1），整段 0xa80000 字节，由
++ * memory-region 给出。缓冲池 2048 × 2 KiB，帧从缓冲 +0x10 起；jumbo 池只给基
++ * 址；两张 16 位大端空闲表；8 个 RX 队列环各 4096 × 16 B；两个 TX 环在 RX 队
++ * 列 1 的环里（docs/09 §2.6，帧只进队列 0 时不冲突，这一版不收包）。
++ */
++#define ZX_DMA_BASE		0x80000000
++#define ZX_DMA_SIZE		0x00a80000
++#define ZX_POOL_OFF		0x00000000
++#define ZX_JPOOL_OFF		0x00400000
++#define ZX_FREELIST_OFF		0x00800000
++#define ZX_JFREELIST_OFF	0x00808000
++#define ZX_RXQ_OFF		0x00a00000
++#define ZX_TX_UP_RING_OFF	0x00a10000
++#define ZX_TX_RING_OFF		0x00a18000
++#define ZX_BUFS			2048
++#define ZX_JBUFS		512
++#define ZX_BUF_SHIFT		11
++#define ZX_BUF_HEAD		0x10
++#define ZX_BUF_DATA_MAX		(BIT(ZX_BUF_SHIFT) - ZX_BUF_HEAD)
++#define ZX_TX_DESCS		512
++#define ZX_TX_DESC_SIZE		32
++
++/* 轮询上限：U-Boot 按次数的（SQMG 5 次、BMU 4 次）在库里或下面照写 */
++#define ZX_BMU_POLLS		4	/* 0x8800b248 */
++#define ZX_PORT_READY_US	1000	/* 0x8800c180 每 1 ms 读一次 */
++#define ZX_PORT_READY_TIMEOUT_US	1000000
++#define ZX_LINK_POLL		HZ
++
++struct zx279131_eth {
++	struct device *dev;
++	struct net_device *ndev;
++	void __iomem *pp, *sw, *rst, *pon, *topcrm, *lsp1crpm, *pon_reg0;
++	void __iomem *dma;		/* DMA 区的 Normal-NC 映射 */
++	u32 dma_base;			/* DMA 区的物理地址，也是 PP 用的地址 */
++	struct mii_bus *mdio;
++	u8 phy[ZX_PORTS];
++	u8 ido_bin[ZX_PORTS];
++	/* 串行化 open/stop、链路轮询与改 MAC：MDIO 与 SMAC 配置都在这把锁下 */
++	struct mutex lock;
++	struct delayed_work link_work;
++	u16 port_mode[ZX_PORTS];	/* 已配口的 0x1a & 0x380，0xffff 是没配过 */
++	u8 port_up;			/* 有链路的口的位图 */
++	u16 tx_wr;			/* TX 环写指针，由发送队列锁保护 */
++	bool gephy_ready, hw_ready;
++};
++
++/* GEPHY 的 IDO 配置（0x88026920）：前 12 笔、按 bin 的一笔、后 14 笔 */
++static const u16 zx_gephy_ido_head[][2] = {
++	{ ZX_GEPHY_IDO_ADDR, 0x8001 }, { ZX_GEPHY_IDO_DATA, 0x0000 },
++	{ ZX_GEPHY_IDO_ADDR, 0xb407 }, { ZX_GEPHY_IDO_DATA, 0x001f },
++	{ ZX_GEPHY_IDO_ADDR, 0xb409 }, { ZX_GEPHY_IDO_DATA, 0x0006 },
++	{ ZX_GEPHY_IDO_ADDR, 0xb406 }, { ZX_GEPHY_IDO_DATA, 0x001f },
++	{ ZX_GEPHY_IDO_ADDR, 0xb404 }, { ZX_GEPHY_IDO_DATA, 0x0018 },
++	{ ZX_GEPHY_IDO_ADDR, 0xb640 },
++	{ ZX_GEPHY_IDO_ADDR, 0xb640 },	/* 原厂读完 eFuse 后又写一遍（0x88026a90） */
++};
++
++static const u16 zx_gephy_ido_tail[][2] = {
++	{ ZX_GEPHY_IDO_ADDR, 0xb651 }, { ZX_GEPHY_IDO_DATA, 0x0004 },
++	{ ZX_GEPHY_IDO_ADDR, 0xb410 }, { ZX_GEPHY_IDO_DATA, 0x0007 },
++	{ ZX_GEPHY_IDO_ADDR, 0xb644 }, { ZX_GEPHY_IDO_DATA, 0x0002 },
++	{ ZX_GEPHY_IDO_ADDR, 0xbc01 }, { ZX_GEPHY_IDO_DATA, 0x0001 },
++	{ ZX_GEPHY_IDO_ADDR, 0xbc02 }, { ZX_GEPHY_IDO_DATA, 0x0001 },
++	{ ZX_GEPHY_IDO_ADDR, 0xbc03 }, { ZX_GEPHY_IDO_DATA, 0x0001 },
++	{ ZX_GEPHY_IDO_ADDR, 0xbc04 }, { ZX_GEPHY_IDO_DATA, 0x0001 },
++};
++
++/* BRG 的 16 笔写入（0x8800be80，SW + 0x1c000 起，按原厂先后） */
++static const u32 zx_brg_writes[][2] = {
++	{ 0x004, 0x002003ff }, { 0x340, 0x555557ff }, { 0x344, 0x0000001e },
++	{ 0x380, 0x0000031f }, { 0x63c, 0xaaaaaaaa }, { 0x1c0, 0x000003ff },
++	{ 0x1c4, 0x00055555 }, { 0x188, 0x000bf874 }, { 0x2c0, 0xffffffff },
++	{ 0x300, 0x00ffffff }, { 0x304, 0x0000001e }, { 0x3e0, 0x0000001e },
++	{ 0x3e4, 0x0000001e }, { 0x014, 0x01000000 }, { 0x01c, 0x00078001 },
++	{ 0x008, 0x00260000 },
++};
++
++/*
++ * SPA 写 PVID 的端口（0x88040448）：原厂循环第一轮用寄存器初值 0、不读表
++ * 头，写的是 0,1,2,3,4,5,6,0,0，端口 0 写三次，照写。真机上端口 4、5 写 1 读
++ * 回 0，原因未定，原厂同样写 1（docs/09 §8.4.1 C 组）。
++ */
++static const u8 zx_pvid_ports[] = { 0, 1, 2, 3, 4, 5, 6, 0, 0 };
++
++/* 读出与目标值不同才写，并打出来（原厂无条件写，U-Boot 同这里） */
++static void zx_write_if_differs(struct zx279131_eth *priv, void __iomem *reg,
++				const char *what, u32 clr, u32 set)
++{
++	u32 old = readl(reg);
++	u32 val = (old & ~clr) | set;
++
++	if (val == old)
++		return;
++	writel(val, reg);
++	dev_info(priv->dev, "%s: %08x -> %08x\n", what, old, val);
++}
++
++static int zx_mdio_read(struct zx279131_eth *priv, int n, u32 reg)
++{
++	return mdiobus_read(priv->mdio, priv->phy[n], reg);
++}
++
++static int zx_mdio_write(struct zx279131_eth *priv, int n, u32 reg, u16 val)
++{
++	return mdiobus_write(priv->mdio, priv->phy[n], reg, val);
++}
++
++/*
++ * GEPHY 侧初始化（0x88026920）。LSP1CRPM+0x04 是整字写，时钟驱动在同一个
++ * 寄存器里管 MDIO0 的门控（bit0/1）与分频（bit11–17）：0x981b 里 bit0/1 是
++ * 置着的；原厂 U-Boot 开机就写过这个值，现值相同时不写。
++ */
++static int zx_gephy_init(struct zx279131_eth *priv)
++{
++	int n, i, ret;
++
++	zx_write_if_differs(priv, priv->topcrm + ZX_TOPCRM_CLK, "topcrm+0x4c",
++			    0, ZX_TOPCRM_GEPHY_BITS);		/* 0x88026950 */
++	usleep_range(2000, 2500);				/* 0x88026968 */
++	zx_write_if_differs(priv, priv->lsp1crpm + ZX_LSP1CRPM_GEPHY,
++			    "lsp1crpm+0x04", ~0U, ZX_LSP1CRPM_GEPHY_VAL);
++	usleep_range(2000, 2500);				/* 0x88026980 */
++	zx_write_if_differs(priv, priv->pon_reg0 + ZX_PON_REG0_GEPHY,
++			    "pon_reg0+0xc0", ~0U, ZX_PON_REG0_GEPHY_VAL);
++	usleep_range(2000, 2500);				/* 0x880269a8 */
++	for (n = 0; n < ZX_PORTS; n++) {
++		for (i = 0; i < ARRAY_SIZE(zx_gephy_ido_head); i++) {
++			ret = zx_mdio_write(priv, n, zx_gephy_ido_head[i][0],
++					    zx_gephy_ido_head[i][1]);
++			if (ret)
++				return ret;
++		}
++		/* 0x88026a98：bin 为 1 或 2 写 0x1c，否则 0x18 */
++		ret = zx_mdio_write(priv, n, ZX_GEPHY_IDO_DATA,
++				    priv->ido_bin[n] == 1 ||
++				    priv->ido_bin[n] == 2 ? 0x1c : 0x18);
++		if (ret)
++			return ret;
++		for (i = 0; i < ARRAY_SIZE(zx_gephy_ido_tail); i++) {
++			ret = zx_mdio_write(priv, n, zx_gephy_ido_tail[i][0],
++					    zx_gephy_ido_tail[i][1]);
++			if (ret)
++				return ret;
++		}
++	}
++	return 0;
++}
++
++/*
++ * halt（0x8800b728）：TOPCRM+0x4c 置 bit9–14、等 100 µs、四个 SMAC 清收包位。这
++ * 几位没置时读写 SW 窗口（含 RST_SW）会让 CPU 卡在总线上（docs/09 §1.3），
++ * 所以第一次配置之前先做一遍，同 U-Boot 的 start。
++ */
++static void zx_halt(struct zx279131_eth *priv)
++{
++	int n;
++
++	writel(readl(priv->topcrm + ZX_TOPCRM_CLK) | ZX_TOPCRM_PP_BITS,
++	       priv->topcrm + ZX_TOPCRM_CLK);			/* 0x8800b744 */
++	usleep_range(100, 150);					/* 0x8800b748 */
++	for (n = 0; n < ZX_PORTS; n++)				/* 0x8800c554 */
++		writel(readl(priv->sw + ZX_SW_SMAC(n)) & ~ZX_SMAC_RX,
++		       priv->sw + ZX_SW_SMAC(n));
++}
++
++/*
++ * pon_reset(-1)（0x88009f10–0x88009f64）：RST_SW 写 0、等 400 µs，RST 写 0、
++ * 两次 400 µs，两处写回全 1（低有效）。U-Boot 的 netfabric 停机用同一序列。
++ */
++static void zx_fabric_reset(struct zx279131_eth *priv)
++{
++	writel(0, priv->sw + ZX_SW_RST);
++	usleep_range(400, 500);
++	writel(0, priv->rst + ZX_RST);
++	usleep_range(800, 900);
++	writel(~0U, priv->sw + ZX_SW_RST);
++	writel(~0U, priv->rst + ZX_RST);
++}
++
++/*
++ * RED（0x8800b3a0）：队列 0–7 各一组 {sel=q, +0x28/+0x24/+0x20=0,
++ * +0x1c=0x00800400}，再一组 sel=0x01800008（队列 8、模式 6）；写序与
++ * zx279131_pp_red_set_queue() 相同。就绪等待：U-Boot 读满 20 次，库按 200 µs。
++ */
++static int zx_red_init(struct zx279131_eth *priv)
++{
++	static const u32 cfg[4] = { 0x00800400, 0, 0, 0 };
++	u32 q;
++	int ret;
++
++	for (q = 0; q <= ZX_RXQS; q++) {
++		ret = zx279131_pp_red_set_queue(priv->pp, q,
++						q < ZX_RXQS ? 0 : 6, cfg);
++		if (ret) {
++			dev_err(priv->dev, "RED 队列 %u：就绪位（pp+0xc018 bit0）没有置上\n",
++				q);
++			return ret;
++		}
++	}
++	return 0;
++}
++
++/* DMA（0x8800b510）：+0x00 写后读回，两个 TX 环基址，+0x3c */
++static int zx_dma_init(struct zx279131_eth *priv)
++{
++	int ret;
++
++	writel(0x003f6564, priv->pp + ZX_PP_DMA(0x00));		/* 0x8800b52c */
++	readl(priv->pp + ZX_PP_DMA(0x00));
++	ret = zx279131_pp_apply_tx_ring_base(priv->pp, 0, priv->dma_base +
++					     ZX_TX_UP_RING_OFF);	/* 0x8800b560 */
++	if (ret)
++		return ret;
++	ret = zx279131_pp_apply_tx_ring_base(priv->pp, ZX_TXQ, priv->dma_base +
++					     ZX_TX_RING_OFF);	/* 0x8800b56c */
++	if (ret)
++		return ret;
++	writel(0x00200020, priv->pp + ZX_PP_DMA(0x3c));		/* 0x8800b574 */
++	return 0;
++}
++
++/* CLA（0x8800b600） */
++static void zx_cla_init(struct zx279131_eth *priv)
++{
++	writel(0x00033092, priv->pp + ZX_PP_CLA(0x48));		/* 0x8800b628 */
++	writel(2, priv->pp + ZX_PP_CLA(0x4c));			/* 0x8800b630 */
++	writel(0, priv->pp + ZX_PP_CLA(0x50));			/* 0x8800b638 */
++	writel(1, priv->pp + ZX_PP_CLA(0x8c));			/* 0x8800b640 */
++}
++
++/*
++ * BMU（0x8800b0a8）：空闲表填 16 位大端的缓冲号，再把各基址交给 PP。U-Boot
++ * 在这之间写回空闲表所在的缓存行；这里的映射不经缓存，writel() 自带的
++ * 屏障保证空闲表先于基址寄存器到达。
++ */
++static void zx_bmu_init(struct zx279131_eth *priv)
++{
++	void __iomem *list;
++	int i;
++
++	writel(0, priv->pp + ZX_PP_BMU(0x00));			/* 0x8800b0d4 */
++	writel(0x0104c040, priv->pp + ZX_PP_BMU(0x04));		/* 0x8800b0dc */
++	writel(0x0104c040, priv->pp + ZX_PP_BMU(0x08));		/* 0x8800b0e8 */
++	writel(0x3f, priv->pp + ZX_PP_BMU(0x58));		/* 0x8800b0f0 */
++	writel(0xf, priv->pp + ZX_PP_BMU(0x5c));			/* 0x8800b120 */
++	list = priv->dma + ZX_FREELIST_OFF;			/* 0x8800b13c */
++	for (i = 0; i < ZX_BUFS; i++)
++		iowrite16be(i, list + 2 * i);
++	list = priv->dma + ZX_JFREELIST_OFF;			/* 0x8800b15c */
++	for (i = 0; i < ZX_JBUFS; i++)
++		iowrite16be(i, list + 2 * i);
++	writel(priv->dma_base + ZX_POOL_OFF, priv->pp + ZX_PP_POOL);	/* 0x8800b19c */
++	writel(priv->dma_base + ZX_JPOOL_OFF, priv->pp + ZX_PP_JPOOL);	/* 0x8800b1a4 */
++	writel(priv->dma_base + ZX_FREELIST_OFF,
++	       priv->pp + ZX_PP_FREELIST);			/* 0x8800b1c4 */
++	writel(priv->dma_base + ZX_JFREELIST_OFF,
++	       priv->pp + ZX_PP_JFREELIST);			/* 0x8800b1dc */
++	writel(0x08000800, priv->pp + ZX_PP_POOL_STRIDE);	/* 0x8800b1e4 */
++	writel(0x08000000, priv->pp + ZX_PP_BMU(0x48));		/* 0x8800b1ec */
++	writel(0x02000000, priv->pp + ZX_PP_BMU(0x4c));		/* 0x8800b1f4 */
++	writel(0, priv->pp + ZX_PP_BMU(0x14));			/* 0x8800b200 */
++}
++
++/* PP MAC 槽 0（0x88009e38）：+0x04 = mac[2..5]，+0x08 = mac[0..1] */
++static void zx_mac_slot(struct zx279131_eth *priv, const u8 *mac)
++{
++	writel(mac[2] << 24 | mac[3] << 16 | mac[4] << 8 | mac[5],
++	       priv->pp + ZX_PP_MAC_HI);			/* 0x88009e8c */
++	writel(mac[0] << 8 | mac[1], priv->pp + ZX_PP_MAC_LO);	/* 0x88009ea0 */
++}
++
++/*
++ * PP 初始化（0x8800b590）：RED → DMA → CLA → BMU → BMU 使能 → RX 队列表 →
++ * MAC 槽 0
++ */
++static int zx_pp_init(struct zx279131_eth *priv)
++{
++	int ret;
++
++	ret = zx_red_init(priv);
++	if (ret)
++		return ret;
++	ret = zx_dma_init(priv);
++	if (ret)
++		return ret;
++	zx_cla_init(priv);
++	zx_bmu_init(priv);
++	zx279131_pp_bmu_apply_enable(priv->pp, true);		/* 0x8800b228 */
++	ret = zx279131_pp_apply_rx_ring_base(priv->pp, priv->dma_base +
++					     ZX_RXQ_OFF);	/* 0x8800b5c0 */
++	if (ret)
++		return ret;
++	zx_mac_slot(priv, priv->ndev->dev_addr);		/* 0x8800bd64 */
++	priv->tx_wr = 0;					/* 0x8800bd7c */
++	return 0;
++}
++
++/*
++ * 交换初始化（0x8800c5b8）：SPA → PVID → BRG → SQMG → SIPC → SW+0x60–0x6c 的
++ * bit25:23 置 001 → SW+0x230、+0x48。SQMG 每组的写序与
++ * zx279131_sw_sqmg_ram_set(q, 2, {0x80, 0, 0}) 相同；就绪等待 U-Boot 读满
++ * 5 次，库按 1 ms。
++ */
++static int zx_switch_init(struct zx279131_eth *priv)
++{
++	static const u32 sqmg[3] = { 0x80, 0, 0 };
++	int i, ret;
++
++	zx279131_sw_spa_init(priv->sw);				/* 0x8800bf80 */
++	for (i = 0; i < ARRAY_SIZE(zx_pvid_ports); i++)		/* 0x8800bfc0 */
++		writel(1, priv->sw + ZX_SW_PVID(zx_pvid_ports[i]));
++	for (i = 0; i < ARRAY_SIZE(zx_brg_writes); i++)		/* 0x8800bea8 */
++		writel(zx_brg_writes[i][1],
++		       priv->sw + ZX_SW_BRG(zx_brg_writes[i][0]));
++	for (i = 0; i < ZX_SQMG_QUEUES; i++) {			/* 0x8800c018 */
++		ret = zx279131_sw_sqmg_ram_set(priv->sw, i, 2, sqmg);
++		if (ret) {
++			dev_err(priv->dev, "SQMG 队列 %d：就绪位（sw+0x20018 bit0）没有置上\n",
++				i);
++			return ret;
++		}
++	}
++	writel(0x400, priv->sw + ZX_SW_SQMG(0x44));		/* 0x8800c0e0 */
++	writel(0x400, priv->sw + ZX_SW_SQMG(0x40));		/* 0x8800c0e4 */
++	zx279131_sw_sipc_init(priv->sw);			/* 0x8800c5b0 */
++	for (i = 0; i < 4; i++)					/* 0x8800c58c */
++		writel((readl(priv->sw + 0x60 + 4 * i) & 0xfc7fffff) | 0x800000,
++		       priv->sw + 0x60 + 4 * i);
++	for (i = 0; i < ZX_PORTS; i++)				/* 0x8800c580 */
++		priv->port_mode[i] = 0xffff;
++	writel(0x800, priv->sw + 0x230);			/* 0x8800c5ec */
++	writel(0, priv->sw + 0x48);				/* 0x8800c5f0 */
++	return 0;
++}
++
++/* pon_init（0x88009f78） */
++static int zx_pon_init(struct zx279131_eth *priv)
++{
++	int ret;
++
++	zx_fabric_reset(priv);					/* 0x88009f94 */
++	writel(readl(priv->topcrm + ZX_TOPCRM_CLK) | ZX_TOPCRM_PP_BITS,
++	       priv->topcrm + ZX_TOPCRM_CLK);			/* 0x88009fac */
++	usleep_range(2000, 2500);				/* 0x88009fb0 */
++	writel(~0U, priv->sw + 0x08);				/* 0x88009fc8 */
++	writel(~0U, priv->sw + 0x0c);				/* 0x88009fcc */
++	ret = zx_pp_init(priv);					/* 0x88009eb8 */
++	if (ret)
++		return ret;
++	ret = zx_switch_init(priv);				/* 0x88009ebc */
++	if (ret)
++		return ret;
++	writel(0, priv->pon + ZX_PON_WORK_MODE);		/* 0x88009fe8 */
++	readl(priv->pon + ZX_PON_WORK_MODE);
++	usleep_range(1000, 1100);				/* 0x88009ff8 */
++	return 0;
++}
++
++/* 速率与双工（0x8800c0f0）：speed 0/1/2 = 10/100/1000M */
++static int zx_port_speed(struct zx279131_eth *priv, int n, int speed,
++			 bool duplex)
++{
++	void __iomem *smac = priv->sw + ZX_SW_SMAC(n);
++	u32 v = readl(smac);
++	int ret;
++
++	if (speed == 2)
++		v &= ~BIT(15);
++	else if (speed == 1)
++		v |= BIT(15) | BIT(14);
++	else
++		v = (v & ~BIT(14)) | BIT(15);
++	if (duplex)
++		v |= BIT(13);
++	else
++		v &= ~BIT(13);
++	writel(v, smac);					/* 0x8800c140 */
++	v = readl(priv->sw + ZX_SW_HALF_DUPLEX);
++	if (duplex)
++		v &= ~BIT(n);					/* 0x8800c238 */
++	else
++		v |= BIT(n);					/* 0x8800c160 */
++	writel(v, priv->sw + ZX_SW_HALF_DUPLEX);
++	/* 0x8800c180：原厂每 1 ms 读一次、没有上限，这里 1 s 为限 */
++	ret = readl_poll_timeout(priv->sw + ZX_SW_PORT_READY(n), v, v & BIT(0),
++				 ZX_PORT_READY_US, ZX_PORT_READY_TIMEOUT_US);
++	if (ret) {
++		netdev_err(priv->ndev, "mac %d：sw+0x%x bit0 等满 1 s 没有置上\n",
++			   n, ZX_SW_PORT_READY(n));
++		return ret;
++	}
++	usleep_range(1000, 1100);				/* 0x8800c190 */
++	writel(1, priv->sw + ZX_SW_PORT_GO(n));			/* 0x8800c19c */
++	return 0;
++}
++
++/*
++ * 逐口处理（0x8800c258）：读 GEPHY 0x1a 判链路，有链路的口按速率与双工配
++ * SMAC 并打开（配过、模式没变的只打开）。返回 1 这个口开着，0 没有链路
++ * （口不动），负值是 MDIO 或就绪位超时。打开的只是发送位：U-Boot 在
++ * 0x8800c300 写的 0x0070e203 与 0x8800c31c 置的 bit0|bit1 里都去掉收包位 bit0。
++ */
++static int zx_port_update(struct zx279131_eth *priv, int n)
++{
++	static const char * const speeds[] = { "10M", "100M", "1000M" };
++	void __iomem *smac = priv->sw + ZX_SW_SMAC(n);
++	int page, st, ret, speed;
++	bool duplex;
++	u32 code, v;
++
++	/*
++	 * 0x8800c388–0x8800c3c8：0x1e 存起来、写 0，读两遍 0x1a（用第二遍），
++	 * 0x1e 写回
++	 */
++	page = zx_mdio_read(priv, n, ZX_GEPHY_PAGE);
++	if (page < 0)
++		return page;
++	ret = zx_mdio_write(priv, n, ZX_GEPHY_PAGE, 0);
++	if (ret)
++		return ret;
++	st = zx_mdio_read(priv, n, ZX_GEPHY_STATUS);
++	if (st >= 0)
++		st = zx_mdio_read(priv, n, ZX_GEPHY_STATUS);
++	ret = zx_mdio_write(priv, n, ZX_GEPHY_PAGE, page);
++	if (st < 0)
++		return st;
++	if (ret)
++		return ret;
++	if (!(st & ZX_GEPHY_STATUS_LINK))			/* 0x8800c3d0 */
++		return 0;
++	st &= ZX_GEPHY_STATUS_MODE;
++	if (priv->port_mode[n] == st) {				/* 0x8800c3ec */
++		writel(readl(smac) | ZX_SMAC_TX, smac);
++		return 1;
++	}
++	/*
++	 * 0x8800c3f0：bit9:7 为 2–3 是 100M、4–5 是 1000M，其余按 10M；
++	 * 全双工只认 1、3、5
++	 */
++	code = st >> 7;
++	speed = code == 2 || code == 3 ? 1 : code == 4 || code == 5 ? 2 : 0;
++	duplex = code == 1 || code == 3 || code == 5;
++	netdev_info(priv->ndev, "mac %d phy status changed: %s %s-duplex\n",
++		    n, speeds[speed], duplex ? "full" : "half");
++	/* 0x8800c2c0–0x8800c2dc：这个口的 RST_SW 位清 0、400 µs、置回 */
++	v = readl(priv->sw + ZX_SW_RST);
++	writel(v & ~BIT(n), priv->sw + ZX_SW_RST);
++	usleep_range(400, 500);
++	writel(v | BIT(n), priv->sw + ZX_SW_RST);
++	writel(ZX_SMAC_CTRL_INIT & ~ZX_SMAC_RX, smac);		/* 0x8800c300 */
++	writel(0x80000001, smac + 0x08);			/* 0x8800c308 */
++	ret = zx_port_speed(priv, n, speed, duplex);
++	if (ret)
++		return ret;
++	writel(readl(smac) | ZX_SMAC_TX, smac);			/* 0x8800c31c */
++	priv->port_mode[n] = st;				/* 0x8800c330 */
++	return 1;
++}
++
++/* 四个口各做一遍逐口处理，按结果报 carrier；调用者持 priv->lock */
++static void zx_ports_update(struct zx279131_eth *priv)
++{
++	u8 up = 0;
++	int n, ret;
++
++	for (n = 0; n < ZX_PORTS; n++) {
++		ret = zx_port_update(priv, n);
++		if (ret < 0)
++			netdev_warn_once(priv->ndev, "mac %d：链路处理失败 %d\n",
++					 n, ret);
++		else if (ret)
++			up |= BIT(n);
++		else if (priv->port_up & BIT(n))
++			netdev_info(priv->ndev, "mac %d link down\n", n);
++	}
++	priv->port_up = up;
++	if (up && !netif_carrier_ok(priv->ndev))
++		netif_carrier_on(priv->ndev);
++	else if (!up && netif_carrier_ok(priv->ndev))
++		netif_carrier_off(priv->ndev);
++}
++
++/* 清 GEPHY 的 BMCR.PDOWN（原厂自动启动之前置上，0x88026890），只在置着时写 */
++static int zx_gephy_power_up(struct zx279131_eth *priv)
++{
++	int n, bmcr, ret;
++
++	for (n = 0; n < ZX_PORTS; n++) {
++		bmcr = zx_mdio_read(priv, n, MII_BMCR);
++		if (bmcr < 0)
++			return bmcr;
++		if (!(bmcr & BMCR_PDOWN))
++			continue;
++		ret = zx_mdio_write(priv, n, MII_BMCR, bmcr & ~BMCR_PDOWN);
++		if (ret)
++			return ret;
++		netdev_info(priv->ndev, "phy 0x%x was powered down, powering up\n",
++			    priv->phy[n]);
++	}
++	return 0;
++}
++
++static void zx279131_eth_link_work(struct work_struct *work)
++{
++	struct zx279131_eth *priv = container_of(to_delayed_work(work),
++						 struct zx279131_eth, link_work);
++
++	mutex_lock(&priv->lock);
++	zx_ports_update(priv);
++	mutex_unlock(&priv->lock);
++	queue_delayed_work(system_power_efficient_wq, &priv->link_work,
++			   ZX_LINK_POLL);
++}
++
++/*
++ * 同 U-Boot 的 start：GEPHY 侧初始化与 PP、交换的配置只在第一次做，之后的
++ * open 只上电 PHY、重开有链路的口；halt 先于第一次碰 SW 窗口。
++ */
++static int zx279131_eth_open(struct net_device *ndev)
++{
++	struct zx279131_eth *priv = netdev_priv(ndev);
++	int ret;
++
++	mutex_lock(&priv->lock);
++	if (!priv->gephy_ready) {
++		ret = zx_gephy_init(priv);
++		if (ret)
++			goto out;
++		priv->gephy_ready = true;
++	}
++	if (!priv->hw_ready) {
++		u32 clk = readl(priv->topcrm + ZX_TOPCRM_CLK);
++
++		zx_halt(priv);
++		netdev_info(ndev, "配置 PP 与交换：topcrm+0x4c=%08x（bit9–14 %s），rst_sw=%08x rst=%08x\n",
++			    clk, (clk & ZX_TOPCRM_PP_BITS) == ZX_TOPCRM_PP_BITS ?
++			    "已置" : "未置", readl(priv->sw + ZX_SW_RST),
++			    readl(priv->rst + ZX_RST));
++		ret = zx_pon_init(priv);
++		if (ret)
++			goto out;
++		priv->hw_ready = true;
++	}
++	ret = zx_gephy_power_up(priv);
++	if (ret)
++		goto out;
++	zx_ports_update(priv);
++	netif_start_queue(ndev);
++	queue_delayed_work(system_power_efficient_wq, &priv->link_work,
++			   ZX_LINK_POLL);
++out:
++	mutex_unlock(&priv->lock);
++	if (ret)
++		netdev_err(ndev, "打开失败：%d\n", ret);
++	return ret;
++}
++
++/* 同 U-Boot 的 stop：只做 halt，下次 open 只重开口 */
++static int zx279131_eth_stop(struct net_device *ndev)
++{
++	struct zx279131_eth *priv = netdev_priv(ndev);
++
++	netif_stop_queue(ndev);
++	cancel_delayed_work_sync(&priv->link_work);
++	mutex_lock(&priv->lock);
++	zx_halt(priv);
++	priv->port_up = 0;
++	netif_carrier_off(ndev);
++	mutex_unlock(&priv->lock);
++	return 0;
++}
++
++/* 向 BMU 要一个缓冲（0x8800b230）：返回缓冲号或 -EAGAIN */
++static int zx_bmu_alloc(struct zx279131_eth *priv)
++{
++	void __iomem *bmu = priv->pp + ZX_PP_BMU(0);
++	u32 v;
++	int i;
++
++	if (readl(bmu + 0x14))					/* 0x8800b238 */
++		return -EAGAIN;
++	writel(1, bmu + 0x14);					/* 0x8800b24c */
++	for (i = 0; i < ZX_BMU_POLLS; i++)			/* 0x8800b250 */
++		if (!readl(bmu + 0x14))
++			break;
++	if (i == ZX_BMU_POLLS)
++		return -EAGAIN;
++	v = readl(bmu + 0x0c);					/* 0x8800b280 */
++	if (!(v & BIT(31)))
++		return -EAGAIN;
++	writel(0, bmu + 0x14);					/* 0x8800b28c */
++	return v & 0xffff;
++}
++
++/*
++ * 发包（0x8800bc40 + 0x8800bb00）：先向 BMU 要缓冲、要到了才占描述符（同
++ * U-Boot），帧拷进缓冲 +0x10，整条重写 32 B 描述符，敲门铃，不等完成。
++ * netpoll 会在关中断时调到这里：路径上不睡眠，BMU 的轮询有次数上限；也
++ * 不打日志（日志经 netconsole 又回到这里），丢帧只计数，ip -s link 可见。
++ * 没有声明 NETIF_F_SG，帧都是线性的。
++ */
++static netdev_tx_t zx279131_eth_xmit(struct sk_buff *skb,
++				     struct net_device *ndev)
++{
++	struct zx279131_eth *priv = netdev_priv(ndev);
++	unsigned int len = skb->len;
++	void __iomem *desc, *buf;
++	int bp;
++
++	if (len > ZX_BUF_DATA_MAX)
++		goto drop;
++	bp = zx_bmu_alloc(priv);
++	if (bp < 0)
++		goto drop;
++	if (bp >= ZX_BUFS) {					/* 0x8800bb28 */
++		DEV_STATS_INC(ndev, tx_errors);
++		goto drop;
++	}
++	desc = priv->dma + ZX_TX_RING_OFF + priv->tx_wr * ZX_TX_DESC_SIZE;
++	priv->tx_wr = (priv->tx_wr + 1) % ZX_TX_DESCS;		/* 0x8800bcd0 */
++	buf = priv->dma + ZX_POOL_OFF + (bp << ZX_BUF_SHIFT) + ZX_BUF_HEAD;
++	memcpy_toio(buf, skb->data, len);			/* 0x8800bb54 */
++	/*
++	 * 0x8800bcfc–0x8800bd14 的常量，0x8800bb58–0x8800bb84 填缓冲号、长度与
++	 * 数据偏移 0x10
++	 */
++	writel_relaxed(0x8000, desc + 0x00);
++	writel_relaxed(0x80000000, desc + 0x04);
++	writel_relaxed(bp << 16, desc + 0x08);
++	writel_relaxed(0x20000001 | len << 15 | ZX_BUF_HEAD << 9, desc + 0x0c);
++	writel_relaxed(1, desc + 0x10);
++	writel_relaxed(0, desc + 0x14);
++	writel_relaxed(4, desc + 0x18);
++	writel_relaxed(0, desc + 0x1c);
++	/*
++	 * writel() 先做 dma_wmb()：帧与描述符先于门铃对 PP 可见（U-Boot 在这里
++	 * 写回缓存行）
++	 */
++	zx279131_pp_tx_doorbell(priv->pp, ZX_TXQ, 1);		/* 0x8800b500 */
++	DEV_STATS_INC(ndev, tx_packets);
++	DEV_STATS_ADD(ndev, tx_bytes, len);
++	dev_consume_skb_any(skb);
++	return NETDEV_TX_OK;
++
++drop:
++	DEV_STATS_INC(ndev, tx_dropped);
++	dev_kfree_skb_any(skb);
++	return NETDEV_TX_OK;
++}
++
++static int zx279131_eth_set_mac_address(struct net_device *ndev, void *addr)
++{
++	struct zx279131_eth *priv = netdev_priv(ndev);
++	int ret;
++
++	ret = eth_mac_addr(ndev, addr);
++	if (ret)
++		return ret;
++	mutex_lock(&priv->lock);
++	if (priv->hw_ready)
++		zx_mac_slot(priv, ndev->dev_addr);
++	mutex_unlock(&priv->lock);
++	return 0;
++}
++
++static const struct net_device_ops zx279131_eth_netdev_ops = {
++	.ndo_open		= zx279131_eth_open,
++	.ndo_stop		= zx279131_eth_stop,
++	.ndo_start_xmit		= zx279131_eth_xmit,
++	.ndo_set_mac_address	= zx279131_eth_set_mac_address,
++	.ndo_validate_addr	= eth_validate_addr,
++};
++
++static const struct ethtool_ops zx279131_eth_ethtool_ops = {
++	.get_link		= ethtool_op_get_link,
++};
++
++static void __iomem *zx_ioremap_phandle(struct zx279131_eth *priv,
++					const char *prop)
++{
++	struct device_node *np;
++	struct resource res;
++	int ret;
++
++	np = of_parse_phandle(priv->dev->of_node, prop, 0);
++	if (!np) {
++		dev_err(priv->dev, "缺 %s\n", prop);
++		return IOMEM_ERR_PTR(-EINVAL);
++	}
++	ret = of_address_to_resource(np, 0, &res);
++	of_node_put(np);
++	if (ret) {
++		dev_err(priv->dev, "%s 指的节点没有 reg\n", prop);
++		return IOMEM_ERR_PTR(ret);
++	}
++	/* 这几块另有主人（时钟驱动）或没有驱动，只映射、不占用区间 */
++	return devm_ioremap(priv->dev, res.start, resource_size(&res));
++}
++
++static void zx_put_mdio(void *data)
++{
++	struct mii_bus *bus = data;
++
++	put_device(&bus->dev);
++}
++
++/* ports 下 port@0–3 各给 phy-handle，四个 PHY 在同一条 MDIO 总线上 */
++static int zx_parse_ports(struct zx279131_eth *priv)
++{
++	struct device *dev = priv->dev;
++	struct device_node *ports, *mdio_np = NULL, *phy_np;
++	u32 n, addr, bin, seen = 0;
++	struct mii_bus *bus;
++	int ret = 0;
++
++	ports = of_get_child_by_name(dev->of_node, "ports");
++	if (!ports)
++		return dev_err_probe(dev, -EINVAL, "缺 ports 子节点\n");
++	for_each_child_of_node_scoped(ports, port) {
++		if (of_property_read_u32(port, "reg", &n) || n >= ZX_PORTS) {
++			ret = dev_err_probe(dev, -EINVAL, "%pOF：reg 要是 0..%d\n",
++					    port, ZX_PORTS - 1);
++			break;
++		}
++		phy_np = of_parse_phandle(port, "phy-handle", 0);
++		if (!phy_np || of_property_read_u32(phy_np, "reg", &addr) ||
++		    addr >= PHY_MAX_ADDR ||
++		    of_property_read_u32(phy_np, "zte,gephy-ido-bin", &bin) ||
++		    bin > 3) {
++			of_node_put(phy_np);
++			ret = dev_err_probe(dev, -EINVAL,
++					    "port %u：phy-handle 要指到带 reg 与 zte,gephy-ido-bin（0..3）的 PHY 节点\n",
++					    n);
++			break;
++		}
++		if (!mdio_np) {
++			mdio_np = of_get_parent(phy_np);
++		} else if (mdio_np != phy_np->parent) {
++			of_node_put(phy_np);
++			ret = dev_err_probe(dev, -EINVAL,
++					    "port %u：四个 PHY 要在同一条 MDIO 总线上\n",
++					    n);
++			break;
++		}
++		of_node_put(phy_np);
++		priv->phy[n] = addr;
++		priv->ido_bin[n] = bin;
++		seen |= BIT(n);
++	}
++	of_node_put(ports);
++	if (!ret && seen != GENMASK(ZX_PORTS - 1, 0))
++		ret = dev_err_probe(dev, -EINVAL, "ports 要有 port@0–%d\n",
++				    ZX_PORTS - 1);
++	if (ret) {
++		of_node_put(mdio_np);
++		return ret;
++	}
++	bus = of_mdio_find_bus(mdio_np);
++	of_node_put(mdio_np);
++	if (!bus)
++		return dev_err_probe(dev, -EPROBE_DEFER, "MDIO 总线还没注册\n");
++	priv->mdio = bus;
++	return devm_add_action_or_reset(dev, zx_put_mdio, bus);
++}
++
++/*
++ * DMA 区：memory-region 指的 no-map 保留区，只认原厂布局的那一段 [0x80000000,
++ * 0x80a80000)，同 U-Boot。各基址都经寄存器交给 PP、描述符里只有缓冲号，换
++ * 一段在原理上可行，但没上过真机。PP 直接用物理地址（这颗 SoC 没有
++ * IOMMU，DT 也没有 dma-ranges）。
++ */
++static int zx_map_dma(struct zx279131_eth *priv)
++{
++	struct device *dev = priv->dev;
++	struct resource res;
++	int ret;
++
++	ret = of_reserved_mem_region_to_resource(dev->of_node, 0, &res);
++	if (ret)
++		return dev_err_probe(dev, ret, "memory-region 没指到保留区\n");
++	if (res.start != ZX_DMA_BASE || resource_size(&res) != ZX_DMA_SIZE)
++		return dev_err_probe(dev, -EINVAL,
++				     "DMA 区 %pR 不是原厂布局 [0x%08x, 0x%08x)\n",
++				     &res, ZX_DMA_BASE,
++				     ZX_DMA_BASE + ZX_DMA_SIZE);
++	priv->dma_base = res.start;
++	priv->dma = devm_ioremap_wc(dev, res.start, resource_size(&res));
++	if (!priv->dma)
++		return -ENOMEM;
++	return 0;
++}
++
++static int zx279131_eth_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct zx279131_eth *priv;
++	struct net_device *ndev;
++	int ret;
++
++	ndev = devm_alloc_etherdev(dev, sizeof(*priv));
++	if (!ndev)
++		return -ENOMEM;
++	SET_NETDEV_DEV(ndev, dev);
++	priv = netdev_priv(ndev);
++	priv->dev = dev;
++	priv->ndev = ndev;
++	mutex_init(&priv->lock);
++	INIT_DELAYED_WORK(&priv->link_work, zx279131_eth_link_work);
++	platform_set_drvdata(pdev, priv);
++
++	priv->pp = devm_platform_ioremap_resource_byname(pdev, "pp");
++	if (IS_ERR(priv->pp))
++		return PTR_ERR(priv->pp);
++	priv->sw = devm_platform_ioremap_resource_byname(pdev, "sw");
++	if (IS_ERR(priv->sw))
++		return PTR_ERR(priv->sw);
++	priv->rst = devm_platform_ioremap_resource_byname(pdev, "rst");
++	if (IS_ERR(priv->rst))
++		return PTR_ERR(priv->rst);
++	priv->topcrm = zx_ioremap_phandle(priv, "zte,topcrm");
++	if (IS_ERR(priv->topcrm))
++		return PTR_ERR(priv->topcrm);
++	priv->pon = zx_ioremap_phandle(priv, "zte,pon");
++	if (IS_ERR(priv->pon))
++		return PTR_ERR(priv->pon);
++	priv->lsp1crpm = zx_ioremap_phandle(priv, "zte,lsp1crpm");
++	if (IS_ERR(priv->lsp1crpm))
++		return PTR_ERR(priv->lsp1crpm);
++	priv->pon_reg0 = zx_ioremap_phandle(priv, "zte,pon-reg0");
++	if (IS_ERR(priv->pon_reg0))
++		return PTR_ERR(priv->pon_reg0);
++	ret = zx_map_dma(priv);
++	if (ret)
++		return ret;
++	ret = zx_parse_ports(priv);
++	if (ret)
++		return ret;
++
++	/* MAC：U-Boot 按 /aliases/ethernet0 把 ethaddr 写进本节点的 local-mac-address */
++	ret = of_get_ethdev_address(dev->of_node, ndev);
++	if (ret == -EPROBE_DEFER)
++		return ret;
++	if (ret) {
++		eth_hw_addr_random(ndev);
++		dev_warn(dev, "DT 里没有 MAC（U-Boot 没写 local-mac-address），用随机 %pM\n",
++			 ndev->dev_addr);
++	}
++	ndev->netdev_ops = &zx279131_eth_netdev_ops;
++	ndev->ethtool_ops = &zx279131_eth_ethtool_ops;
++	ndev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
++	netif_carrier_off(ndev);
++
++	ret = register_netdev(ndev);
++	if (ret)
++		return dev_err_probe(dev, ret, "注册 netdev 失败\n");
++	netdev_info(ndev, "PP DMA 区 [0x%08x, 0x%08x)，MAC %pM，只发不收\n",
++		    priv->dma_base, priv->dma_base + ZX_DMA_SIZE,
++		    ndev->dev_addr);
++	return 0;
++}
++
++/*
++ * 解绑：注销 netdev（先 stop），再照 U-Boot 交给 OS 前的停机关掉 PP 的 DMA：
++ * BMU 控制写 0、等 1 ms、PP 与交换整体复位（U-Boot 的 netfabric.c）。关机与重
++ * 启不停机：重启时最后几行日志还要经 netconsole 发出去，看门狗复位连同
++ * PP 一起复位；这一版不收包，PP 闲着时不往内存里写。
++ */
++static void zx279131_eth_remove(struct platform_device *pdev)
++{
++	struct zx279131_eth *priv = platform_get_drvdata(pdev);
++
++	unregister_netdev(priv->ndev);
++	if (priv->hw_ready) {
++		writel(0, priv->pp + ZX_PP_BMU(0x00));
++		usleep_range(1000, 1100);
++		zx_fabric_reset(priv);
++	}
++}
++
++static const struct of_device_id zx279131_eth_of_match[] = {
++	{ .compatible = "zte,zx279131-netfabric" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, zx279131_eth_of_match);
++
++static struct platform_driver zx279131_eth_driver = {
++	.probe = zx279131_eth_probe,
++	.remove = zx279131_eth_remove,
++	.driver = {
++		.name = "zx279131-eth",
++		.of_match_table = zx279131_eth_of_match,
++	},
++};
++module_platform_driver(zx279131_eth_driver);
++
++MODULE_DESCRIPTION("中兴微 ZX279131 以太网（PP 与交换的四个 LAN 口）");
++MODULE_LICENSE("GPL");

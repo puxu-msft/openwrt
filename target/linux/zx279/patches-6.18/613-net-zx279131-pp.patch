@@ -7,7 +7,7 @@ Signed-off-by: ZCode <noreply@localhost>
 ---
 --- a/drivers/net/ethernet/zte/Kconfig
 +++ b/drivers/net/ethernet/zte/Kconfig
-@@ -91,4 +91,14 @@
+@@ -79,4 +79,14 @@
  	  反汇编。IDM+0x20 的中断清除语义没有证据，集成者在用它清中断
  	  之前要自己确认。
  
@@ -24,9 +24,9 @@ Signed-off-by: ZCode <noreply@localhost>
  endif
 --- a/drivers/net/ethernet/zte/Makefile
 +++ b/drivers/net/ethernet/zte/Makefile
-@@ -11,3 +11,4 @@
+@@ -10,3 +10,4 @@
+ obj-$(CONFIG_ZTE_ZX279133_LAN_CONDUIT) += zx279133-lan-conduit.o
  obj-$(CONFIG_ZTE_ZX279133_SWITCH) += zx279133-switch.o
- obj-$(CONFIG_ZTE_ZX279131_NETFABRIC) += zx279131-netfabric.o
  obj-$(CONFIG_ZTE_ZX279131_IDM) += zx279131-idm.o
 +obj-$(CONFIG_ZTE_ZX279131_PP) += zx279131-pp.o
 --- /dev/null
