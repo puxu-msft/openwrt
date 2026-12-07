@@ -279,7 +279,7 @@ Signed-off-by: ZCode <noreply@localhost>
 +	for (i = 0; i < ARRAY_SIZE(values); i++)
 +		writel(values[i].value, brg + values[i].offset);
 +
-+	/* 端口 8/9 的隔离位清零。 */
++	/* 源口 8、9 的放行位图互相去掉对方（8 → 9、9 → 8）。 */
 +	zx279131_sw_port_isolate_apply(sw_base, 8, 0x200);
 +	zx279131_sw_port_isolate_apply(sw_base, 9, 0x100);
 +	/* +0x14/+0x1c 属于 BRG RAM 窗口。 */
@@ -572,7 +572,7 @@ Signed-off-by: ZCode <noreply@localhost>
 +/* SW 侧端口数：原厂 switch_port_isolate/switch_add_port_to_vlan 接受 0..9。 */
 +#define ZX279131_SW_PORT_NUM		10
 +
-+/* 端口隔离寄存器：SW + 0x1c3c0 + port * 4。 */
++/* BRG 的转发放行位图 isolate_pt_cfg：SW + 0x1c3c0 + 源口 * 4，置位放行。 */
 +#define ZX279131_SW_PORT_ISOLATE_OFFSET	0x1c3c0
 +
 +/* SPA SVID 寄存器：SW + 0x140d0 + index * 4，SVID 在低 12 位。 */
