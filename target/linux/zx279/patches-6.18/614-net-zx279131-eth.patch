@@ -1,21 +1,21 @@
 From: xp <a.xp@live.com>
 Subject: [PATCH] net: ethernet: zte: add the ZX279131 Ethernet driver
 
-ZX279131 的以太网驱动：包处理器（PP）、交换（SW）的四个 LAN 口（SMAC0–3）与各口的 GEPHY，绑 zte,zx279131-netfabric 节点，注册 eth0。寄存器序列照自研 U-Boot 的 drivers/net/zx279131_eth.c 移植（那份照原厂 U-Boot 逐写移植、上过真机，F7610M 设备文档 docs/09 §0–§4、§8），每一处写入旁注原厂 U-Boot 的运行地址：第一次 open 时做 GEPHY 侧初始化（TOPCRM+0x4c 的 GEPHY 时钟位、LSP1CRPM+0x04、PON 第一段 +0xc0、各 PHY 的 IDO 配置）、halt、pon_init（PP 与交换整体复位、PP 时钟位、RED、DMA、CLA、BMU、RX 队列表、MAC 槽 0、SPA、PVID、BRG、SQMG、SIPC、PON_WORK_MODE），之后每次 open 清 GEPHY 的 BMCR.PDOWN、按 GEPHY 厂商寄存器 0x1a 逐口配 SMAC；没有链路的口照原厂内核（plat 的 switch_smac_init 不看链路配口 0–3）也走一遍逐口序列，配成原厂缺省的 100M 全双工、开发送位，交换复制给它的广播才出得去；链路起来时，配过的口照原厂内核的 phy_process 改速率与双工，双工没变只改控制字的速率位、不复位，双工变了才走整套序列；从 U-Boot 交出前的停机状态与冷态都走这一个序列。
+ZX279131 的以太网驱动：包处理器（PP）、交换（SW）的四个 LAN 口（SMAC0–3）与各口的 GEPHY，绑 zte,zx279131-netfabric 节点，注册 eth0。寄存器序列照自研 U-Boot 的 drivers/net/zx279131_eth.c 移植（那份照原厂 U-Boot 逐写移植、上过真机，F7610M 设备文档 docs/09 §0–§4、§8），每一处写入旁注原厂 U-Boot 的运行地址：第一次 open 时做 GEPHY 侧初始化（TOPCRM+0x4c 的 GEPHY 时钟位、LSP1CRPM+0x04、PON 第一段 +0xc0、各 PHY 的 IDO 配置）、halt、pon_init（PP 与交换整体复位、PP 时钟位、RED、DMA、CLA、BMU、RX 队列表、MAC 槽 0、SPA、PVID、BRG、SQMG、SIPC、PON_WORK_MODE），之后每次 open 清 GEPHY 的 BMCR.PDOWN、按 GEPHY 厂商寄存器 0x1a 逐口配 SMAC；没有链路的口照原厂内核（plat 的 switch_smac_init 不看链路配口 0–3）也走一遍逐口序列，配成原厂缺省的 100M 全双工、开发送位，交换复制给它的广播才出得去；链路起来时，配过的口照原厂内核的 phy_process 改速率与双工，双工没变只改控制字的速率位、不复位，双工变了才走整套序列；链路断开时口改回 100M 全双工、发送位开着；每次配口打一行，写明口号、新旧模式与走的路径（整套序列、只改速率、只置发送位），格式写在 zx_port_update() 前；从 U-Boot 交出前的停机状态与冷态都走这一个序列。
 
 只发不收（里程碑 1，供内核 netconsole）：发包向 BMU 要缓冲、帧拷到缓冲 +0x10、写 32 B 描述符、敲 DMA+0x64 的门铃，不等完成，发完的缓冲由硬件还给 BMU；没有 carrier 时发包直接丢、计 tx_dropped。SMAC 只开发送位 bit1、不开收包位 bit0：只置 bit1 时口的就绪位照常置上、帧发得出去（F7610M 真机）；清 bit0 关住了收包（U-Boot 提示符下与本驱动里都在 F7610M 真机上验过）。链路每秒读一次各口 GEPHY 的厂商寄存器 0x1a，任一口有链路即报 carrier。
 
-与 U-Boot 不同的地方（代码旁各自注明）：收包位不开；没有链路的口也配口、开发送位，链路起来时双工没变只改速率位，单口复位置回后多等 100 µs，0x1a 的速率码 3 当没有链路处理、1000M 按全双工配、10M 开口后 500 µs 再开一次（这几处照原厂内核）；链路断开时不关发送位，与原厂内核也不同，是绕行（原厂在链路断开时清收发两位；照做时拔了线的口只入不出，单个队列像是约 106 帧封顶，几个这样的口加上别的积压就到 SQMG 的全局上限；原厂多半靠这里没搬过来的 SQMG 配置兜底，那一处判清之后再定）；DMA 区在内核里是 no-map 的 reserved-memory，按 Normal-NC 映射，U-Boot 写回缓存行的几处由敲门铃的 writel() 自带的 dma_wmb() 保证先后；按次数的轮询上限改成按时间的上限（RED 就绪 200 µs、SQMG 就绪 1 ms、口就绪 1 s；口就绪等不到时不放行、报错，有链路的口下一轮重来，没有链路的口到下一次 open 再试），能睡的地方睡；BMU 要不到缓冲时丢帧计 tx_dropped，发包路径不打日志（日志经 netconsole 又回到发包路径）；链路轮询不存取页寄存器 0x1e（open 时置 0 一次），有链路且没变化的口只读一遍 0x1a、不写 SMAC，open 时与上一轮没有链路的口照 U-Boot 读两遍、模式没变也重置发送位。DMA 区只认原厂布局 [0x80000000, 0x80a80000)，同 U-Boot。与原厂内核仍不同、待对照的五处（SMAC 的 +0xe0、+0xd00、+0xd30，口模式字的 bit25:23，SQMG 的 selector 0 与 +0x6c、+0x34、+0x38，BRG 表，SW+0x04）列在文件头。
+与 U-Boot 不同的地方（代码旁各自注明）：收包位不开；没有链路的口也配口、开发送位，链路起来时双工没变只改速率位，单口复位置回后多等 100 µs，1000M 按全双工配、10M 开口后 500 µs 再开一次（这几处照原厂内核）；0x1a 的速率码 3 原厂算有链路、只是不配，这里当没有链路处理；链路断开时不关发送位、改回 100M 全双工，与原厂内核也不同，是绕行（原厂在链路断开时清收发两位；照做时拔了线的口只入不出，几个这样的口加上别的积压就到 SQMG 的全局上限；原厂多半靠这里没搬过来的 SQMG 配置兜底，那一处判清之后再定）；DMA 区在内核里是 no-map 的 reserved-memory，按 Normal-NC 映射，U-Boot 写回缓存行的几处由敲门铃的 writel() 自带的 dma_wmb() 保证先后；按次数的轮询上限改成按时间的上限（RED 就绪 200 µs、SQMG 就绪 1 ms、口就绪 1 s；口就绪等不到时不放行、报错，口记为失败、有没有链路照读数报，只在 open 时或 0x1a 的链路与模式变了时再试），能睡的地方睡；BMU 要不到缓冲时丢帧计 tx_dropped，发包路径不打日志（日志经 netconsole 又回到发包路径）；链路轮询不存取页寄存器 0x1e（open 时置 0 一次），有链路且没变化的口只读一遍 0x1a、不写 SMAC，open 时与上一轮没有链路的口照 U-Boot 读两遍、模式没变也重置发送位。DMA 区只认原厂布局 [0x80000000, 0x80a80000)，同 U-Boot。与原厂内核仍不同、待对照的八处（SMAC 的 +0xe0、+0xd00、+0xd30，口模式字的 bit25:23，SQMG 的 selector 0 与 +0x6c、+0x34、+0x38，BRG 表，SW+0x04，SW+0x283f0 整字清 0，GEPHY IDO 的温度补偿定时器，速率码 3 算不算有链路）列在文件头。
 
 复用库：PP 库（613）的 RED 队列写、BMU 使能、TX 环基址、RX 队列表、门铃与发送完成计数；交换库（611）的 SPA、SIPC、SQMG RAM 写，写序与 U-Boot 逐笔相同。库里与 U-Boot 写序列不同的初始化函数（pp_dma_init、pp_cla_init、pp_red_init、pp_bmu_init、sw_brg_init、sw_set_svid 等）不用。不用 phylib：四个 PHY 由一个 netdev 共用，经 MDIO 总线直接读写，不 attach（genphy 的 config 会软复位 BMCR，冲掉 IDO 配置）。
 
 MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境变量 ethaddr 写进来），没有时用随机地址并告警。解绑时照 U-Boot 交给 OS 前的停机关掉 PP 的 DMA；关机与重启不停机，最后几行日志还要经 netconsole 发出去。
 
-诊断（开发镜像用，缺省都关）：模块参数 heartbeat=<秒> 每 N 秒打四行：hb（netif_running、carrier、发送计数与丢帧细分、TX 环写指针、门铃数、DMA+0x68 的累计，PP 配好之后再加八个 RX 队列的待收数与 BMU 状态字）、hb smac（SMAC0–3 的控制字、+0x24 debug 字、+0x70 流控字、发送总帧、发送正确帧、接收总帧）、hb sw（交换的包缓存余量，SPA、BRG、SQMG 的调试计数与 10 个口的转发、入队出队计数）、hb phy（各 GEPHY 的 BMCR、BMSR、0x1a，有链路的口再加 EEE 通告与 PCS 的 LPI 状态）；寄存器与 PHY 在驱动锁下读进快照、锁外再打。DMA+0x68 读即清，只在发包路径的发送队列锁下读、累加。模块参数 reinit=<秒>:<smac|sw|pp>[,…] 在开机第几秒依次只重配一块（SMAC 的逐口序列、交换整体复位加配置、PP 与交换整体），每步打一行，用来定位发包停在哪一段。open 与 stop 各打一行。各字段与各块的原厂出处、证据等级写在 zx_heartbeat() 与 zx_reinit_work() 前的注释里。
+诊断（开发镜像用，缺省都关）：模块参数 heartbeat=<秒> 每 N 秒打四行：hb（netif_running、carrier、发送计数与丢帧细分、TX 环写指针、门铃数、DMA+0x68 的累计，PP 配好之后再加八个 RX 队列的待收数与 BMU 状态字）、hb smac（SMAC0–3 的控制字、+0x24 debug 字、+0x70 流控字、发送总帧、发送正确帧、接收总帧）、hb sw（交换的包缓存余量，SPA、BRG、SQMG 的调试计数与 10 个口的转发、入队出队计数）、hb phy（各 GEPHY 的 BMCR、BMSR、0x1a，有链路的口再加 EEE 通告与 PCS 的 LPI 状态）；寄存器与 PHY 在驱动锁下读进快照、锁外再打。DMA+0x68 读即清，只在发包路径的发送队列锁下读、累加。模块参数 reinit=<秒>:<smac|sw|pp>[,…] 在开机第几秒依次只重配一块（SMAC 的逐口序列、交换整体复位加配置、PP 与交换整体），每步打一行，用来定位发包停在哪一段；三块都先把四个口的已配模式作废，中途失败时由链路轮询重开。open 与 stop 各打一行。各字段与各块的原厂出处、证据等级写在 zx_heartbeat() 与 zx_reinit_work() 前的注释里。
 
 已知边界（文件头写明）：netconsole 强制打开 eth0 后最多等 4 s carrier，超时则开机回放按没有 carrier 丢掉；不经自研 U-Boot 的 booti 进内核（如 kexec）时，段落落进 DMA 区会让 no-map 保留失败，probe 随之失败、没有 eth0（安全失败）；发送没有在途上限（DMA+0x68 已在真机上量清是读即清的取走数，照它再加）；交换把每帧广播复制进四个 LAN 口的出口队列，口的发送位开着才出得去；只配有链路的口时，除口 1 的队列（心跳 q 的 p1）外有三个队列各积到约 106 帧，入队与出队之差到 509 时所有口一齐停发，每次开机主机只收到内核的前 171 帧（F7610M 真机，逐口计数；q 的 p 与口的对应除 p1 外未定）；现在四个口都开发送位，没有链路时队列出得去是推断，待真机核对；链路断开时不关发送位是绕行（见上）。
 
-层：芯片层（ZX279131）。验证：checkpatch --strict、主机侧单对象编译（W=1）、整机构建与 QEMU 引导模拟。上过 F7610M 真机的（到 0173 为止，那时只配有链路的口，开机后第 171 帧之后发包停住，见已知边界）：只发、链路、开机回放、netconsole、收包位关住、open/stop 两行、四行心跳、链路轮询读两遍与重置发送位、发包路径累加 DMA+0x68；没有链路的口配口开发送位、心跳的 p8 与 p9、分块重配、链路起来时只改速率位、口就绪失败的重试、速率码 3 与 1000M、10M 的处理、单口复位后的 100 µs 只验到 checkpatch 与编译。
+层：芯片层（ZX279131）。验证：checkpatch --strict、主机侧单对象编译（W=1）、整机构建与 QEMU 引导模拟。上过 F7610M 真机的（到 0173 为止，那时只配有链路的口，开机后第 171 帧之后发包停住，见已知边界）：只发、链路、开机回放、netconsole、收包位关住、open/stop 两行、四行心跳、链路轮询读两遍与重置发送位、发包路径累加 DMA+0x68；没有链路的口配口开发送位、心跳的 p8 与 p9、分块重配、链路起来时只改速率位、口就绪失败的重试、速率码 3 与 1000M、10M 的处理、单口复位后的 100 µs、配口日志、断链改回 100M 全双工、失败的口只在 open 与链路变化时重试只验到 checkpatch 与编译。
 
 ---
 --- a/drivers/net/ethernet/zte/Kconfig
@@ -46,7 +46,7 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +obj-$(CONFIG_ZTE_ZX279131_ETH) += zx279131-eth.o
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279131-eth.c
-@@ -0,0 +1,1700 @@
+@@ -0,0 +1,1740 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * 中兴微 ZX279131 的以太网：包处理器（PP）、交换（SW）的四个 LAN 口
@@ -90,9 +90,9 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 + * 与 U-Boot 不同的地方（各自在代码旁注明）：
 + *   - 收包位不开（上面第三条）；
 + *   - 没有链路的口也配口、开发送位；链路起来时双工没变只改速率位、不
-+ *     复位；单口复位置回后多等 100 µs：这三处照原厂内核。链路断开时发
-+ *     送位不关，与原厂内核也不同，是绕行。都见 zx_port_update()、
-+ *     zx_port_config()；
++ *     复位；单口复位置回后多等 100 µs：这三处照原厂内核。链路断开时不
++ *     关发送位、改回 100M 全双工，与原厂内核也不同，是绕行。都见
++ *     zx_port_update()、zx_port_config()；
 + *   - DMA 区在内核里是 no-map 的 reserved-memory，按 Normal-NC 映射
 + *     （ioremap_wc）：CPU 写不经 D-cache，U-Boot 里写回缓存行的几处（空闲表、
 + *     帧、描述符）在这里由敲门铃的 writel() 自带的屏障保证先后；
@@ -111,7 +111,16 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 + *      写 +0x6c = 0x800、+0x34 = 1、+0x38 = 1；
 + *   4. BRG：原厂内核的表与 U-Boot 不同（+0x340、+0x344、+0x380、+0x188、+0x304 的
 + *      值，+0x050，口 8、9 的隔离位），这里照 U-Boot；
-+ *   5. SW+0x04：原厂内核写 0xfffeffff，这里不写。
++ *   5. SW+0x04：原厂内核写 0xfffeffff，这里不写；
++ *   6. SW+0x283f0（半双工位）：原厂 switch_smac_init 一开头整字写 0
++ *      （.text+0x9ca8），这里只按口改 bit n；
++ *   7. GEPHY 的 IDO 温度补偿：原厂开机后起定时器 gephy_ido_timer_func
++ *      （.text+0x9198），每 100 jiffies 读一次 temp_ctrl_read，开关 .data+0x220 初值为
++ *      1（缺省开着）；读数 ≤ 50 时把各口 IDO（0x10 写 0xb640 后读写 0x11）从
++ *      初值上调一档（0x18→0x1c，0x1c→0x1f），> 59 时写回初值。这里只在 open
++ *      时写一次初值；
++ *   8. 0x1a 的速率码 bit9:8 为 3：原厂算有链路（链路位图置位）、只是不配
++ *      SMAC；这里不算有链路，按没有链路配成 100M 全双工。
 + *
 + * 已知边界：
 + *   - netconsole 在 late_initcall 强制打开 eth0 后最多等 4 s carrier（netpoll
@@ -730,70 +739,100 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 + * 配过的口改速率与双工，照原厂内核（phy_process 调
 + * switch_smac_config_speed_duplex、再调 switch_smac_enable，plat .text+0x9828、+0x9748、
 + * +0x92d0，亲验反汇编）：双工位 bit13 不变时只把控制字的速率位改好写
-+ * 回、开口，不复位、不等就绪、不放行；双工变了才走整套逐口序列（原
-+ * 厂是 sopc_set_half_mode、smac_reset、smac_init）。没有链路的口发送位开着，交
-+ * 换复制给它的广播一直在出，插线那一刻正在出帧，双工没变时不打复位
-+ * 脉冲。收包位照旧不开。
++ * 回、开口，不复位、不等就绪、不放行（*path = "speed"）；双工变了才走整
++ * 套逐口序列（*path = "full"，原厂是 sopc_set_half_mode、smac_reset、smac_init）。口
++ * 可能正在出帧（没有链路的口发送位开着，交换复制给它的广播一直在
++ * 出），双工没变时不打复位脉冲。收包位照旧不开。
 + */
 +static int zx_port_mode(struct zx279131_eth *priv, int n, int speed,
-+			bool duplex)
++			bool duplex, const char **path)
 +{
 +	void __iomem *smac = priv->sw + ZX_SW_SMAC(n);
 +	u32 v = readl(smac), m = zx_smac_mode(v, speed, duplex);
 +
-+	if ((v ^ m) & ZX_SMAC_FULL)
++	if ((v ^ m) & ZX_SMAC_FULL) {
++		*path = "full";
 +		return zx_port_config(priv, n, speed, duplex);
++	}
++	*path = "speed";
 +	writel((m & ~ZX_SMAC_RX) | ZX_SMAC_TX, smac);
 +	return 0;
 +}
 +
 +/*
-+ * 逐口处理（0x8800c258）：读 GEPHY 0x1a 判链路，有链路的口按速率与双工配
-+ * SMAC 并打开。返回 1 这个口有链路，0 没有链路（或速率码无效），负值是
-+ * MDIO 或就绪位超时。
++ * 0x1a 读数对应的口模式：有链路时是 0x1a & 0x380；没有链路、或速率码
++ * bit9:8 为 3 时是 ZX_PORT_NOLINK（见 zx_port_update()）。
++ */
++static u16 zx_port_want(int st)
++{
++	if (!(st & ZX_GEPHY_STATUS_LINK) ||
++	    (st & ZX_GEPHY_STATUS_MODE) >> 8 == 3)
++		return ZX_PORT_NOLINK;
++	return st & ZX_GEPHY_STATUS_MODE;
++}
++
++/* 配口日志里口模式的名字；1000M 照 zx_port_update() 按全双工 */
++static const char *zx_mode_name(u16 mode)
++{
++	static const char * const names[] = {
++		"10M-half", "10M-full", "100M-half", "100M-full",
++		"1000M-full", "1000M-full",
++	};
++
++	switch (mode) {
++	case ZX_PORT_UNSET:
++		return "unset";
++	case ZX_PORT_NOLINK:
++		return "nolink";
++	case ZX_PORT_FAILED:
++		return "failed";
++	}
++	return names[min(mode >> 7, 5)];
++}
++
++/*
++ * 逐口处理（0x8800c258）：读 GEPHY 0x1a 判链路，按读数配 SMAC。返回 1 这个口
++ * 有链路，0 没有链路，负值是 MDIO 读错误；逐口序列失败记进 port_mode，不
++ * 从返回值报。
 + *
 + * 没有链路的口也要配、也要开发送位：交换把广播复制进每个 LAN 口的出
 + * 口队列，发送位没开的口只入不出，积压到 SQMG 的上限后所有口一齐停发
 + * （文件头的已知边界）。原厂内核 plat 的 switch_smac_init 在交换初始化时不
 + * 看链路，对口 0–3 逐个复位、写控制字 0x0070e203（收发两位都开，
 + * bit15:13 是 100M 全双工）与 +0x08、等就绪位、放行、再置发送位，之后才按
-+ * PHY 中断处理链路（亲验反汇编）。这里照做：交换初始化后第一次处理到
-+ * 没有链路的口（port_mode 为 ZX_PORT_UNSET）时，按同样的 100M 全双工走一遍逐
-+ * 口序列 zx_port_config()，port_mode 记 ZX_PORT_NOLINK。
++ * PHY 中断处理链路（亲验反汇编）。这里照做：没有链路的口按同样的 100M
++ * 全双工配，port_mode 记 ZX_PORT_NOLINK。
 + *
 + * 链路起来、模式与已配的不同时，照原厂内核 phy_process（亲验反汇编）：
-+ * 还没配过（ZX_PORT_UNSET）或上次失败（ZX_PORT_FAILED）的口走整套逐口序列，
-+ * 配过的（含 ZX_PORT_NOLINK）经 zx_port_mode() 改，双工没变时只改速率位。0x1a
-+ * 的 bit9:8 是速率（0/1/2 = 10/100/1000M），为 3 时原厂跳过不配，这里与没有链
-+ * 路一样处理（不算有链路；还没配过的口照样按 100M 全双工配，原厂这时
-+ * 已在 switch_smac_init 里配过）；bit7 是全双工，1000M 时原厂不看它、强制置
-+ * 全双工位 bit13，这里同样按全双工配；10M 时原厂开口后等 500 µs 再开一
-+ * 次，这里同样再置一次发送位。原厂 U-Boot（0x8800c3f0）按 bit9:7 取，
-+ * bit9:8 不为 3、不是 1000M 半双工时与此相同。
++ * 还没配过（ZX_PORT_UNSET）或上次失败（ZX_PORT_FAILED）的口走整套逐口序列
++ * zx_port_config()，配过的（含 ZX_PORT_NOLINK）经 zx_port_mode() 改，双工没变时只
++ * 改速率位。0x1a 的 bit9:8 是速率（0/1/2 = 10/100/1000M）；bit7 是全双工，1000M
++ * 时原厂不看它、强制置全双工位 bit13，这里同样按全双工配；10M 时原厂开
++ * 口后等 500 µs 再开一次，这里同样再置一次发送位。bit9:8 为 3 时原厂算有
++ * 链路、只是不配 SMAC，这里当没有链路处理（文件头“与原厂内核仍不
++ * 同”第 8 条）。原厂 U-Boot（0x8800c3f0）按 bit9:7 取，bit9:8 不为 3、不是 1000M
++ * 半双工时与此相同。
 + *
-+ * 逐口序列失败（就绪位等满 1 s 没置上）时 port_mode 记 ZX_PORT_FAILED：有链路
-+ * 的口下一轮重来；没有链路的口不每秒重来（每次都要在锁下等满 1 s，第
-+ * 一次 open 时还持着 rtnl），到下一次 open 再试一次。原厂内核等不到就绪
-+ * 位时不放行、也不报错，不重试。
++ * 链路断开时是绕行（zte-f7610m 设备目录 docs/TASKS.md 的“网口数据面
++ * （Step 3）”一条）：原厂 phy_process 清这个口的收发两位
++ * （switch_smac_disable，亲验反汇编）；这里不关发送位，经 zx_port_mode() 改回
++ * 100M 全双工（双工没变时只改速率位），port_mode 记 ZX_PORT_NOLINK，“发送位
++ * 开着、没有链路”就只有原厂开机时没插线的口这一种状态。触发条件：
++ * 照原厂关口时拔了线的口只入不出，几个这样的口加上别的积压就到 SQMG
++ * 的全局上限，所有口停发（计数与推演见 TASKS 那一条）。去留：原厂多半
++ * 靠这里没搬过来的 SQMG 配置兜底（文件头“与原厂内核仍不同”第
++ * 3 条），那一处判清之后再定照原厂关口还是保留。
 + *
-+ * 链路断开时不关发送位，这是绕行（zte-f7610m 设备目录 docs/TASKS.md 第
-+ * 5 项，Step 3）。原厂 phy_process 在链路断开时清这个口的收发两位
-+ * （switch_smac_disable），里面没有 SQMG 冲刷与 BRG 改动（亲验反汇编；
-+ * switch_smac_* 与 switch_port_isolate 在原厂各内核模块里没有别的调用者，用户
-+ * 态经 tm.ko 下发的配置没核）。照做时的触发条件：0173 第四轮的计数里 q
-+ * 有三个队列各卡在 106 帧，全局在入队与出队之差到 509 时停发（真机），
-+ * 像是单个队列约 106 帧封顶（推断）；0174 之后预计还有两份各卡约 106（q
-+ * 的 p7 与多出的那份），再有三个口断链后关着发送位、各积约 106，就到
-+ * 全局上限，F7610M 有四个 LAN 口，这会出现（推断）。原厂断链就关口而不
-+ * 出事，多半靠这里没搬过来的 SQMG 配置（文件头“与原厂内核仍不同”第
-+ * 3 条）；那一处判清之后再定照原厂关口还是保留。发送位开着、没有链
-+ * 路，是原厂每次开机时没插线的口所处的状态。
++ * 逐口序列失败（就绪位等满 1 s 没置上）时 port_mode 记 ZX_PORT_FAILED，有没有
++ * 链路照读数报（原厂等不到就绪位也照样开口，不重试）。失败的口只在
++ * open 时、或 0x1a 的链路位与模式变了时再试，不每轮重来：每次都要在锁
++ * 下等满 1 s，第一次 open 时还持着 rtnl；日志随之只在这些时候打。
 + *
 + * MDIO 操作减到最少。U-Boot 每口每次 5 次：存页寄存器 0x1e、写 0，读两遍
 + * 0x1a（用第二遍），0x1e 写回（0x8800c388–0x8800c3c8）。这里页寄存器在 open
 + * 时置 0 一次（zx_gephy_page0()），内核里没有别处切页（phylib 的 GEPHY 驱动不
 + * attach，不跑状态机）；之后先读一遍 0x1a，“重来”（open 时，或这个口上
-+ * 一轮没有链路）或读到链路且模式与已配的不同时，照 U-Boot 再读一遍、
++ * 一轮没有链路）或读数对应的模式与已配的不同时，照 U-Boot 再读一遍、
 + * 用第二遍。有链路且没变化的口每轮只读 1 次。0x1a 的链路位若像 BMSR 那
 + * 样锁存，单读会把一次短暂掉线报成掉线、下一轮再报起来（推断，0x1a
 + * 的锁存语义没有原厂文档）。最后一次读数留给心跳。
@@ -801,57 +840,58 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 + * 模式没变的有链路口在“重来”时重置发送位（同 U-Boot 每次 start 都置；
 + * 掉线再起来的口模式常常没变，链路掉了硬件会不会清发送位没核），其
 + * 余轮询不写 SMAC。
++ *
++ * 每次配口打一行，主机按正则解析（verifyflow）：“mac <n> <up|down>: path
++ * <full|speed|txon> mode <旧> -> <新> st 0x<0x1a 读数> ret <返回值>”。up、down 是这次
++ * 读数有没有链路；full 是整套逐口序列，speed 是只改速率位，txon 是只置发
++ * 送位；模式写成 unset、nolink、failed，或 10M-half、10M-full、100M-half、
++ * 100M-full、1000M-full；ret 是逐口序列的返回值，不为 0 时新模式是 failed。
 + */
 +static int zx_port_update(struct zx279131_eth *priv, int n, bool opening)
 +{
-+	static const char * const speeds[] = { "10M", "100M", "1000M" };
 +	void __iomem *smac = priv->sw + ZX_SW_SMAC(n);
 +	bool fresh = opening || !(priv->port_up & BIT(n));
-+	int st, ret, speed;
-+	bool duplex;
-+	u16 mode;
++	u16 mode = priv->port_mode[n], want;
++	const char *path;
++	int st, ret = 0, speed;
++	bool link, duplex, edge;
 +
 +	st = zx_mdio_read(priv, n, ZX_GEPHY_STATUS);
-+	if (st >= 0 && (fresh || ((st & ZX_GEPHY_STATUS_LINK) &&
-+				  (st & ZX_GEPHY_STATUS_MODE) !=
-+				  priv->port_mode[n])))
++	if (st >= 0 && (fresh || zx_port_want(st) != mode))
 +		st = zx_mdio_read(priv, n, ZX_GEPHY_STATUS);
 +	if (st < 0)
 +		return st;
++	edge = opening || ((priv->port_st[n] ^ st) &
++			   (ZX_GEPHY_STATUS_LINK | ZX_GEPHY_STATUS_MODE));
 +	priv->port_st[n] = st;
-+	mode = priv->port_mode[n];
-+	speed = (st & ZX_GEPHY_STATUS_MODE) >> 8;		/* plat .text+0x99ac */
-+	if (!(st & ZX_GEPHY_STATUS_LINK) || speed == 3) {	/* 0x8800c3d0 */
-+		if (mode != ZX_PORT_UNSET &&
-+		    !(opening && mode == ZX_PORT_FAILED))
-+			return 0;
-+		ret = zx_port_config(priv, n, 1, true);
-+		priv->port_mode[n] = ret ? ZX_PORT_FAILED : ZX_PORT_NOLINK;
-+		return ret;
-+	}
-+	st &= ZX_GEPHY_STATUS_MODE;
-+	if (mode == st) {					/* 0x8800c3ec */
-+		if (fresh)
-+			writel(readl(smac) | ZX_SMAC_TX, smac);
-+		return 1;
-+	}
-+	duplex = speed == 2 || (st & BIT(7));
-+	netdev_info(priv->ndev, "mac %d phy status changed: %s %s-duplex\n",
-+		    n, speeds[speed], duplex ? "full" : "half");
-+	if (mode == ZX_PORT_UNSET || mode == ZX_PORT_FAILED)
-+		ret = zx_port_config(priv, n, speed, duplex);
-+	else
-+		ret = zx_port_mode(priv, n, speed, duplex);
-+	if (ret) {
-+		priv->port_mode[n] = ZX_PORT_FAILED;
-+		return ret;
-+	}
-+	if (!speed) {						/* plat .text+0x9a18 */
-+		usleep_range(500, 600);
++	want = zx_port_want(st);				/* 0x8800c3d0 */
++	link = want != ZX_PORT_NOLINK;
++	if (mode == ZX_PORT_FAILED && !edge)
++		return link;
++	if (mode == want) {					/* 0x8800c3ec */
++		if (!link || !fresh)
++			return link;
 +		writel(readl(smac) | ZX_SMAC_TX, smac);
++		path = "txon";
++	} else {
++		speed = link ? want >> 8 : 1;			/* plat .text+0x99ac */
++		duplex = !link || speed == 2 || (want & BIT(7));
++		if (mode == ZX_PORT_UNSET || mode == ZX_PORT_FAILED) {
++			path = "full";
++			ret = zx_port_config(priv, n, speed, duplex);
++		} else {
++			ret = zx_port_mode(priv, n, speed, duplex, &path);
++		}
++		if (!ret && link && !speed) {			/* plat .text+0x9a18 */
++			usleep_range(500, 600);
++			writel(readl(smac) | ZX_SMAC_TX, smac);
++		}
++		priv->port_mode[n] = ret ? ZX_PORT_FAILED : want; /* 0x8800c330 */
 +	}
-+	priv->port_mode[n] = st;				/* 0x8800c330 */
-+	return 1;
++	netdev_info(priv->ndev, "mac %d %s: path %s mode %s -> %s st 0x%04x ret %d\n",
++		    n, link ? "up" : "down", path, zx_mode_name(mode),
++		    zx_mode_name(priv->port_mode[n]), st, ret);
++	return link;
 +}
 +
 +/* 四个口各做一遍逐口处理，按结果报 carrier；调用者持 priv->lock */
@@ -863,12 +903,10 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +	for (n = 0; n < ZX_PORTS; n++) {
 +		ret = zx_port_update(priv, n, opening);
 +		if (ret < 0)
-+			netdev_warn_once(priv->ndev, "mac %d：链路处理失败 %d\n",
++			netdev_warn_once(priv->ndev, "mac %d：读 0x1a 失败 %d\n",
 +					 n, ret);
 +		else if (ret)
 +			up |= BIT(n);
-+		else if (priv->port_up & BIT(n))
-+			netdev_info(priv->ndev, "mac %d link down\n", n);
 +	}
 +	priv->port_up = up;
 +	if (up && !netif_carrier_ok(priv->ndev))
@@ -1371,7 +1409,9 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 + *
 + * 每步在 rtnl 与 priv->lock 下做（与 open/stop、链路轮询、心跳互斥）：先
 + * netif_tx_disable() 停发送队列，这时 netpoll 的帧排进它自己的队列、恢复后补
-+ * 发；做完唤醒队列，锁外打那一行。三块各自重写的寄存器：
++ * 发；做完唤醒队列，锁外打那一行。三块都先把四个口的已配模式作废：
++ * 中途失败时口按没配过的处理，由链路轮询照逐口序列重开。三块各自重
++ * 写的寄存器：
 + *   smac：四个口的已配模式作废，经 zx_ports_update() 照逐口序列 zx_port_config()
 + *     重开（0x8800c258；有链路的口按速率与双工，没有链路的按 100M 全双
 + *     工，见 zx_port_update()）：RST_SW（SW+0x2c0004）的 bit n 清 0、400 µs、置回、
@@ -1394,10 +1434,10 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +{
 +	int n, ret = 0;
 +
++	for (n = 0; n < ZX_PORTS; n++)
++		priv->port_mode[n] = ZX_PORT_UNSET;
 +	switch (block) {
 +	case ZX_REINIT_SMAC:
-+		for (n = 0; n < ZX_PORTS; n++)
-+			priv->port_mode[n] = ZX_PORT_UNSET;
 +		break;
 +	case ZX_REINIT_SW:
 +		writel(0, priv->sw + ZX_SW_RST);
