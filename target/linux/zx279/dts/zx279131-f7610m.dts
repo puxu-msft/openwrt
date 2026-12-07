@@ -74,10 +74,10 @@
 		};
 
 		/*
-		 * 包处理器的缓冲池、空闲表与描述符环，布局照原厂 U-Boot 写死在 [0x80000000, 0x80a80000)（设备 docs/09 §2.1），以太网驱动（补丁 614）只认这一段。no-map：不进线性映射，驱动按 Normal-NC 映射（ioremap_wc），没有可缓存的别名。自研 U-Boot 的控制 DT 有同一个保留区（LMB 不往里载入），交给 OS 前 netfabric 停机复位 PP；内核在 0x86000000（image/zx279131.mk 的 KERNEL_LOADADDR），不与它重叠。
+		 * 包处理器的缓冲池、空闲表与描述符环 [0x80000000, 0x80b10000)，以太网驱动（补丁 614）只认这一段：缓冲池、空闲表与 RX 队列表（环 A）照原厂 U-Boot 写死的布局（设备 docs/09 §2.1，止于 0x80a80000）；其后 [0x80a80000, 0x80b00000) 是各 RX 队列的环 B（原厂内核 pp_queue_init 记在队列表基址 +0x80000，U-Boot 不收这一组）；最后 [0x80b00000, 0x80b10000) 是两个 TX 环，从 U-Boot 放的队列 1 的环里挪出来（docs/09 §2.6）。布局与证据写在驱动的 ZX_DMA_BASE 前。no-map：不进线性映射，驱动按 Normal-NC 映射（ioremap_wc），没有可缓存的别名。自研 U-Boot 的控制 DT 只保留到 0x80a80000（它的驱动照原厂布局，LMB 不往里载入），交给 OS 前 netfabric 停机复位 PP；内核在 0x86000000（image/zx279131.mk 的 KERNEL_LOADADDR），不与它重叠。
 		 */
 		netfabric_dma: dma@80000000 {
-			reg = <0x0 0x80000000 0x0 0xa80000>;
+			reg = <0x0 0x80000000 0x0 0xb10000>;
 			no-map;
 		};
 	};

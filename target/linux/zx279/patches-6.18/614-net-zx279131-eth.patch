@@ -5,7 +5,7 @@ ZX279131 的以太网驱动：包处理器（PP）、交换（SW）的四个 LAN
 
 只发不收（里程碑 1，供内核 netconsole）：发包向 BMU 要缓冲、帧拷到缓冲 +0x10、写 32 B 描述符、敲 DMA+0x64 的门铃，不等完成，发完的缓冲由硬件还给 BMU；没有 carrier 时发包直接丢、计 tx_dropped。SMAC 只开发送位 bit1、不开收包位 bit0：只置 bit1 时口的就绪位照常置上、帧发得出去（F7610M 真机）；清 bit0 关住了收包（U-Boot 提示符下与本驱动里都在 F7610M 真机上验过）。链路每秒读一次各口 GEPHY 的厂商寄存器 0x1a，任一口有链路即报 carrier。
 
-与 U-Boot 不同的地方（代码旁各自注明）：收包位不开；没有链路的口也配口、开发送位，链路起来时双工没变只改速率位，单口复位置回后多等 100 µs，1000M 按全双工配、10M 开口后 500 µs 再开一次（这几处照原厂内核）；0x1a 的速率码 3 原厂算有链路、只是不配，这里当没有链路处理；链路断开时不关发送位、改回 100M 全双工，与原厂内核也不同，是绕行（原厂在链路断开时清收发两位；照做时拔了线的口只入不出，几个这样的口加上别的积压就到 SQMG 的全局上限；原厂多半靠这里没搬过来的 SQMG 配置兜底，那一处判清之后再定）；DMA 区在内核里是 no-map 的 reserved-memory，按 Normal-NC 映射，U-Boot 写回缓存行的几处由敲门铃的 writel() 自带的 dma_wmb() 保证先后；按次数的轮询上限改成按时间的上限（RED 就绪 200 µs、SQMG 就绪 1 ms、口就绪 1 s；口就绪等不到时不放行、报错，口记为失败、有没有链路照读数报，只在 open 时或 0x1a 的链路与模式变了时再试），能睡的地方睡；BMU 要不到缓冲时丢帧计 tx_dropped，发包路径不打日志（日志经 netconsole 又回到发包路径）；链路轮询不存取页寄存器 0x1e（open 时置 0 一次），有链路且没变化的口只读一遍 0x1a、不写 SMAC，open 时与上一轮没有链路的口照 U-Boot 读两遍、模式没变也重置发送位。DMA 区只认原厂布局 [0x80000000, 0x80a80000)，同 U-Boot。与原厂内核仍不同、待对照的八处（SMAC 的 +0xe0、+0xd00、+0xd30，口模式字的 bit25:23，SQMG 的 selector 0 与 +0x6c、+0x34、+0x38，BRG 表，SW+0x04，SW+0x283f0 整字清 0，GEPHY IDO 的温度补偿定时器，速率码 3 算不算有链路）列在文件头。
+与 U-Boot 不同的地方（代码旁各自注明）：收包位不开；没有链路的口也配口、开发送位，链路起来时双工没变只改速率位，单口复位置回后多等 100 µs，1000M 按全双工配、10M 开口后 500 µs 再开一次（这几处照原厂内核）；0x1a 的速率码 3 原厂算有链路、只是不配，这里当没有链路处理；链路断开时不关发送位、改回 100M 全双工，与原厂内核也不同，是绕行（原厂在链路断开时清收发两位；照做时拔了线的口只入不出，几个这样的口加上别的积压就到 SQMG 的全局上限；原厂多半靠这里没搬过来的 SQMG 配置兜底，那一处判清之后再定）；DMA 区在内核里是 no-map 的 reserved-memory，按 Normal-NC 映射，U-Boot 写回缓存行的几处由敲门铃的 writel() 自带的 dma_wmb() 保证先后；按次数的轮询上限改成按时间的上限（RED 就绪 200 µs、SQMG 就绪 1 ms、口就绪 1 s；口就绪等不到时不放行、报错，口记为失败、有没有链路照读数报，只在 open 时或 0x1a 的链路与模式变了时再试），能睡的地方睡；BMU 要不到缓冲时丢帧计 tx_dropped，发包路径不打日志（日志经 netconsole 又回到发包路径）；链路轮询不存取页寄存器 0x1e（open 时置 0 一次），有链路且没变化的口只读一遍 0x1a、不写 SMAC，open 时与上一轮没有链路的口照 U-Boot 读两遍、模式没变也重置发送位。DMA 区只认 [0x80000000, 0x80b10000)：缓冲池、空闲表与 RX 队列表照 U-Boot，多出的一段放 RX 队列的环 B（原厂内核 pp_queue_init 记的第二个环，U-Boot 不收、DMA 区不含）与挪出队列表的两个 TX 环（U-Boot 把它们放在队列 1 的环里，分进队列 1 的帧会踩坏发送环）。与原厂内核仍不同、待对照的八处（SMAC 的 +0xe0、+0xd00、+0xd30，口模式字的 bit25:23，SQMG 的 selector 0 与 +0x6c、+0x34、+0x38，BRG 表，SW+0x04，SW+0x283f0 整字清 0，GEPHY IDO 的温度补偿定时器，速率码 3 算不算有链路）列在文件头。
 
 复用库：PP 库（613）的 RED 队列写、BMU 使能、TX 环基址、RX 队列表、门铃与发送完成计数；交换库（611）的 SPA、SIPC、SQMG RAM 写，写序与 U-Boot 逐笔相同。库里与 U-Boot 写序列不同的初始化函数（pp_dma_init、pp_cla_init、pp_red_init、pp_bmu_init、sw_brg_init、sw_set_svid 等）不用。不用 phylib：四个 PHY 由一个 netdev 共用，经 MDIO 总线直接读写，不 attach（genphy 的 config 会软复位 BMCR，冲掉 IDO 配置）。
 
@@ -32,9 +32,9 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +	help
 +	  ZX279131 包处理器（PP）与交换（SW）的四个 LAN 口，注册一个
 +	  netdev。寄存器序列照自研 U-Boot 的以太网驱动（照原厂 U-Boot
-+	  逐写移植、上过真机），DMA 区是板级 memory-region 给出的原厂
-+	  布局 [0x80000000, 0x80a80000)，链路每秒读一次 GEPHY 的厂商
-+	  寄存器。这一版只发不收，供内核 netconsole 使用。
++	  逐写移植、上过真机），DMA 区是板级 memory-region 给出的
++	  [0x80000000, 0x80b10000)，链路每秒读一次 GEPHY 的厂商寄存器。
++	  这一版只发不收，供内核 netconsole 使用。
 +
  endif
 --- a/drivers/net/ethernet/zte/Makefile
@@ -46,7 +46,7 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +obj-$(CONFIG_ZTE_ZX279131_ETH) += zx279131-eth.o
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279131-eth.c
-@@ -0,0 +1,1783 @@
+@@ -0,0 +1,1796 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * 中兴微 ZX279131 的以太网：包处理器（PP）、交换（SW）的四个 LAN 口
@@ -96,6 +96,8 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 + *   - DMA 区在内核里是 no-map 的 reserved-memory，按 Normal-NC 映射
 + *     （ioremap_wc）：CPU 写不经 D-cache，U-Boot 里写回缓存行的几处（空闲表、
 + *     帧、描述符）在这里由敲门铃的 writel() 自带的屏障保证先后；
++ *   - DMA 区多出 [0x80a80000, 0x80b10000)，放 RX 队列的环 B 与挪出队列表的两
++ *     个 TX 环（见 ZX_DMA_BASE 前）；
 + *   - 轮询有上限的地方用按时间的上限（readl_poll_timeout），能睡的地方睡；
 + *   - 向 BMU 要不到缓冲或没有 carrier 时丢这一帧、计 tx_dropped（U-Boot 把
 + *     错误交给网络层）；
@@ -260,20 +262,30 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +#define ZX_PON_WORK_MODE	0x18
 +
 +/*
-+ * DMA 区：原厂 U-Boot 的布局（docs/09 §2.1），整段 0xa80000 字节，由
-+ * memory-region 给出。缓冲池 2048 × 2 KiB，帧从缓冲 +0x10 起；jumbo 池只给基
-+ * 址；两张 16 位大端空闲表；8 个 RX 队列环各 4096 × 16 B；两个 TX 环在 RX 队
-+ * 列 1 的环里（docs/09 §2.6，帧只进队列 0 时不冲突，这一版不收包）。
++ * DMA 区：整段 0xb10000 字节，由 memory-region 给出。缓冲池、jumbo 池、空闲表
++ * 与 RX 队列表照原厂 U-Boot 的布局（docs/09 §2.1）：缓冲池 2048 × 2 KiB，帧从
++ * 缓冲 +0x10 起；jumbo 池只给基址；两张 16 位大端空闲表；RX 队列表从
++ * +0xa00000 起，8 个队列的环 A 各 4096 × 16 B。与 U-Boot 不同的两处：
++ *   - 队列表后半 [+0xa80000, +0xb00000) 是 8 个队列的环 B：原厂内核
++ *     pp_queue_init 把队列 q 的第二个环记在表基址 +0x80000 + q·0x10000，
++ *     pp_net_poll 按 DMA+0x100+4q 的高 16 位收它（亲验反汇编）。原厂只把表
++ *     基址写进 PP+0xf0，环 B 是硬件按固定偏移找的（推断）。U-Boot 只收环
++ *     A、DMA 区止于 +0xa80000，环 B 落在区外；
++ *   - 两个 TX 环挪到环 B 之后 [+0xb00000, +0xb10000)，各占 0x8000。U-Boot 把
++ *     它们放在队列 1 的环 A 里（docs/09 §2.6），分进队列 1 的帧会踩坏发送
++ *     环；原厂内核同样把 TX 环放在队列表之外（表基址 +0x200000、
++ *     +0x220000，pp_dma_init，亲验反汇编）。DMA+0x50/+0x60 只是基址，环的格
++ *     式与深度不变。
 + */
 +#define ZX_DMA_BASE		0x80000000
-+#define ZX_DMA_SIZE		0x00a80000
++#define ZX_DMA_SIZE		0x00b10000
 +#define ZX_POOL_OFF		0x00000000
 +#define ZX_JPOOL_OFF		0x00400000
 +#define ZX_FREELIST_OFF		0x00800000
 +#define ZX_JFREELIST_OFF	0x00808000
 +#define ZX_RXQ_OFF		0x00a00000
-+#define ZX_TX_UP_RING_OFF	0x00a10000
-+#define ZX_TX_RING_OFF		0x00a18000
++#define ZX_TX_UP_RING_OFF	0x00b00000
++#define ZX_TX_RING_OFF		0x00b08000
 +#define ZX_BUFS			2048
 +#define ZX_JBUFS		512
 +#define ZX_BUF_SHIFT		11
@@ -1687,10 +1699,11 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +}
 +
 +/*
-+ * DMA 区：memory-region 指的 no-map 保留区，只认原厂布局的那一段 [0x80000000,
-+ * 0x80a80000)，同 U-Boot。各基址都经寄存器交给 PP、描述符里只有缓冲号，换
-+ * 一段在原理上可行，但没上过真机。PP 直接用物理地址（这颗 SoC 没有
-+ * IOMMU，DT 也没有 dma-ranges）。
++ * DMA 区：memory-region 指的 no-map 保留区，只认 [0x80000000, 0x80b10000)（布局
++ * 见 ZX_DMA_BASE 前）：起点同原厂 U-Boot，多出的一段放 RX 队列的环 B 与两
++ * 个 TX 环。各基址都经寄存器交给 PP、描述符里只有缓冲号，换起点在原理
++ * 上可行，但没上过真机。PP 直接用物理地址（这颗 SoC 没有 IOMMU，DT 也没
++ * 有 dma-ranges）。
 + */
 +static int zx_map_dma(struct zx279131_eth *priv)
 +{
@@ -1703,7 +1716,7 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +		return dev_err_probe(dev, ret, "memory-region 没指到保留区\n");
 +	if (res.start != ZX_DMA_BASE || resource_size(&res) != ZX_DMA_SIZE)
 +		return dev_err_probe(dev, -EINVAL,
-+				     "DMA 区 %pR 不是原厂布局 [0x%08x, 0x%08x)\n",
++				     "DMA 区 %pR 不是驱动的布局 [0x%08x, 0x%08x)\n",
 +				     &res, ZX_DMA_BASE,
 +				     ZX_DMA_BASE + ZX_DMA_SIZE);
 +	priv->dma_base = res.start;
