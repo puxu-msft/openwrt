@@ -1,6 +1,6 @@
 #!/bin/sh /etc/rc.common
 # F7610M 开发镜像的定时重启：这次从开发一级起来（设备树 /chosen 的 homeiot,boot-source 以 [net]、[usb-dev] 或 [chain] 结尾，自研 U-Boot 的 boot.scr 写进来）时，开机满 600 s 照常 reboot，让设备回到启动顺序重新取件，不长时间停在一份开发镜像上；交付版 [usb]、板载 flash osgi1 与读不到来源时不武装。
-# 内核命令行 homeiot.devreboot=<秒> 改到点时刻（从开机算），homeiot.devreboot=off 不武装；/etc/init.d/f7610m-devreboot stop 当场撤销，start 重新武装。武装、撤销、到点各往 /dev/kmsg 写一行（经 netconsole 也看得到）。
+# 内核命令行 homeiot.devreboot=<秒> 改到点时刻（从开机算），homeiot.devreboot=off 不武装；/etc/init.d/f7610m-devreboot stop 当场撤销，start 重新武装。开机时（rc.common 的 boot 动作）已过到点就照常当场 reboot；手动 start、restart 时已过到点，改为从现在起再等缺省的 600 s，免得一 start 就重启。武装、撤销、到点各往 /dev/kmsg 写一行（经 netconsole 也看得到）。
 # 计时进程是 procd 托管的实例（fire 动作）：/init 里后台起的 sleep; reboot -f 在进 OpenWrt 之后 5–8 s 就没了，交给 procd 才留得住；START=11 紧跟 boot，后面的脚本卡住也照样到点。start 只向 procd 登记就返回，不挡后面的 S99f7610m-bootok。
 # 测试用的环境变量：F7610M_DEVREBOOT_DT_SRC（来源文件）、F7610M_DEVREBOOT_CMDLINE（命令行文件）、F7610M_DEVREBOOT_UPTIME（uptime 文件）、F7610M_DEVREBOOT_KMSG（日志文件）。reboot 不受 PATH 替换：busybox ash 先用自带的 applet，测试要把 reboot 定义成 shell 函数才替得掉。
 
@@ -24,7 +24,7 @@ _uptime() {
 start_service() {
 	local src_file="${F7610M_DEVREBOOT_DT_SRC:-/proc/device-tree/chosen/homeiot,boot-source}"
 	local cmdline_file="${F7610M_DEVREBOOT_CMDLINE:-/proc/cmdline}"
-	local src arg deadline left
+	local src arg deadline left now late
 
 	src="$(tr -d '\000' <"$src_file" 2>/dev/null)"
 	case "$src" in
@@ -78,13 +78,22 @@ start_service() {
 		;;
 	esac
 
+	now=$(_uptime)
+	left=$((deadline - now))
+	late=""
+	# $action 是 rc.common 的动作名：开机是 boot，其余（start、restart、reload）是手动
+	if [ "$left" -le 0 ] && [ "$action" != boot ]; then
+		late="手动 $action 时开机 ${deadline} s 的到点已过，改为现在起 ${DEVREBOOT_DEFAULT} s；"
+		deadline=$((now + DEVREBOOT_DEFAULT))
+		left=$DEVREBOOT_DEFAULT
+	fi
+	[ "$left" -lt 0 ] && left=0
+
 	procd_open_instance
 	procd_set_param command "$initscript" fire "$deadline"
 	procd_close_instance
 
-	left=$((deadline - $(_uptime)))
-	[ "$left" -lt 0 ] && left=0
-	_kmsg "武装：开机 ${deadline} s 时 reboot（还剩 ${left} s，来源 '$src'）；/etc/init.d/f7610m-devreboot stop 撤销"
+	_kmsg "武装：${late}开机 ${deadline} s 时 reboot（还剩 ${left} s，来源 '$src'）；/etc/init.d/f7610m-devreboot stop 撤销"
 }
 
 stop_service() {
