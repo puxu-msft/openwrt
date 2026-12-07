@@ -31,7 +31,7 @@ Signed-off-by: ZCode <noreply@localhost>
 +obj-$(CONFIG_ZTE_ZX279131_PP) += zx279131-pp.o
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279131-pp.c
-@@ -0,0 +1,548 @@
+@@ -0,0 +1,556 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * 中兴微 ZX279131 PP 数据面库。
@@ -87,9 +87,16 @@ Signed-off-by: ZCode <noreply@localhost>
 +#define ZX279131_PP_RED_DEFAULT_QUEUES	9
 +#define ZX279131_PP_RED_DEFAULT_CFG0	0x00800400
 +
-+/* 原厂 red_set_queue_cfg 的就绪轮询：200 次、无显式延时。 */
++/*
++ * 原厂 red_set_queue_cfg 的就绪轮询读 200 次、无显式延时；这里按时间设上
++ * 限，200 µs 内反复读、不睡。
++ */
 +#define ZX279131_PP_RED_POLL_US		200
-+/* 原厂 soft_release_rx_desc 等忙位：200 次、无显式延时；U-Boot 30 次。 */
++/*
++ * 原厂 soft_release_rx_desc 等忙位读 200 次、无显式延时（U-Boot 30 次）；这
++ * 里每读一次等 1 µs，至多 50 µs。
++ */
++#define ZX279131_PP_RX_RELEASE_DELAY_US	1
 +#define ZX279131_PP_RX_RELEASE_POLL_US	50
 +
 +static int zx279131_pp_check_dma32(dma_addr_t addr)
@@ -487,8 +494,8 @@ Signed-off-by: ZCode <noreply@localhost>
 + * marked << 3 | queue，再写 RED+0x64 = 1。原厂 pp_net_rx 把一批里
 + * word2 bit1 置着与没置的分开数、各释放一次，bit1 的语义未定；
 + * U-Boot 每收一个释放一次，count 为 1、ring 与 marked 为 0、队列号
-+ * 取描述符 word0 的 bit31:29。忙位在原厂的轮询次数内没清时返回
-+ * -ETIMEDOUT、不写。可在原子上下文里调用。
++ * 取描述符 word0 的 bit31:29。忙位 50 µs 内没清时返回 -ETIMEDOUT、不写
++ * （原厂读满 200 次时同样不写，返回 -EAGAIN）。可在原子上下文里调用。
 + */
 +int zx279131_pp_rx_release(void __iomem *pp, unsigned int queue,
 +			   unsigned int ring, u32 count, bool marked)
@@ -501,7 +508,8 @@ Signed-off-by: ZCode <noreply@localhost>
 +	    count > 0x3ff)
 +		return -EINVAL;
 +	ret = readl_poll_timeout_atomic(red + ZX279131_PP_RED_RX_RELEASE_CTRL,
-+					st, !(st & BIT(0)), 0,
++					st, !(st & BIT(0)),
++					ZX279131_PP_RX_RELEASE_DELAY_US,
 +					ZX279131_PP_RX_RELEASE_POLL_US);
 +	if (ret)
 +		return ret;
@@ -582,7 +590,7 @@ Signed-off-by: ZCode <noreply@localhost>
 +MODULE_LICENSE("GPL");
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279131-pp.h
-@@ -0,0 +1,305 @@
+@@ -0,0 +1,310 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * 中兴微 ZX279131 PP 数据面库：对外接口。
@@ -626,9 +634,14 @@ Signed-off-by: ZCode <noreply@localhost>
 + *   word6：原厂写 4。
 + *
 + * RX 描述符 16 字节（亲验字段，由硬件写、CPU 只解析）：
-+ *   word2：bits[17:2] BMU 缓冲索引，bits[31:18] 长度（14 位）。
++ *   word0：bits[31:29] 队列号（U-Boot 拿它还描述符）；其余是包分类标志，本
++ *          库只提供原值读取，不解释未证位。
++ *   word1：bit2 置着时原厂 pp_net_rx 不交协议栈（先交管理面钩子，再还缓
++ *          冲，.text+0x43a0）；bits[7:3] 原厂在 .text+0x4740 读出减 1 存进
++ *          skb，语义未定。
++ *   word2：bits[17:2] BMU 缓冲索引，bits[31:18] 长度（14 位），bit1 是还描述
++ *          符时分开数的标记（原厂 pp_net_rx，语义未定）。
 + *   word3：bit30 为 jumbo 标记。
-+ *   word0：包分类标志，本库只提供原值读取，不解释未证位。
 + */
 +
 +#ifndef __ZX279131_PP_H
@@ -755,8 +768,8 @@ Signed-off-by: ZCode <noreply@localhost>
 +/**
 + * struct zx279131_pp_rx_desc - PP 的 16 字节 RX 描述符
 + * @word0: 包分类标志，硬件写
-+ * @word1: 原厂未用
-+ * @word2: bits[17:2] BMU 缓冲索引，bits[31:18] 长度
++ * @word1: bit2 管理面帧，bits[7:3] 语义未定（见文件头）
++ * @word2: bits[17:2] BMU 缓冲索引，bits[31:18] 长度，bit1 还描述符时的标记
 + * @word3: bit30 为 jumbo 标记，其余位为标志
 + */
 +struct zx279131_pp_rx_desc {
