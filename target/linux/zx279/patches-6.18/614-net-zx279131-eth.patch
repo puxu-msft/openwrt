@@ -1,7 +1,7 @@
 From: xp <a.xp@live.com>
 Subject: [PATCH] net: ethernet: zte: add the ZX279131 Ethernet driver
 
-ZX279131 的以太网驱动：包处理器（PP）、交换（SW）的四个 LAN 口（SMAC0–3）与各口的 GEPHY，绑 zte,zx279131-netfabric 节点，注册 eth0。寄存器序列照自研 U-Boot 的 drivers/net/zx279131_eth.c 移植（那份照原厂 U-Boot 逐写移植、上过真机，F7610M 设备文档 docs/09 §0–§4、§8），每一处写入旁注原厂 U-Boot 的运行地址：第一次 open 时做 GEPHY 侧初始化（TOPCRM+0x4c 的 GEPHY 时钟位、LSP1CRPM+0x04、PON 第一段 +0xc0、各 PHY 的 IDO 配置）、halt、pon_init（PP 与交换整体复位、PP 时钟位、RED、DMA、CLA、BMU、RX 队列表、MAC 槽 0、SPA、PVID、BRG、SQMG、SIPC、PON_WORK_MODE），之后每次 open 清 GEPHY 的 BMCR.PDOWN、按 GEPHY 厂商寄存器 0x1a 逐口配 SMAC；没有链路的口照原厂内核（plat 的 switch_smac_init 不看链路配口 0–3）也走一遍逐口序列，配成原厂缺省的 100M 全双工、开发送位，交换复制给它的广播才出得去；链路起来时，配过的口照原厂内核的 phy_process 改速率与双工，双工没变只改控制字的速率位、不复位，双工变了才走整套序列；链路断开时口改回 100M 全双工、发送位开着；每次配口打一行，写明口号、新旧模式与走的路径（整套序列、只改速率、只置发送位），格式写在 zx_port_update() 前；从 U-Boot 交出前的停机状态与冷态都走这一个序列。
+ZX279131 的以太网驱动：包处理器（PP）、交换（SW）的四个 LAN 口（SMAC0–3）与各口的 GEPHY，绑 zte,zx279131-netfabric 节点，注册 eth0。寄存器序列照自研 U-Boot 的 drivers/net/zx279131_eth.c 移植（那份照原厂 U-Boot 逐写移植、上过真机，F7610M 设备文档 docs/09 §0–§4、§8），每一处写入旁注原厂 U-Boot 的运行地址：第一次 open 时做 GEPHY 侧初始化（TOPCRM+0x4c 的 GEPHY 时钟位、LSP1CRPM+0x04、PON 第一段 +0xc0、各 PHY 的 IDO 配置）、halt、pon_init（PP 与交换整体复位、PP 时钟位、RED、DMA、CLA、BMU、RX 队列表、MAC 槽 0、SPA、PVID、BRG、SQMG、SIPC、PON_WORK_MODE），之后每次 open 清 GEPHY 的 BMCR.PDOWN、按 GEPHY 厂商寄存器 0x1a 逐口配 SMAC；没有链路的口照原厂内核（plat 的 switch_smac_init 不看链路配口 0–3）也走一遍逐口序列，配成原厂缺省的 100M 全双工、开发送位，交换复制给它的广播才出得去；链路起来时，配过的口照原厂内核的 phy_process 改速率与双工，双工没变只改控制字的速率位、不复位，双工变了才走整套序列；链路断开时口改回 100M 全双工、发送位开着；每次配口记一行，写明口号、新旧模式与走的路径（整套序列、只改速率、只置发送位），四个口处理完、改过 carrier 之后再打（没有 carrier 时发包丢帧，先打的话只有一个口有链路时链路回来与重开的那行经不了 netconsole），格式写在 zx_port_update() 前；从 U-Boot 交出前的停机状态与冷态都走这一个序列。
 
 只发不收（里程碑 1，供内核 netconsole）：发包向 BMU 要缓冲、帧拷到缓冲 +0x10、写 32 B 描述符、敲 DMA+0x64 的门铃，不等完成，发完的缓冲由硬件还给 BMU；没有 carrier 时发包直接丢、计 tx_dropped。SMAC 只开发送位 bit1、不开收包位 bit0：只置 bit1 时口的就绪位照常置上、帧发得出去（F7610M 真机）；清 bit0 关住了收包（U-Boot 提示符下与本驱动里都在 F7610M 真机上验过）。链路每秒读一次各口 GEPHY 的厂商寄存器 0x1a，任一口有链路即报 carrier。
 
@@ -46,7 +46,7 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +obj-$(CONFIG_ZTE_ZX279131_ETH) += zx279131-eth.o
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279131-eth.c
-@@ -0,0 +1,1740 @@
+@@ -0,0 +1,1770 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * 中兴微 ZX279131 的以太网：包处理器（PP）、交换（SW）的四个 LAN 口
@@ -790,6 +790,14 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +	return names[min(mode >> 7, 5)];
 +}
 +
++/* 一次配口的记录：zx_port_update() 填，zx_ports_update() 改完 carrier 后打 */
++struct zx_port_event {
++	const char *path;	/* NULL 是这一轮没配这个口 */
++	u16 from, to, st;
++	int ret;
++	bool link;
++};
++
 +/*
 + * 逐口处理（0x8800c258）：读 GEPHY 0x1a 判链路，按读数配 SMAC。返回 1 这个口
 + * 有链路，0 没有链路，负值是 MDIO 读错误；逐口序列失败记进 port_mode，不
@@ -841,13 +849,16 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 + * 掉线再起来的口模式常常没变，链路掉了硬件会不会清发送位没核），其
 + * 余轮询不写 SMAC。
 + *
-+ * 每次配口打一行，主机按正则解析（verifyflow）：“mac <n> <up|down>: path
-+ * <full|speed|txon> mode <旧> -> <新> st 0x<0x1a 读数> ret <返回值>”。up、down 是这次
-+ * 读数有没有链路；full 是整套逐口序列，speed 是只改速率位，txon 是只置发
-+ * 送位；模式写成 unset、nolink、failed，或 10M-half、10M-full、100M-half、
-+ * 100M-full、1000M-full；ret 是逐口序列的返回值，不为 0 时新模式是 failed。
++ * 每次配口在 *ev 里记一行，由 zx_ports_update() 打，主机按正则解析
++ * （verifyflow）：“mac <n> <up|down>: path <full|speed|txon> mode <旧> -> <新>
++ * st 0x<0x1a 读数> ret <返回值>”。up、down 是这次读数有没有链路；full 是
++ * 整套逐口序列，speed 是只改速率位，txon 是只置发送位；模式写成 unset、
++ * nolink、failed，或 10M-half、10M-full、100M-half、100M-full、1000M-full；
++ * ret 是逐口序列的返回值，不为 0 时新模式是 failed。这一轮没配的口 *ev
++ * 不动。
 + */
-+static int zx_port_update(struct zx279131_eth *priv, int n, bool opening)
++static int zx_port_update(struct zx279131_eth *priv, int n, bool opening,
++			  struct zx_port_event *ev)
 +{
 +	void __iomem *smac = priv->sw + ZX_SW_SMAC(n);
 +	bool fresh = opening || !(priv->port_up & BIT(n));
@@ -888,20 +899,31 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +		}
 +		priv->port_mode[n] = ret ? ZX_PORT_FAILED : want; /* 0x8800c330 */
 +	}
-+	netdev_info(priv->ndev, "mac %d %s: path %s mode %s -> %s st 0x%04x ret %d\n",
-+		    n, link ? "up" : "down", path, zx_mode_name(mode),
-+		    zx_mode_name(priv->port_mode[n]), st, ret);
++	ev->path = path;
++	ev->from = mode;
++	ev->to = priv->port_mode[n];
++	ev->st = st;
++	ev->ret = ret;
++	ev->link = link;
 +	return link;
 +}
 +
-+/* 四个口各做一遍逐口处理，按结果报 carrier；调用者持 priv->lock */
++/*
++ * 四个口各做一遍逐口处理，按结果报 carrier；调用者持 priv->lock。
++ *
++ * 配口的行在改完 carrier 之后才打：没有 carrier 时 xmit 丢帧，netconsole 的
++ * 帧也一样。只有一个口有链路时，链路回来的 up 行、netifd 关了再开时的
++ * txon 行若在 netif_carrier_on() 之前打，就到不了主机，只进 dmesg 与
++ * ramoops。断链的 down 行这时已没有 carrier，照样只进 dmesg 与 ramoops。
++ */
 +static void zx_ports_update(struct zx279131_eth *priv, bool opening)
 +{
++	struct zx_port_event ev[ZX_PORTS] = {};
 +	u8 up = 0;
 +	int n, ret;
 +
 +	for (n = 0; n < ZX_PORTS; n++) {
-+		ret = zx_port_update(priv, n, opening);
++		ret = zx_port_update(priv, n, opening, &ev[n]);
 +		if (ret < 0)
 +			netdev_warn_once(priv->ndev, "mac %d：读 0x1a 失败 %d\n",
 +					 n, ret);
@@ -913,6 +935,14 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +		netif_carrier_on(priv->ndev);
 +	else if (!up && netif_carrier_ok(priv->ndev))
 +		netif_carrier_off(priv->ndev);
++	for (n = 0; n < ZX_PORTS; n++) {
++		if (!ev[n].path)
++			continue;
++		netdev_info(priv->ndev, "mac %d %s: path %s mode %s -> %s st 0x%04x ret %d\n",
++			    n, ev[n].link ? "up" : "down", ev[n].path,
++			    zx_mode_name(ev[n].from), zx_mode_name(ev[n].to),
++			    ev[n].st, ev[n].ret);
++	}
 +}
 +
 +/*
