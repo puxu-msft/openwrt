@@ -25,8 +25,9 @@
 		/*
 		 * earlycon 用中兴微 ZX 系列寄存器布局（主线 Linux 5.4 的 vendor_zte、ZX_UART011_*）的 zteuart（补丁 220/620）；原厂内核自己用 earlyprintk=pl011,0x10d0d000（vendor-dts:390），它的 pl011_printch 写的也是这种布局的偏移。
 		 * netconsole：内核日志经 eth0（四个 LAN 口，补丁 614）以 UDP 从设备 192.168.76.10:6665 发往主机 192.168.76.2:6666，目标 MAC 缺省为广播（这一版只发不收，设备学不到主机的 MAC）；地址是两边的静态配置，同自研 U-Boot 环境的 ipaddr、serverip。自研 U-Boot 的环境不设 bootargs，引导时不改写这一项（boot/fdt_support.c 的 fdt_chosen()），所以每条启动路径都带它。
+		 * zx279131_eth.heartbeat=10 是开发期的以太网驱动诊断心跳（补丁 614 的 zx_heartbeat()，每 10 s 往内核日志打一行发送计数与 PP 状态），用来定位发包停在哪一刻；交付前撤掉（设备 docs/TASKS.md 的 Step 3）。
 		 */
-		bootargs = "console=ttyAMA0,115200 earlycon=zteuart,mmio32,0x10d0d000 netconsole=@192.168.76.10/eth0,6666@192.168.76.2/";
+		bootargs = "console=ttyAMA0,115200 earlycon=zteuart,mmio32,0x10d0d000 netconsole=@192.168.76.10/eth0,6666@192.168.76.2/ zx279131_eth.heartbeat=10";
 		stdout-path = "serial0:115200n8";
 	};
 
@@ -47,7 +48,8 @@
 		ranges;
 
 		/*
-		 * 崩溃现场与起机记录（pstore/ramoops，1 MiB）：oops、panic 与锁死检测触发的 panic 写进前 512 KiB 的 4 条记录 [0x84400000, 0x84480000)，控制台输出写进其后 448 KiB [0x84480000, 0x844f0000)，用户态经 /dev/pmsg0 写的起机记录（L4 的判据，docs/05 §4；本内核不开 /dev/mem，记录走 pstore 的 pmsg）写进最后 64 KiB [0x844f0000, 0x84500000)（fs/pstore/ram.c 按 dmesg、console、pmsg 的次序排）；
+		 * 崩溃现场与起机记录（pstore/ramoops，1 MiB）：fs/pstore/ram.c 按 dmesg、console、pmsg 的次序排，三个尺寸不是 2 的幂时向下取整，dmesg 区是余下的部分、条数取余下大小除以 record-size 的整数部分、每条是余下大小除以条数（向下取偶），所以三个尺寸都取 2 的幂、余下正好整除，每段都落在 128 KiB 边界上：
+		 * oops、panic 与锁死检测触发的 panic 写进 5 条 128 KiB 的记录 [0x84400000, 0x844a0000)，控制台输出写进其后 256 KiB [0x844a0000, 0x844e0000)，用户态经 /dev/pmsg0 写的起机记录（L4 的判据，docs/05 §4；本内核不开 /dev/mem，记录走 pstore 的 pmsg）写进最后 128 KiB [0x844e0000, 0x84500000)；
 		 * 被看门狗复位回原厂系统后，在原厂 telnet 里经 devmem 只读读出（docs/04 §5）。
 		 * 选址 0x84400000 的依据（推理，未上机实测）：原厂这一侧，U-Boot 把内核解到 0x80080000（映像到 0x80cf2000，预检 iomem）、设备树放 0x83ffb000（/memreserve/ 0x3000），FIT 读进 0x88000000 再 bootm（原厂 U-Boot 的 bootcmd，build/vendor-kernel/u-boot.bin 里的字符串），这三处都不经过 [0x84400000, 0x84500000)；
 		 * 原厂内核的 memblock 从顶往下分、页分配器先给高地址，这一段在原厂开机后最晚被用到（与 F7615MV3 选 0x84400000 同一推理）。
@@ -57,8 +59,8 @@
 			compatible = "ramoops";
 			reg = <0x0 0x84400000 0x0 0x100000>;
 			record-size = <0x20000>;
-			console-size = <0x70000>;
-			pmsg-size = <0x10000>;
+			console-size = <0x40000>;
+			pmsg-size = <0x20000>;
 			ecc-size = <16>;
 		};
 
