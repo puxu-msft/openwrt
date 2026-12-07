@@ -31,7 +31,7 @@ Signed-off-by: ZCode <noreply@localhost>
 +obj-$(CONFIG_ZTE_ZX279131_PP) += zx279131-pp.o
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279131-pp.c
-@@ -0,0 +1,528 @@
+@@ -0,0 +1,548 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * 中兴微 ZX279131 PP 数据面库。
@@ -89,6 +89,8 @@ Signed-off-by: ZCode <noreply@localhost>
 +
 +/* 原厂 red_set_queue_cfg 的就绪轮询：200 次、无显式延时。 */
 +#define ZX279131_PP_RED_POLL_US		200
++/* 原厂 soft_release_rx_desc 等忙位：200 次、无显式延时；U-Boot 30 次。 */
++#define ZX279131_PP_RX_RELEASE_POLL_US	50
 +
 +static int zx279131_pp_check_dma32(dma_addr_t addr)
 +{
@@ -453,45 +455,63 @@ Signed-off-by: ZCode <noreply@localhost>
 +EXPORT_SYMBOL_GPL(zx279131_pp_tx_done_count);
 +
 +/**
-+ * zx279131_pp_rx_pending_count - 读 RX 待收计数
++ * zx279131_pp_rx_count - 读一个 RX 队列的待收数
 + * @pp: PP 寄存器窗口
++ * @queue: 队列号 0–7
 + *
-+ * SPL 的 RX 轮询读 DMA+0x11c 低 16 位（绝对地址 0x1801811c，PP 基址
-+ * 0x18000000）；本库按 DMA+0x11c 实现。0x18011c 的写法是少了一位，
-+ * 与 SPL 实测地址不符。
++ * 原样返回 DMA+0x100+4·queue：bit15:0 是环 A 的待收数，bit31:16 是环 B
++ * 的。原厂 pp_net_poll 从队列 7 到 0 逐个读，高 16 位按环 B、低 16 位
++ * 按环 A 收（亲验反汇编）；原厂 U-Boot 与 SPL 只用低 16 位。读没有
++ * 副作用（U-Boot 的收包每轮都读）。队列号越界返回 0。
 + */
-+u32 zx279131_pp_rx_pending_count(void __iomem *pp)
++u32 zx279131_pp_rx_count(void __iomem *pp, unsigned int queue)
 +{
-+	if (!pp)
++	if (!pp || queue >= ZX279131_PP_RX_QUEUES)
 +		return 0;
 +
 +	return readl(pp + ZX279131_PP_DMA_OFFSET +
-+		     ZX279131_PP_DMA_RX_COUNT) & 0xffff;
++		     ZX279131_PP_DMA_RX_COUNT(queue));
 +}
-+EXPORT_SYMBOL_GPL(zx279131_pp_rx_pending_count);
++EXPORT_SYMBOL_GPL(zx279131_pp_rx_count);
 +
 +/**
-+ * zx279131_pp_rx_release_doorbell - 敲 RX 释放门铃
++ * zx279131_pp_rx_release - 把收完的 RX 描述符还给 PP
 + * @pp: PP 寄存器窗口
-+ * @value: 写到 CLA+0x68 的释放参数
++ * @queue: 队列号 0–7
++ * @ring: 0 是环 A，1 是环 B
++ * @count: 这一批的描述符数，1–1023
++ * @marked: 这一批描述符 word2 的 bit1 是否置着
 + *
-+ * 原厂 soft_release_rx_desc 把四个入参打包后写到 CLA+0x68，再把 1
-+ * 写到 CLA+0x64 触发。四个入参的语义没有完全闭合，本函数只接收
-+ * 打包后的 value，避免把猜测写进 API。
++ * 照原厂 soft_release_rx_desc（plat .text+0x80c0，亲验反汇编）：等
++ * RED+0x64 的 bit0 清 0，写 RED+0x68 = ring << 14 | count << 4 |
++ * marked << 3 | queue，再写 RED+0x64 = 1。原厂 pp_net_rx 把一批里
++ * word2 bit1 置着与没置的分开数、各释放一次，bit1 的语义未定；
++ * U-Boot 每收一个释放一次，count 为 1、ring 与 marked 为 0、队列号
++ * 取描述符 word0 的 bit31:29。忙位在原厂的轮询次数内没清时返回
++ * -ETIMEDOUT、不写。可在原子上下文里调用。
 + */
-+int zx279131_pp_rx_release_doorbell(void __iomem *pp, u32 value)
++int zx279131_pp_rx_release(void __iomem *pp, unsigned int queue,
++			   unsigned int ring, u32 count, bool marked)
 +{
-+	if (!pp)
-+		return -EINVAL;
++	void __iomem *red = pp + ZX279131_PP_RED_OFFSET;
++	u32 st;
++	int ret;
 +
-+	writel(value, pp + ZX279131_PP_CLA_OFFSET +
-+	       ZX279131_PP_CLA_RX_RELEASE_VALUE);
-+	writel(1, pp + ZX279131_PP_CLA_OFFSET +
-+	       ZX279131_PP_CLA_RX_RELEASE_CTRL);
++	if (!pp || queue >= ZX279131_PP_RX_QUEUES || ring > 1 || !count ||
++	    count > 0x3ff)
++		return -EINVAL;
++	ret = readl_poll_timeout_atomic(red + ZX279131_PP_RED_RX_RELEASE_CTRL,
++					st, !(st & BIT(0)), 0,
++					ZX279131_PP_RX_RELEASE_POLL_US);
++	if (ret)
++		return ret;
++	writel(ring << 14 | count << 4 | (marked ? BIT(3) : 0) | queue,
++	       red + ZX279131_PP_RED_RX_RELEASE_VALUE);
++	writel(1, red + ZX279131_PP_RED_RX_RELEASE_CTRL);
 +
 +	return 0;
 +}
-+EXPORT_SYMBOL_GPL(zx279131_pp_rx_release_doorbell);
++EXPORT_SYMBOL_GPL(zx279131_pp_rx_release);
 +
 +/**
 + * zx279131_pp_tx_desc_set - 按原厂普通路径填一条 TX 描述符
@@ -562,7 +582,7 @@ Signed-off-by: ZCode <noreply@localhost>
 +MODULE_LICENSE("GPL");
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279131-pp.h
-@@ -0,0 +1,302 @@
+@@ -0,0 +1,305 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * 中兴微 ZX279131 PP 数据面库：对外接口。
@@ -656,13 +676,12 @@ Signed-off-by: ZCode <noreply@localhost>
 +#define ZX279131_PP_DMA_TX_DOORBELL1	0x0064
 +#define ZX279131_PP_DMA_TX_DONE0		0x0058
 +#define ZX279131_PP_DMA_TX_DONE1		0x0068
-+#define ZX279131_PP_DMA_RX_COUNT		0x011c
++/* 队列 q（0–7）待收数：bit15:0 环 A、bit31:16 环 B（原厂 pp_net_poll，亲验） */
++#define ZX279131_PP_DMA_RX_COUNT(q)	(0x0100 + 4 * (q))
 +
 +/* CLA 寄存器（相对 CLA 子块，亲验） */
 +#define ZX279131_PP_CLA_CFG0		0x0048
 +#define ZX279131_PP_CLA_CFG1		0x004c
-+#define ZX279131_PP_CLA_RX_RELEASE_CTRL	0x0064
-+#define ZX279131_PP_CLA_RX_RELEASE_VALUE	0x0068
 +
 +/* RED 寄存器（相对 RED 子块，亲验） */
 +#define ZX279131_PP_RED_CTRL		0x0004
@@ -673,6 +692,8 @@ Signed-off-by: ZCode <noreply@localhost>
 +#define ZX279131_PP_RED_QUEUE_CFG2	0x0024
 +#define ZX279131_PP_RED_QUEUE_CFG3	0x0028
 +#define ZX279131_PP_RED_SCHED		0x0060
++#define ZX279131_PP_RED_RX_RELEASE_CTRL	0x0064
++#define ZX279131_PP_RED_RX_RELEASE_VALUE	0x0068
 +
 +/* PP 顶层寄存器：RX 环基址（高置信推断，未真机验证） */
 +#define ZX279131_PP_RX_RING_BASE		0x00f0
@@ -682,6 +703,7 @@ Signed-off-by: ZCode <noreply@localhost>
 +#define ZX279131_PP_RX_DESC_SIZE		16
 +#define ZX279131_PP_TX_RING_ENTRIES		4096
 +#define ZX279131_PP_RX_RING_ENTRIES		4096
++#define ZX279131_PP_RX_QUEUES			8
 +
 +/* TX 描述符字段（亲验） */
 +#define ZX279131_PP_TX_DESC_WORD0_MAGIC		0x00008000
@@ -806,8 +828,9 @@ Signed-off-by: ZCode <noreply@localhost>
 + */
 +int zx279131_pp_tx_doorbell(void __iomem *pp, unsigned int queue, u32 count);
 +u32 zx279131_pp_tx_done_count(void __iomem *pp, unsigned int queue);
-+u32 zx279131_pp_rx_pending_count(void __iomem *pp);
-+int zx279131_pp_rx_release_doorbell(void __iomem *pp, u32 value);
++u32 zx279131_pp_rx_count(void __iomem *pp, unsigned int queue);
++int zx279131_pp_rx_release(void __iomem *pp, unsigned int queue,
++			   unsigned int ring, u32 count, bool marked);
 +
 +/*
 + * TX 描述符：按原厂普通路径填一条描述符。端口信息与队列号由调用者

@@ -3,9 +3,9 @@
  * 中兴 ZXHN F7610M（中国移动定制光猫，SoC 中兴微 ZX279131）。板级事实取自本机原厂设备树与运行期只读预检：
  * vendor-dts = 设备的 build/vendor-kernel/fdt-131G.dts；预检 = captures/20261129-kexec-preflight/run-20261129-001552/（iomem.txt、mtd.txt、cmdline.txt）；
  * dmesg = captures/20261127-bootrom-probe/dmesg.txt。
- * 由原厂系统里的交接模块装进内存后跳入（设备 docs/04），只开串口、SPI NAND（严格只读，见 &spifc）、两颗看门狗、MDIO 与四个 LAN 口的发包。
+ * 由原厂系统里的交接模块装进内存后跳入（设备 docs/04），只开串口、SPI NAND（严格只读，见 &spifc）、两颗看门狗、MDIO 与四个 LAN 口的收发。
  * 两颗看门狗交给驱动续喂（见 &wdt0/&wdt1），回原厂走 wdt0 的 restart handler。
- * 四个 LAN 口经 PP 与交换只发不收（见 &netfabric），供内核 netconsole 用；收包、PCIe 与 Wi-Fi、USB、PON 不在范围。
+ * 四个 LAN 口经 PP 与交换收发（见 &netfabric），供内核 netconsole 与协议栈用；PCIe 与 Wi-Fi、USB、PON 不在范围。
  */
 /dts-v1/;
 
@@ -24,8 +24,8 @@
 	chosen {
 		/*
 		 * earlycon 用中兴微 ZX 系列寄存器布局（主线 Linux 5.4 的 vendor_zte、ZX_UART011_*）的 zteuart（补丁 220/620）；原厂内核自己用 earlyprintk=pl011,0x10d0d000（vendor-dts:390），它的 pl011_printch 写的也是这种布局的偏移。
-		 * netconsole：内核日志经 eth0（四个 LAN 口，补丁 614）以 UDP 从设备 192.168.76.10:6665 发往主机 192.168.76.2:6666，目标 MAC 缺省为广播（这一版只发不收，设备学不到主机的 MAC）；地址是两边的静态配置，同自研 U-Boot 环境的 ipaddr、serverip。自研 U-Boot 的环境不设 bootargs，引导时不改写这一项（boot/fdt_support.c 的 fdt_chosen()），所以每条启动路径都带它。
-		 * zx279131_eth.heartbeat=10 是开发期的以太网驱动诊断心跳（补丁 614 的 zx_heartbeat()，每 10 s 往内核日志打四行：发送计数与 PP、SMAC0–3、交换的调试计数、各 GEPHY），用来定位发包停在哪一段；交付前撤掉（设备 docs/TASKS.md 的 Step 3）。
+		 * netconsole：内核日志经 eth0（四个 LAN 口，补丁 614）以 UDP 从设备 192.168.76.10:6665 发往主机 192.168.76.2:6666，目标 MAC 缺省为广播（netpoll 不做 ARP，主机接实验网的网卡不固定，不写死 MAC）；地址是两边的静态配置，同自研 U-Boot 环境的 ipaddr、serverip。自研 U-Boot 的环境不设 bootargs，引导时不改写这一项（boot/fdt_support.c 的 fdt_chosen()），所以每条启动路径都带它。
+		 * zx279131_eth.heartbeat=10 是开发期的以太网驱动诊断心跳（补丁 614 的 zx_heartbeat()，每 10 s 往内核日志打五行：发送计数与 PP、收包计数与 PP 中断与各 RX 队列、SMAC0–3、交换的调试计数、各 GEPHY），用来定位收发停在哪一段；交付前撤掉（设备 docs/TASKS.md 的 Step 3）。
 		 * 分块重配不常设在这里：要用时在命令行上加 zx279131_eth.reinit=<秒>:<smac|sw|pp>[,…]（补丁 614 的 zx_reinit_work()），如 zx279131_eth.reinit=60:smac,120:sw,180:pp 在开机第 60、120、180 s 依次只重配 SMAC 的逐口序列、交换整体、PP 与交换整体，每步打一行。网络、U 盘启动用设备目录 tools/boot-scr/boot_scr.py 的 publish 或 card 加 --append-bootargs '<参数>'：U-Boot 在 booti 之前把参数接在这里的 bootargs 后面，DTB 文件不动；内存加载通道用同一设备目录 tools/uboot-openwrt/run.py 的 --append-bootargs（一次给一个参数；它在 RAM 里把这里的值连同追加的参数整串 setenv bootargs，不存进环境）。不要手工 setenv 或 saveenv bootargs：booti 会拿环境变量 bootargs 整串替换这里的值，带追加参数的 boot.scr 见到它有值就不启动。
 		 */
 		bootargs = "console=ttyAMA0,115200 earlycon=zteuart,mmio32,0x10d0d000 netconsole=@192.168.76.10/eth0,6666@192.168.76.2/ zx279131_eth.heartbeat=10";
