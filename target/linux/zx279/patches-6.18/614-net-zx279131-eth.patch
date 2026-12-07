@@ -1,21 +1,21 @@
 From: xp <a.xp@live.com>
 Subject: [PATCH] net: ethernet: zte: add the ZX279131 Ethernet driver
 
-ZX279131 的以太网驱动：包处理器（PP）、交换（SW）的四个 LAN 口（SMAC0–3）与各口的 GEPHY，绑 zte,zx279131-netfabric 节点，注册 eth0。寄存器序列照自研 U-Boot 的 drivers/net/zx279131_eth.c 移植（那份照原厂 U-Boot 逐写移植、上过真机，F7610M 设备文档 docs/09 §0–§4、§8），每一处写入旁注原厂 U-Boot 的运行地址：第一次 open 时做 GEPHY 侧初始化（TOPCRM+0x4c 的 GEPHY 时钟位、LSP1CRPM+0x04、PON 第一段 +0xc0、各 PHY 的 IDO 配置）、halt、pon_init（PP 与交换整体复位、PP 时钟位、RED、DMA、CLA、BMU、RX 队列表、MAC 槽 0、SPA、PVID、BRG、SQMG、SIPC、PON_WORK_MODE），之后每次 open 清 GEPHY 的 BMCR.PDOWN、按 GEPHY 厂商寄存器 0x1a 逐口配 SMAC；没有链路的口照原厂内核（plat 的 switch_smac_init 不看链路配口 0–3）也走一遍逐口序列，配成原厂缺省的 100M 全双工、开收发两位，交换复制给它的广播才出得去；链路起来时，配过的口照原厂内核的 phy_process 改速率与双工，双工没变只改控制字的速率位、不复位，双工变了才走整套序列；链路断开时口改回 100M 全双工、收发两位开着；每次配口记一行，写明口号、新旧模式与走的路径（整套序列、只改速率、只置收发两位），四个口处理完、改过 carrier 之后再打（没有 carrier 时发包丢帧，先打的话只有一个口有链路时链路回来与重开的那行经不了 netconsole），格式写在 zx_port_update() 前；从 U-Boot 交出前的停机状态与冷态都走这一个序列。
+ZX279131 的以太网驱动：包处理器（PP）、交换（SW）的四个 LAN 口（SMAC0–3）与各口的 GEPHY，绑 zte,zx279131-netfabric 节点，注册 eth0。寄存器序列照自研 U-Boot 的 drivers/net/zx279131_eth.c 移植（那份照原厂 U-Boot 逐写移植、上过真机，F7610M 设备文档 docs/09 §0–§4、§8），每一处写入旁注原厂 U-Boot 的运行地址：第一次 open 时做 GEPHY 侧初始化（TOPCRM+0x4c 的 GEPHY 时钟位、LSP1CRPM+0x04、PON 第一段 +0xc0、各 PHY 的 IDO 配置）、halt、pon_init（PP 与交换整体复位、PP 时钟位、RED、DMA、CLA、BMU、RX 队列表、MAC 槽 0、SPA、PVID、BRG、SQMG、SIPC、PON_WORK_MODE；SQMG 缺省照原厂内核运行期的终态，见下），之后每次 open 清 GEPHY 的 BMCR.PDOWN、按 GEPHY 厂商寄存器 0x1a 逐口配 SMAC；没有链路的口照原厂内核（plat 的 switch_smac_init 不看链路配口 0–3）也走一遍逐口序列，配成原厂缺省的 100M 全双工、开收发两位，交换复制给它的广播才出得去；链路起来时，配过的口照原厂内核的 phy_process 改速率与双工，双工没变只改控制字的速率位、不复位，双工变了才走整套序列；链路断开时口改回 100M 全双工、收发两位开着；每次配口记一行，写明口号、新旧模式与走的路径（整套序列、只改速率、只置收发两位），四个口处理完、改过 carrier 之后再打（没有 carrier 时发包丢帧，先打的话只有一个口有链路时链路回来与重开的那行经不了 netconsole），格式写在 zx_port_update() 前；从 U-Boot 交出前的停机状态与冷态都走这一个序列。
 
 收发都做（里程碑 2，供内核 netconsole 与协议栈）：发包向 BMU 要缓冲、帧拷到缓冲 +0x10、写 32 B 描述符、敲 DMA+0x64 的门铃，不等完成，发完的缓冲由硬件还给 BMU；没有 carrier 时发包直接丢、计 tx_dropped。收包照原厂内核的中断加 NAPI（plat 的 zx_pp_int、pp_net_poll、pp_net_rx，亲验反汇编），描述符字段与缓冲地址同 U-Boot 的 recv：PP 中断（SPI 39，PP+0x100 状态与 +0x104 屏蔽的 bit1:0）来了先屏蔽、调度 NAPI；NAPI 从队列 7 到 0 读 DMA+0x100+4q 的待收数，先收环 B 再收环 A，帧从缓冲 +0x10 拷进新 skb 交协议栈，逐个经 RED+0x64/+0x68 还描述符、经 BMU+0x10 还缓冲，收完放开中断、再读一遍待收数；DMA 另照原厂写 +0x28、+0x2c、+0x30、+0x34 四个与中断相关的字（语义是推断）。模块参数 rx_poll=<毫秒> 不用中断、按定时器调度 NAPI（诊断）。SMAC 开收发两位 bit1:0（U-Boot 与原厂内核同），halt 与 stop 只清收包位 bit0（清 bit0 关得住收包，U-Boot 提示符下与本驱动里都在 F7610M 真机上验过）。链路每秒读一次各口 GEPHY 的厂商寄存器 0x1a，任一口有链路即报 carrier。
 
-与 U-Boot 不同的地方（代码旁各自注明）：收包用中断加 NAPI、也收环 B，还描述符时带环号与 word2 bit1 的标记、队列号取所在队列，还缓冲时带 jumbo 位、信用最多读 2000 次，word1 bit2 置着的帧不交协议栈，DMA 另写中断的四个字（这几处照原厂内核）；没有链路的口也配口、开收发两位，链路起来时双工没变只改速率位，单口复位置回后多等 100 µs，1000M 按全双工配、10M 开口后 500 µs 再开一次（这几处照原厂内核）；0x1a 的速率码 3 原厂算有链路、只是不配，这里当没有链路处理；链路断开时不关收发两位、改回 100M 全双工，与原厂内核也不同，是绕行（原厂在链路断开时清收发两位；照做时拔了线的口只入不出，几个这样的口加上别的积压就到 SQMG 的全局上限；原厂多半靠这里没搬过来的 SQMG 配置兜底，那一处判清之后再定）；DMA 区在内核里是 no-map 的 reserved-memory，按 Normal-NC 映射，U-Boot 写回缓存行的几处由敲门铃的 writel() 自带的 dma_wmb() 保证先后；按次数的轮询上限改成按时间的上限（RED 就绪 200 µs、SQMG 就绪 1 ms、口就绪 1 s；口就绪等不到时不放行、报错，口记为失败、有没有链路照读数报，只在 open 时或 0x1a 的链路与模式变了时再试），能睡的地方睡；BMU 要不到缓冲时丢帧计 tx_dropped，发包路径不打日志（日志经 netconsole 又回到发包路径）；链路轮询不存取页寄存器 0x1e（open 时置 0 一次），有链路且没变化的口只读一遍 0x1a、不写 SMAC，open 时与上一轮没有链路的口照 U-Boot 读两遍、模式没变也重置收发两位。DMA 区只认 [0x80000000, 0x80b10000)：缓冲池、空闲表与 RX 队列表照 U-Boot，多出的一段放 RX 队列的环 B（原厂内核 pp_queue_init 记的第二个环，U-Boot 不收、DMA 区不含）与挪出队列表的两个 TX 环（U-Boot 把它们放在队列 1 的环里，分进队列 1 的帧会踩坏发送环）。与原厂内核仍不同、待对照的十二处（SMAC 的 +0xe0、+0xd00、+0xd30，口模式字的 bit25:23，SQMG 的 selector 0 与 +0x6c、+0x34、+0x38，BRG 表，SW+0x04，SW+0x283f0 整字清 0，GEPHY IDO 的温度补偿定时器，速率码 3 算不算有链路，收包时队列 2 的 FFE、word0 的标志位与环 B 交 PON 侧的 netdev，一批一起还描述符与 DMA+0x108 的收完条件，DMA 的 +0x04、+0x20、+0x24、+0x3c，PP+0x2d8）列在文件头。
+与 U-Boot 不同的地方（代码旁各自注明）：收包用中断加 NAPI、也收环 B，还描述符时带环号与 word2 bit1 的标记、队列号取所在队列，还缓冲时带 jumbo 位、信用最多读 2000 次，word1 bit2 置着的帧不交协议栈，DMA 另写中断的四个字（这几处照原厂内核）；没有链路的口也配口、开收发两位，链路起来时双工没变只改速率位，单口复位置回后多等 100 µs，1000M 按全双工配、10M 开口后 500 µs 再开一次（这几处照原厂内核）；0x1a 的速率码 3 原厂算有链路、只是不配，这里当没有链路处理；链路断开时不关收发两位、改回 100M 全双工，与原厂内核也不同，是绕行（原厂在链路断开时清收发两位；照做时拔了线的口只入不出，几个这样的口加上别的积压就到 SQMG 的全局上限；原厂多半靠 SQMG 的配置兜底，SQMG 照原厂配上之后上机判清再定）；交换的 SQMG 缺省照原厂内核运行期的终态配（原厂 zx_pon_probe 另写的 SQMG+0x80 除外）：plat 模块的 switch_sqmg_init（80 组 incfg 与 ocfg、out_all_max、outside_en、multi_out_en）之上再照 tm.ko 的 tm_switch_sqmg_initial（全局各项按字段读改写、逐组的 self_space 与 share_space 两张表、+0x78），模块参数 sqmg=plat|uboot 退回只照 plat 或只照 U-Boot（U-Boot 只配 80 组 incfg 与两个上限），取值不认识时 probe 失败并列出可选值，每次配完打一行各全局字写前、写后的读数；DMA 区在内核里是 no-map 的 reserved-memory，按 Normal-NC 映射，U-Boot 写回缓存行的几处由敲门铃的 writel() 自带的 dma_wmb() 保证先后；按次数的轮询上限改成按时间的上限（RED 就绪 200 µs、SQMG 就绪 1 ms、口就绪 1 s；口就绪等不到时不放行、报错，口记为失败、有没有链路照读数报，只在 open 时或 0x1a 的链路与模式变了时再试），能睡的地方睡；BMU 要不到缓冲时丢帧计 tx_dropped，发包路径不打日志（日志经 netconsole 又回到发包路径）；链路轮询不存取页寄存器 0x1e（open 时置 0 一次），有链路且没变化的口只读一遍 0x1a、不写 SMAC，open 时与上一轮没有链路的口照 U-Boot 读两遍、模式没变也重置收发两位。DMA 区只认 [0x80000000, 0x80b10000)：缓冲池、空闲表与 RX 队列表照 U-Boot，多出的一段放 RX 队列的环 B（原厂内核 pp_queue_init 记的第二个环，U-Boot 不收、DMA 区不含）与挪出队列表的两个 TX 环（U-Boot 把它们放在队列 1 的环里，分进队列 1 的帧会踩坏发送环）。与原厂内核仍不同、待对照的十三处（SMAC 的 +0xe0、+0xd00、+0xd30，口模式字的 bit25:23，BRG 表，SW+0x04，SW+0x283f0 整字清 0，GEPHY IDO 的温度补偿定时器，速率码 3 算不算有链路，收包时队列 2 的 FFE、word0 的标志位与环 B 交 PON 侧的 netdev，一批一起还描述符与 DMA+0x108 的收完条件，DMA 的 +0x04、+0x20、+0x24、+0x3c，PP+0x2d8，原厂 zx_pon_probe 另写的 SQMG+0x80、SW+0x0c 与 PON+0x128，原厂运行期由 tm.ko 在 plat 之后重写交换各块、只与 plat 比过的几条要再对 tm.ko，它末尾另写的 SW+0x38034 这里不写）列在文件头，原来的第 3 条（SQMG）已照原厂补上。
 
-复用库：PP 库（613）的 RED 队列写、BMU 使能、TX 环基址、RX 队列表、门铃与发送完成计数、RX 待收数与还描述符；交换库（611）的 SPA、SIPC、SQMG RAM 写，写序与 U-Boot 逐笔相同。库里与 U-Boot 写序列不同的初始化函数（pp_dma_init、pp_cla_init、pp_red_init、pp_bmu_init、sw_brg_init、sw_set_svid 等）不用。不用 phylib：四个 PHY 由一个 netdev 共用，经 MDIO 总线直接读写，不 attach（genphy 的 config 会软复位 BMCR，冲掉 IDO 配置）。
+复用库：PP 库（613）的 RED 队列写、BMU 使能、TX 环基址、RX 队列表、门铃与发送完成计数、RX 待收数与还描述符；交换库（611）的 SPA、SIPC、SQMG RAM 读写，写序与 U-Boot、原厂 plat 逐笔相同（原厂 tm.ko 的出口写只写命令字与 data0，效果相同）。库里与 U-Boot 写序列不同的初始化函数（pp_dma_init、pp_cla_init、pp_red_init、pp_bmu_init、sw_brg_init、sw_set_svid 等）不用。不用 phylib：四个 PHY 由一个 netdev 共用，经 MDIO 总线直接读写，不 attach（genphy 的 config 会软复位 BMCR，冲掉 IDO 配置）。
 
 MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境变量 ethaddr 写进来），没有时用随机地址并告警。解绑时照 U-Boot 交给 OS 前的停机关掉 PP 的 DMA；关机与重启不停机，最后几行日志还要经 netconsole 发出去。
 
-诊断（开发镜像用，缺省都关）：模块参数 heartbeat=<秒> 每 N 秒打五行：hb（netif_running、carrier、发送计数与丢帧细分、TX 环写指针、门铃数、DMA+0x68 的累计，PP 配好之后再加 BMU 状态字）、hb rx（收包与丢帧计数、中断与 NAPI 次数、各类丢弃、本地的还缓冲信用，PP 配好之后再加 PP 中断状态与屏蔽、八个队列的待收数、各队列各环收过的描述符数）、hb smac（SMAC0–3 的控制字、+0x24 debug 字、+0x70 流控字、发送总帧、发送正确帧、接收总帧）、hb sw（交换的包缓存余量，SPA、BRG、SQMG 的调试计数与 10 个口的转发、入队出队计数；逐口的入队、出队各 16 位，数值与转发计数一样按 8 位回绕）、hb phy（各 GEPHY 的 BMCR、BMSR、0x1a，有链路的口再加 EEE 通告与 PCS 的 LPI 状态）；寄存器与 PHY 在驱动锁下读进快照、锁外再打。DMA+0x68 读即清，只在发包路径的发送队列锁下读、累加；BMU+0xdc 只在还缓冲时读。模块参数 reinit=<秒>:<smac|sw|pp>[,…] 在开机第几秒依次只重配一块（SMAC 的逐口序列、交换整体复位加配置、PP 与交换整体），每步打一行，用来定位发包停在哪一段；每步前后停、开收包，三块都先把四个口的已配模式作废，中途失败时由链路轮询重开。open 与 stop 各打一行。各字段与各块的原厂出处、证据等级写在 zx_heartbeat() 与 zx_reinit_work() 前的注释里。
+诊断（开发镜像用，缺省都关）：模块参数 heartbeat=<秒> 每 N 秒打五行：hb（netif_running、carrier、发送计数与丢帧细分、TX 环写指针、门铃数、DMA+0x68 的累计，PP 配好之后再加 BMU 状态字）、hb rx（收包与丢帧计数、中断与 NAPI 次数、各类丢弃、本地的还缓冲信用，PP 配好之后再加 PP 中断状态与屏蔽、八个队列的待收数、各队列各环收过的描述符数）、hb smac（SMAC0–3 的控制字、+0x24 debug 字、+0x70 流控字、发送总帧、发送正确帧、接收总帧）、hb sw（交换的包缓存余量，SPA、BRG、SQMG 的调试计数与 10 个口的转发、入队出队计数；逐口的入队、出队各 16 位，数值与转发计数一样按 8 位回绕；行尾再加 SQMG 的已用缓冲数、四个统计（入队被拒、入队成功、背压下被拒、描述符满丢，名字取自原厂 tm.ko 的打印串）与 SQMG RAM 10 个口各自的出口、入口占用）、hb phy（各 GEPHY 的 BMCR、BMSR、0x1a，有链路的口再加 EEE 通告与 PCS 的 LPI 状态）；寄存器与 PHY 在驱动锁下读进快照、锁外再打。DMA+0x68 读即清，只在发包路径的发送队列锁下读、累加；BMU+0xdc 只在还缓冲时读。模块参数 reinit=<秒>:<smac|sw|pp>[,…] 在开机第几秒依次只重配一块（SMAC 的逐口序列、交换整体复位加配置、PP 与交换整体），每步打一行，用来定位发包停在哪一段；每步前后停、开收包，三块都先把四个口的已配模式作废，中途失败时由链路轮询重开。open 与 stop 各打一行。各字段与各块的原厂出处、证据等级写在 zx_heartbeat() 与 zx_reinit_work() 前的注释里。
 
 已知边界（文件头写明）：netconsole 强制打开 eth0 后最多等 4 s carrier，超时则开机回放按没有 carrier 丢掉；不经自研 U-Boot 的 booti 进内核（如 kexec）时，段落落进 DMA 区会让 no-map 保留失败，probe 随之失败、没有 eth0（安全失败）；发送没有在途上限（DMA+0x68 已在真机上量清是读即清的取走数，照它再加）；收包拷贝、逐个还描述符，收发共用 2048 个缓冲，NAPI 停着时收进来的帧占着缓冲、占光后发包要不到缓冲；四个口都开收包位，交换在 LAN 口之间做二层转发，两个口接到两张网时会把它们桥在一起；交换把每帧广播复制进四个 LAN 口的出口队列，口的发送位开着才出得去；只配有链路的口时，除口 1 的队列（心跳 q 的 p1）外有三个队列各积到约 106 帧，入队与出队之差到 509 时所有口一齐停发，每次开机主机只收到内核的前 171 帧（F7610M 真机，逐口计数；q 的 p 与口的对应除 p1 外未定）；现在四个口都开发送位，停发不再出现（0174 上 F7610M 真机：主机收到 392 行内核日志，SQMG 入队与出队之差一直是 212、有界）；链路断开时不关发送位是绕行（见上）。
 
-层：芯片层（ZX279131）。验证：checkpatch --strict、主机侧单对象编译（W=1）、整机构建与 QEMU 引导模拟。上过 F7610M 真机的（到 0173 为止，那时只配有链路的口，开机后第 171 帧之后发包停住，见已知边界）：只发、链路、开机回放、netconsole、收包位关住、open/stop 两行、四行心跳、链路轮询读两遍与重置发送位、发包路径累加 DMA+0x68；0174 第五轮上过的：没有链路的口配口开发送位（停发不再出现、SQMG 积压有界）、心跳的 p8 与 p9、链路抖动后口 1 恢复发包（那一版断链只留着发送位、不改模式）；分块重配、链路起来时只改速率位、口就绪失败的重试、速率码 3 与 1000M、10M 的处理、单口复位后的 100 µs、配口日志、断链改回 100M 全双工、失败的口只在 open 与链路变化时重试只验到 checkpatch 与编译；收包（PP 中断、NAPI、环 B、还描述符与缓冲、hb rx）、DMA 中断的四个字、四个口开收发两位只验到 checkpatch 与编译：整机构建通过，QEMU 引导模拟用 virt 自己的设备树、没有 netfabric 节点，驱动不 probe。
+层：芯片层（ZX279131）。验证：checkpatch --strict、主机侧单对象编译（W=1）、整机构建与 QEMU 引导模拟。上过 F7610M 真机的（到 0173 为止，那时只配有链路的口，开机后第 171 帧之后发包停住，见已知边界）：只发、链路、开机回放、netconsole、收包位关住、open/stop 两行、四行心跳、链路轮询读两遍与重置发送位、发包路径累加 DMA+0x68；0174 第五轮上过的：没有链路的口配口开发送位（停发不再出现、SQMG 积压有界）、心跳的 p8 与 p9、链路抖动后口 1 恢复发包（那一版断链只留着发送位、不改模式）；分块重配、链路起来时只改速率位、口就绪失败的重试、速率码 3 与 1000M、10M 的处理、单口复位后的 100 µs、配口日志、断链改回 100M 全双工、失败的口只在 open 与链路变化时重试只验到 checkpatch 与编译；收包（PP 中断、NAPI、环 B、还描述符与缓冲、hb rx）、DMA 中断的四个字、四个口开收发两位、SQMG 照原厂配（sqmg 三种取值）与 hb sw 行尾的 SQMG 读数只验到 checkpatch 与编译：整机构建通过，QEMU 引导模拟用 virt 自己的设备树、没有 netfabric 节点，驱动不 probe。
 
 ---
 --- a/drivers/net/ethernet/zte/Kconfig
@@ -46,7 +46,7 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +obj-$(CONFIG_ZTE_ZX279131_ETH) += zx279131-eth.o
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279131-eth.c
-@@ -0,0 +1,2217 @@
+@@ -0,0 +1,2508 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * 中兴微 ZX279131 的以太网：包处理器（PP）、交换（SW）的四个 LAN 口
@@ -103,16 +103,19 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 + *   - 轮询有上限的地方用按时间的上限（readl_poll_timeout），能睡的地方睡；
 + *   - 向 BMU 要不到缓冲或没有 carrier 时丢这一帧、计 tx_dropped（U-Boot 把
 + *     错误交给网络层）；
-+ *   - 链路轮询的 MDIO 操作减到最少，见 zx_port_update()。
++ *   - 链路轮询的 MDIO 操作减到最少，见 zx_port_update()；
++ *   - 交换的 SQMG 缺省照原厂内核运行期的终态配（SQMG+0x80 除外，见下面第
++ *     13 条；U-Boot 只配 80 组 incfg 与两个上限），模块参数 sqmg=plat|uboot
++ *     退回只照原厂 plat 模块或只照 U-Boot，见 zx_sqmg_init()。
 + *
 + * 与原厂内核仍不同、待对照的地方（plat-zxylzb_9131.ko，亲验反汇编；链路断
-+ * 开时关不关收发两位等第 3 条判清再定，见 zx_port_update()）：
++ * 开时关不关收发两位等 SQMG 照原厂配上之后上机判清再定，见
++ * zx_port_update()）：
 + *   1. SMAC 的 +0xe0 = 0x11200、+0xd00 |= 2、+0xd30 |= 0x20（smac_init 写，U-Boot 与这里
 + *      都不写）；
 + *   2. 口模式字 SW+0x60+4n 的 bit25:23：原厂内核写 010，U-Boot 写 001，这里照
 + *      U-Boot；
-+ *   3. SQMG：原厂内核另以 selector 0（出错串叫 “outram”）给 80 组写 0x80，再
-+ *      写 +0x6c = 0x800、+0x34 = 1、+0x38 = 1；
++ *   3. SQMG：已照原厂补上（0182），见 zx_sqmg_init()；
 + *   4. BRG：原厂内核的表与 U-Boot 不同（+0x340、+0x344、+0x380、+0x188、+0x304 的
 + *      值，+0x050，口 8、9 的隔离位），这里照 U-Boot；
 + *   5. SW+0x04：原厂内核写 0xfffeffff，这里不写；
@@ -139,7 +142,20 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 + *  11. DMA：原厂 pp_dma_init 写 +0x04 = 0x7f、+0x20 = +0x24 = 0x40、+0x3c = 0x01000100，
 + *      这里照 U-Boot（见 zx_dma_init()）；
 + *  12. PP+0x2d8：原厂 tm_pp_init 写 0x7d220000（.text+0x13d4），U-Boot 与这里都
-+ *      不写，语义不明。
++ *      不写，语义不明；
++ *  13. 原厂 zx_pon_probe 在 PP 与交换复位之后另写 SQMG+0x80 = 4（.text+0xe438、
++ *      +0xe45c；tm.ko 寄存器表里 +0x80 只有 bit1:0 的 sw2pp_desc_mode，4 落在这个字
++ *      段之外，含义不明）、SW+0x0c = 0x1ff、PON+0x128 = 0x3e00（到 .text+0xe488，随
++ *      后打 “pon init:SQMG and QMG”），这里照 U-Boot，SW+0x0c 写全 1、另两处不
++ *      写（sqmg=vendor 也不写 +0x80）；
++ *  14. 原厂运行期的交换配置以 tm.ko 为准：/etc/rcS.d/S99modules 在 plat 之后加载
++ *      tm.ko，它的 tm_initModule 在 tm_vir_addr_map 成功之后调 tm_initial；tm_initial 先
++ *      经 smac_set_cfg 关掉四个 SMAC 的收发（.text+0x6b018–0x6b048），tm_pp_initial
++ *      成功才调 tm_switch_initial（.text+0x6b064），之后再打开
++ *      （.text+0x6b0e0–0x6b100）。tm_switch_initial 依次重写交换的 sdet、sipc、spa、
++ *      sadm、brg、sqmg、ssch、smac、pm、dpa 各块，全部成功后再写 SW+0x38034 = (原
++ *      值 & 3) | 4（.text+0x68030–0x68050，这里不写）（亲验反汇编）。第 1、2、
++ *      4、5 条只与 plat 比过，要再对 tm.ko；SQMG 已照 tm.ko（第 3 条）。
 + *
 + * 已知边界：
 + *   - netconsole 在 late_initcall 强制打开 eth0 后最多等 4 s carrier（netpoll
@@ -177,7 +193,7 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 + *
 + * 复用库函数：PP 库（zx279131-pp.c）的 RED 队列写、BMU 使能、RX 队列表与 TX
 + * 环基址、门铃与发送完成计数、RX 待收数与还描述符；SW 库（zx279131-sw.c）
-+ * 的 SPA、SIPC 与 SQMG RAM 写。两个库里与 U-Boot 写序列不同的初始化函数
++ * 的 SPA、SIPC 与 SQMG RAM 读写。两个库里与 U-Boot 写序列不同的初始化函数
 + * （pp_dma_init、pp_cla_init、pp_red_init、pp_bmu_init、sw_brg_init、
 + * sw_set_svid 等）不用，照 U-Boot 写。
 + */
@@ -269,7 +285,14 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +#define ZX_SW_HALF_DUPLEX	0x283f0
 +#define ZX_SW_PORT_READY(n)	(0x28294 + 4 * (n))
 +#define ZX_SW_PORT_GO(n)	(0x282a8 + 4 * (n))
-+#define ZX_SQMG_QUEUES		80
++#define ZX_SQMG_QUEUES		80	/* SQMG RAM 的组数，组号 = 口 · 8 + 队列 */
++#define ZX_SQMG_PORTS		10
++#define ZX_SQMG_PORT_QUEUES	8
++/* SQMG RAM 的 selector，名字见 zx_sqmg_init() */
++#define ZX_SQMG_OCFG		0
++#define ZX_SQMG_OCNT		1
++#define ZX_SQMG_INCFG		2
++#define ZX_SQMG_INCNT		3
 +
 +/* 心跳读的 SMAC 字与交换调试字（SW 窗口内的偏移），出处见 zx_heartbeat() */
 +#define ZX_SMAC_DEBUG		0x24
@@ -285,6 +308,11 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +#define ZX_SW_BRG_TO(p)		(0x1cc20 + 4 * (p))
 +#define ZX_SW_SQMG_IN		0x20240
 +#define ZX_SW_SQMG_OUT		0x20244
++#define ZX_SW_SQMG_USED		0x201c0
++#define ZX_SW_SQMG_RED_FAIL	0x201d4
++#define ZX_SW_SQMG_RED_OK	0x201d8
++#define ZX_SW_SQMG_RED_BP_FAIL	0x201e0
++#define ZX_SW_SQMG_DESC_FULL	0x201e4
 +#define ZX_SW_SQMG_PORT(p)	(0x2024c + 4 * (p))
 +#define ZX_SW_DBG_PORTS		10
 +
@@ -361,6 +389,13 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +module_param(rx_poll, uint, 0444);
 +MODULE_PARM_DESC(rx_poll, "诊断：不为 0 时不用 PP 中断，每 N 毫秒调度一次收包；0 用中断（缺省）；见 zx_rx()");
 +
++enum { ZX_SQMG_VENDOR, ZX_SQMG_PLAT, ZX_SQMG_UBOOT };
++static const char * const zx_sqmg_modes[] = { "vendor", "plat", "uboot" };
++
++static char *sqmg = "vendor";
++module_param(sqmg, charp, 0444);
++MODULE_PARM_DESC(sqmg, "交换 SQMG 的配置：vendor（缺省，原厂内核运行期的终态，+0x80 除外）、plat（只照原厂 plat 模块）、uboot（只照原厂 U-Boot）；见 zx_sqmg_init()");
++
 +enum { ZX_REINIT_SMAC, ZX_REINIT_SW, ZX_REINIT_PP };
 +static const char * const zx_reinit_blocks[] = { "smac", "sw", "pp" };
 +#define ZX_REINIT_MAX		8
@@ -387,6 +422,7 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +	u8 port_up;			/* 有链路的口的位图 */
 +	u16 tx_wr;			/* TX 环写指针，由发送队列锁保护 */
 +	bool gephy_ready, hw_ready;
++	int sqmg_mode;			/* ZX_SQMG_*，probe 时按模块参数 sqmg 定 */
 +
 +	/* 收包：rx_rd 与 bmu_credit 只在 NAPI 里改；PP 初始化时归零 */
 +	struct napi_struct napi;
@@ -690,14 +726,206 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +}
 +
 +/*
++ * SQMG（交换的队列管理，SW+0x20000）。寄存器与字段的名字取自原厂
++ * tm.ko：寄存器表 sqmgRegTable（.data+0x9d38，24 项）与读写各项的 sqmg_set_*、
++ * sqmg_get_*，selector 取自 sqmgtableprint 的帮助串 “index 0:ocfg,1:ocnt,
++ * 2:incfg,3:incnt”，RAM 的字段取自 sqmg_set_queue_inram_cfg 与
++ * sqmg_indirect_print（都是亲验反汇编）：
++ *   +0x14、+0x18、+0x1c–+0x24：RAM 的命令字、就绪位（bit0）与三个数据
++ *     字，命令字 = 组号 | selector << 22（读另置 bit27），组号 = 口 · 8 +
++ *     队列；
++ *   incfg：data0 的 bit12:0 是 self_space、bit25:13 是 share_space，其余位与
++ *     data1、data2 是 dis_p0、dis_p1、th0、th1、yellow_th、green_th；ocfg：data0 的
++ *     bit11:0 是 share_space；ocnt、incnt 是对应的占用（ocnt 的 bit11:0；incnt 的
++ *     bit12:0 与 bit25:13）；
++ *   +0x2c red_en、+0x34 outside_en、+0x38 multi_out_en、+0x3c color_en、+0x48
++ *     in_act_mode、+0x68 out_act_mode 各是 bit0，+0x40 in_multi_max、+0x44
++ *     in_all_max、+0x4c glb_max_share、+0x60 dn_max_share、+0x64 up_max_share、
++ *     +0x6c out_all_max 各是 bit12:0；
++ *   原厂叫 inside、outside 的两套（incfg、ocfg）确切含义没有资料。out_all_max
++ *     给到 3000 帧，远超片内能存的量，推断 outside 是帧留在片外的 PP 缓冲
++ *     里排队（未核）；发包的帧本来就在 BMU 缓冲里（见
++ *     zx279131_eth_xmit()），缓冲由硬件还给 BMU，不涉及内核的内存。若真是这
++ *     样，vendor 的 out_all_max 与口 1–4、7 队列 0 的 share（都是 3000）大于这里
++ *     的 BMU 缓冲数 ZX_BUFS，一个口卡住就可能占光缓冲池，表现为发包要不
++ *     到缓冲、收包没有 credit（未核，上机与 sqmg=plat 对照）。
++ * RAM 的口号：1–4 是四个以太口：原厂 gpondrv 的 gpondrvDbufScan 经
++ * sqmg_get_eth_out_buf_space 按口 {1, 2, 3, 4}（gpondrv .data+0x138）读以太口出口队列 0
++ * 的 ocnt（亲验反汇编）。1–4 依次是 SMAC0–3、0 是 PON 是推断：plat 的
++ * dump_switch_sqmg 给 SQMG 的按口寄存器按口名表 {pon, smac0, …, smac6}
++ * （.rodata+0xf88）标名（亲验），但这张表与心跳 q 的实测对不上（见
++ * zx_heartbeat()）。与 hb sw 的 to 同号、比 q 大 1 同样是推断；5–9 原厂没有说
++ * 明，to 里 p8、p9 跟着广播涨（推断是朝 PP 的口）。口 0、5、6 原厂配成全
++ * 0，原厂自己 PP 与以太口之间照常收发，据此推断这三个口不在本驱动用
++ * 到的路径上；若打出 “SQMG 按 vendor 配置” 之后收发即断，改用 sqmg=plat
++ * 对照。
++ *
++ * 三种配置（模块参数 sqmg），后一种在前一种之上接着写：
++ *   uboot：原厂 U-Boot（0x8800c018–0x8800c0e4）：80 组 incfg 写 {0x80, 0, 0}
++ *     （self_space 128），in_all_max、in_multi_max 整字写 0x400；
++ *   plat：原厂内核 plat-zxylzb_9131.ko 的 switch_sqmg_init（.text+0xcee0）：前
++ *     半与 uboot 相同，再 80 组 ocfg 写 {0x80, 0, 0}（share_space 128，出错串
++ *     “sqmg outram queue %d cfg failed”），整字写 out_all_max = 0x800、
++ *     outside_en = 1、multi_out_en = 1；
++ *   vendor（缺省）：原厂运行期的终态，即 tm.ko 的 tm_switch_sqmg_initial
++ *     （.text+0x677e8，见文件头差异清单第 14 条）：全局各项按字段读改写
++ *     （zx_sqmg_tm_glb[]），再逐组写 incfg 与 ocfg（zx_sqmg_tm_port[]），最后整字写
++ *     +0x78 = 0x7f（寄存器表里没有这一项）。tm 的出口写只写命令字与 data0，
++ *     这里多写 data2、data1 为 0（紧前的入口写已把它们置 0，效果相同）；tm
++ *     某组出错时写完其余各组再返回失败，这里出错即停。
++ * 等 RAM 就绪位：原厂 plat 读 5 次，tm 的入口、出口写读 20 次，gpondrv 读时
++ * 10 次；库按 1 ms。每次配完打一行，写明配置与 zx_sqmg_dump[] 各字写前、写
++ * 后的读数（写前是交换整体复位后的值）。
++ */
++
++/* tm_switch_sqmg_initial 的全局各项，按调用顺序（.text+0x67818–0x678ac） */
++static const struct {
++	u16 off;
++	u16 mask;
++	u16 val;
++} zx_sqmg_tm_glb[] = {
++	{ 0x2c, 0x0001, 0 },		/* red_en */
++	{ 0x34, 0x0001, 1 },		/* outside_en */
++	{ 0x38, 0x0001, 1 },		/* multi_out_en */
++	{ 0x3c, 0x0001, 0 },		/* color_en */
++	{ 0x40, 0x1fff, 0x800 },	/* in_multi_max */
++	{ 0x44, 0x1fff, 0x800 },	/* in_all_max */
++	{ 0x48, 0x0001, 0 },		/* in_act_mode */
++	{ 0x4c, 0x1fff, 0x80 },		/* glb_max_share */
++	{ 0x60, 0x1fff, 0x80 },		/* dn_max_share */
++	{ 0x64, 0x1fff, 0 },		/* up_max_share */
++	{ 0x68, 0x0001, 0 },		/* out_act_mode */
++	{ 0x6c, 0x1fff, 3000 },		/* out_all_max */
++};
++
++/*
++ * tm_switch_sqmg_initial 的逐组值，取自两张下标为口 · 8 + 队列的表：
++ * .rodata+0x1b50 每组 8 字节，首字是 incfg 的 self_space（incfg 其余字段为 0），
++ * 同一口各队列相同；+0x1dd0 每组 4 字节，是 ocfg 的 share_space，同一口的队
++ * 列 1–7 相同。按口收成一项。
++ */
++static const struct {
++	u16 self;	/* 各队列的 self_space */
++	u16 share0;	/* 队列 0 的 share_space */
++	u16 share;	/* 队列 1–7 的 share_space */
++} zx_sqmg_tm_port[ZX_SQMG_PORTS] = {
++	{   0,    0,   0 },
++	{ 128, 3000, 128 },
++	{ 128, 3000, 128 },
++	{ 128, 3000, 128 },
++	{ 128, 3000, 128 },
++	{   0,    0,   0 },
++	{   0,    0,   0 },
++	{ 128, 3000, 128 },
++	{ 128,  512, 128 },
++	{ 128,  512, 128 },
++};
++
++/* 配完打一行的各字（SQMG 内的偏移）：写到的全局各项、+0x80、+0x1c0 */
++static const u16 zx_sqmg_dump[] = {
++	0x2c, 0x34, 0x38, 0x3c, 0x40, 0x44, 0x48, 0x4c, 0x60, 0x64, 0x68, 0x6c,
++	0x78, 0x80, 0x1c0,
++};
++
++static int zx_sqmg_ram_set(struct zx279131_eth *priv, int idx, u8 sel,
++			   u32 data0)
++{
++	const u32 data[3] = { data0, 0, 0 };
++	int ret;
++
++	ret = zx279131_sw_sqmg_ram_set(priv->sw, idx, sel, data);
++	if (ret)
++		dev_err(priv->dev, "SQMG RAM 第 %d 组（selector %u）：就绪位（sw+0x20018 bit0）没有置上\n",
++			idx, sel);
++	return ret;
++}
++
++static int zx_sqmg_ram_fill(struct zx279131_eth *priv, u8 sel, u32 data0)
++{
++	int i, ret;
++
++	for (i = 0; i < ZX_SQMG_QUEUES; i++) {
++		ret = zx_sqmg_ram_set(priv, i, sel, data0);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++static int zx_sqmg_tm(struct zx279131_eth *priv)
++{
++	void __iomem *reg;
++	u32 self, share;
++	int i, p, q, ret;
++
++	for (i = 0; i < ARRAY_SIZE(zx_sqmg_tm_glb); i++) {
++		reg = priv->sw + ZX_SW_SQMG(zx_sqmg_tm_glb[i].off);
++		writel((readl(reg) & ~zx_sqmg_tm_glb[i].mask) |
++		       zx_sqmg_tm_glb[i].val, reg);
++	}
++	for (p = 0; p < ZX_SQMG_PORTS; p++) {			/* .text+0x678c4 */
++		self = zx_sqmg_tm_port[p].self;
++		for (q = 0; q < ZX_SQMG_PORT_QUEUES; q++) {
++			share = q ? zx_sqmg_tm_port[p].share :
++				    zx_sqmg_tm_port[p].share0;
++			i = p * ZX_SQMG_PORT_QUEUES + q;
++			ret = zx_sqmg_ram_set(priv, i, ZX_SQMG_INCFG, self);
++			if (!ret)
++				ret = zx_sqmg_ram_set(priv, i, ZX_SQMG_OCFG,
++						      share);
++			if (ret)
++				return ret;
++		}
++	}
++	writel(0x7f, priv->sw + ZX_SW_SQMG(0x78));		/* .text+0x67994 */
++	return 0;
++}
++
++static int zx_sqmg_init(struct zx279131_eth *priv)
++{
++	u32 before[ARRAY_SIZE(zx_sqmg_dump)];
++	char buf[384];
++	int i, len, ret;
++
++	for (i = 0; i < ARRAY_SIZE(zx_sqmg_dump); i++)
++		before[i] = readl(priv->sw + ZX_SW_SQMG(zx_sqmg_dump[i]));
++
++	ret = zx_sqmg_ram_fill(priv, ZX_SQMG_INCFG, 0x80);	/* 0x8800c018；plat .text+0xcf04 */
++	if (ret)
++		return ret;
++	writel(0x400, priv->sw + ZX_SW_SQMG(0x44));		/* 0x8800c0e0；plat .text+0xcf2c */
++	writel(0x400, priv->sw + ZX_SW_SQMG(0x40));		/* 0x8800c0e4；plat .text+0xcf34 */
++	if (priv->sqmg_mode != ZX_SQMG_UBOOT) {
++		ret = zx_sqmg_ram_fill(priv, ZX_SQMG_OCFG, 0x80);	/* plat .text+0xcf50 */
++		if (ret)
++			return ret;
++		writel(0x800, priv->sw + ZX_SW_SQMG(0x6c));	/* plat .text+0xcf78 */
++		writel(1, priv->sw + ZX_SW_SQMG(0x34));		/* plat .text+0xcf84 */
++		writel(1, priv->sw + ZX_SW_SQMG(0x38));		/* plat .text+0xcf8c */
++	}
++	if (priv->sqmg_mode == ZX_SQMG_VENDOR) {
++		ret = zx_sqmg_tm(priv);
++		if (ret)
++			return ret;
++	}
++
++	len = 0;
++	for (i = 0; i < ARRAY_SIZE(zx_sqmg_dump); i++)
++		len += scnprintf(buf + len, sizeof(buf) - len, " %x:%x>%x",
++				 zx_sqmg_dump[i], before[i],
++				 readl(priv->sw + ZX_SW_SQMG(zx_sqmg_dump[i])));
++	dev_info(priv->dev, "SQMG 按 %s 配置，<偏移>:<写前>><写后>%s\n",
++		 zx_sqmg_modes[priv->sqmg_mode], buf);
++	return 0;
++}
++
++/*
 + * 交换初始化（0x8800c5b8）：SPA → PVID → BRG → SQMG → SIPC → SW+0x60–0x6c 的
-+ * bit25:23 置 001 → SW+0x230、+0x48。SQMG 每组的写序与
-+ * zx279131_sw_sqmg_ram_set(q, 2, {0x80, 0, 0}) 相同；就绪等待 U-Boot 读满
-+ * 5 次，库按 1 ms。
++ * bit25:23 置 001 → SW+0x230、+0x48。SQMG 按模块参数 sqmg 配，见
++ * zx_sqmg_init()。
 + */
 +static int zx_switch_init(struct zx279131_eth *priv)
 +{
-+	static const u32 sqmg[3] = { 0x80, 0, 0 };
 +	int i, ret;
 +
 +	zx279131_sw_spa_init(priv->sw);				/* 0x8800bf80 */
@@ -706,16 +934,9 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +	for (i = 0; i < ARRAY_SIZE(zx_brg_writes); i++)		/* 0x8800bea8 */
 +		writel(zx_brg_writes[i][1],
 +		       priv->sw + ZX_SW_BRG(zx_brg_writes[i][0]));
-+	for (i = 0; i < ZX_SQMG_QUEUES; i++) {			/* 0x8800c018 */
-+		ret = zx279131_sw_sqmg_ram_set(priv->sw, i, 2, sqmg);
-+		if (ret) {
-+			dev_err(priv->dev, "SQMG 队列 %d：就绪位（sw+0x20018 bit0）没有置上\n",
-+				i);
-+			return ret;
-+		}
-+	}
-+	writel(0x400, priv->sw + ZX_SW_SQMG(0x44));		/* 0x8800c0e0 */
-+	writel(0x400, priv->sw + ZX_SW_SQMG(0x40));		/* 0x8800c0e4 */
++	ret = zx_sqmg_init(priv);				/* 0x8800c018 */
++	if (ret)
++		return ret;
 +	zx279131_sw_sipc_init(priv->sw);			/* 0x8800c5b0 */
 +	for (i = 0; i < 4; i++)					/* 0x8800c58c */
 +		writel((readl(priv->sw + 0x60 + 4 * i) & 0xfc7fffff) | 0x800000,
@@ -925,9 +1146,9 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 + * 时只改速率位），port_mode 记 ZX_PORT_NOLINK，“收发位开着、没有链路”就只
 + * 有原厂开机时没插线的口这一种状态。触发条件：照原厂关口时拔了线的
 + * 口只入不出，几个这样的口加上别的积压就到 SQMG 的全局上限，所有口停
-+ * 发（计数与推演见 TASKS 那一条）。去留：原厂多半靠这里没搬过来的 SQMG
-+ * 配置兜底（文件头“与原厂内核仍不同”第 3 条），那一处判清之后再定
-+ * 照原厂关口还是保留。
++ * 发（计数与推演见 TASKS 那一条）。去留：原厂多半靠 SQMG 的配置兜底，
++ * 0182 起 SQMG 照原厂配（zx_sqmg_init()），上机判清之后再定照原厂关口还是
++ * 保留。
 + *
 + * 逐口序列失败（就绪位等满 1 s 没置上）时 port_mode 记 ZX_PORT_FAILED，有没有
 + * 链路照读数报（原厂等不到就绪位也照样开口，不重试）。失败的口只在
@@ -1645,7 +1866,28 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 + *     出）。原厂 check_switch_down(p) 把 q(p) 与 SMAC p−1 配对、按名字表
 + *     {pon, smac0, …, smac6}（plat .rodata+0xf88）标名，与实测不符（这几个 dump
 + *     函数在原厂各模块里没有直接调用者，是留给调试的全局符号）。to 在
-+ *     0174 第五轮是 p1–p4、p8、p9 一齐涨，编号未定。
++ *     0174 第五轮是 p1–p4、p8、p9 一齐涨，与 SQMG RAM 的口号相同（推断，
++ *     见 zx_sqmg_init()）；
++ *   以下 0182 起追加在行尾：
++ *   used：SQMG+0x1c0，全局已用的缓冲数。原厂 plat 的 pp_net_rx 在 netdev 私有区
++ *     +0x110 的标志置着时读它、存进 sqmg_buff_used_cnt，超过 400（.data+0x12c）
++ *     时把帧放进 kfifo、由 sw_tx_timer_func 定时补发（亲验反汇编，原厂软件
++ *     侧的流控）；
++ *   rfail、rok、bpfail、dfull：SQMG+0x1d4、+0x1d8、+0x1e0、+0x1e4 的原值，tm.ko
++ *     sqmgRegTable 的只读项（后两项表里只有 bit15:0），sqmg_get_statistics 依次读
++ *     出，tm_switch_statistics_tx 打成 “sqmg:red failed cnt”、“sqmg:red success
++ *     cnt”、“sqmg:red bp failed cnt”、“sqmg:desc full drop cnt”（亲验反汇
++ *     编）；推断依次是入队被拒（丢帧）、入队成功、背压下被拒、描述
++ *     符满丢的帧数。
++ *     原厂 gpondrv 的 gpondrvDbufScan 定时读 red failed、与上次的读数相减（处
++ *     理 32 位回绕），这里同样当读不清的自由计数（推断）；
++ *   oc、ic：SQMG RAM 口 p = 0–9 各自 8 个队列的出口占用（ocnt 的 bit11:0）之和
++ *     与入口占用（incnt 的 bit12:0 加 bit25:13）之和，口号是 RAM 的口号（见
++ *     zx_sqmg_init()），读失败打负的错误码。incnt 还有第三项，原厂
++ *     sqmg_indirect_print 打的是 data0 的 bit31:26 加 data1 的 bit6:0（tm
++ *     .text+0x487f4–0x48804），color_en 为 0 时推断不涨，这里不计。经 RAM 窗口
++ *     共 160 次读事务，在 priv->lock 下做（与 zx_sqmg_init() 的 RAM 写互斥）；原
++ *     厂 gpondrv 同样在运行中经这个窗口读 ocnt。
 + *
 + * hb phy：GEPHY 0–3 各一组 <口>:BMCR/BMSR/0x1a，有链路的口再加 /7.60/7.61/3.1，读
 + * 失败打负的错误码：
@@ -1660,6 +1902,13 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 + *     留位 bit13:5 不为 0 时不碰、打 -95（EOPNOTSUPP）。这套访问只写 13/14 两个
 + *     访问寄存器。
 + */
++static const u32 zx_hb_sw[] = {
++	ZX_SW_PMAU_LEFT, ZX_SW_SPA_RX, ZX_SW_SPA_STAT, ZX_SW_BRG_RXTX,
++	ZX_SW_BRG_STAT, ZX_SW_SQMG_IN, ZX_SW_SQMG_OUT, ZX_SW_SQMG_USED,
++	ZX_SW_SQMG_RED_FAIL, ZX_SW_SQMG_RED_OK, ZX_SW_SQMG_RED_BP_FAIL,
++	ZX_SW_SQMG_DESC_FULL,
++};
++
 +struct zx_hb_snap {
 +	bool hw;
 +	u8 up;
@@ -1669,9 +1918,10 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +	u32 rxc[ZX_RXQS];
 +	u32 bmu[4];
 +	u32 smac[ZX_PORTS][6];
-+	u32 sw[7];
++	u32 sw[ARRAY_SIZE(zx_hb_sw)];
 +	u32 brg_to[ZX_SW_DBG_PORTS];
 +	u32 sqmg_q[ZX_SW_DBG_PORTS];
++	int sqmg_oc[ZX_SQMG_PORTS], sqmg_ic[ZX_SQMG_PORTS];
 +};
 +
 +static const u16 zx_hb_bmu[] = { 0x80, 0x88, 0x90, 0x98 };
@@ -1681,10 +1931,26 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +	ZX_SMAC_RX_FRAMES,
 +};
 +
-+static const u32 zx_hb_sw[] = {
-+	ZX_SW_PMAU_LEFT, ZX_SW_SPA_RX, ZX_SW_SPA_STAT, ZX_SW_BRG_RXTX,
-+	ZX_SW_BRG_STAT, ZX_SW_SQMG_IN, ZX_SW_SQMG_OUT,
-+};
++/* RAM 口 port 8 个队列的占用之和（hb sw 的 oc、ic），读失败时为负错误码 */
++static int zx_sqmg_port_cnt(struct zx279131_eth *priv, int port, u8 sel)
++{
++	u32 d[3];
++	int q, ret, sum = 0;
++
++	for (q = 0; q < ZX_SQMG_PORT_QUEUES; q++) {
++		ret = zx279131_sw_sqmg_ram_read(priv->sw,
++						port * ZX_SQMG_PORT_QUEUES + q,
++						sel, d);
++		if (ret)
++			return ret;
++		if (sel == ZX_SQMG_OCNT)
++			sum += FIELD_GET(GENMASK(11, 0), d[0]);
++		else
++			sum += FIELD_GET(GENMASK(12, 0), d[0]) +
++			       FIELD_GET(GENMASK(25, 13), d[0]);
++	}
++	return sum;
++}
 +
 +/* 经寄存器 13/14 间接读 MMD；13 的保留位 bit13:5 不为 0 时当没有这套接口 */
 +static int zx_mmd_read(struct zx279131_eth *priv, int n, u16 devad, u16 reg)
@@ -1744,6 +2010,10 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +		s->brg_to[i] = readl(priv->sw + ZX_SW_BRG_TO(i));
 +		s->sqmg_q[i] = readl(priv->sw + ZX_SW_SQMG_PORT(i));
 +	}
++	for (i = 0; i < ZX_SQMG_PORTS; i++) {
++		s->sqmg_oc[i] = zx_sqmg_port_cnt(priv, i, ZX_SQMG_OCNT);
++		s->sqmg_ic[i] = zx_sqmg_port_cnt(priv, i, ZX_SQMG_INCNT);
++	}
 +}
 +
 +/* 往 buf 里追加一项：v 为负时打十进制错误码，否则打 4 位十六进制 */
@@ -1752,13 +2022,19 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +	return scnprintf(buf, size, v < 0 ? "%s%d" : "%s%04x", sep, v);
 +}
 +
++/* 同 zx_hb_reg()，十六进制不补 0 */
++static int zx_hb_cnt(char *buf, size_t size, const char *sep, int v)
++{
++	return scnprintf(buf, size, v < 0 ? "%s%d" : "%s%x", sep, v);
++}
++
 +static void zx_heartbeat(struct work_struct *work)
 +{
 +	struct zx279131_eth *priv = container_of(to_delayed_work(work),
 +						 struct zx279131_eth, hb_work);
 +	struct net_device *ndev = priv->ndev;
 +	struct zx_hb_snap s;
-+	char buf[384];
++	char buf[512];
 +	int len, n, i;
 +
 +	mutex_lock(&priv->lock);
@@ -1829,6 +2105,16 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +		for (i = 0; i < ZX_SW_DBG_PORTS; i++)
 +			len += scnprintf(buf + len, sizeof(buf) - len, "%s%08x",
 +					 i ? "/" : "", s.sqmg_q[i]);
++		len += scnprintf(buf + len, sizeof(buf) - len,
++				 " used=%x rfail=%x rok=%x bpfail=%x dfull=%x oc=",
++				 s.sw[7], s.sw[8], s.sw[9], s.sw[10], s.sw[11]);
++		for (i = 0; i < ZX_SQMG_PORTS; i++)
++			len += zx_hb_cnt(buf + len, sizeof(buf) - len,
++					 i ? "/" : "", s.sqmg_oc[i]);
++		len += scnprintf(buf + len, sizeof(buf) - len, " ic=");
++		for (i = 0; i < ZX_SQMG_PORTS; i++)
++			len += zx_hb_cnt(buf + len, sizeof(buf) - len,
++					 i ? "/" : "", s.sqmg_ic[i]);
 +		netdev_info(ndev, "hb sw %s\n", buf);
 +	}
 +
@@ -1869,9 +2155,9 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 + *     SW+0x282a8+4n 写 1；SMAC+0x00 置收发两位。PP 与交换的其余配置不动；
 + *   sw：交换整体复位加配置，PP 不动：RST_SW 写 0、1200 µs（pon_reset 里它拉低
 + *     的总时长）、写回全 1，RST（CRM_SW_CFG_RST）不动；SW+0x08、+0x0c 写全 1
-+ *     （同 pon_init）；zx_switch_init()：SPA、9 笔 PVID、BRG 16 笔、SQMG 80 组与
-+ *     +0x40/+0x44、SIPC、SW+0x60–0x6c 的 bit25:23、SW+0x230、+0x48，四个口的已配模
-+ *     式作废；再照 smac 一块重开四个口；
++ *     （同 pon_init）；zx_switch_init()：SPA、9 笔 PVID、BRG 16 笔、SQMG（按模块参
++ *     数 sqmg，见 zx_sqmg_init()）、SIPC、SW+0x60–0x6c 的 bit25:23、SW+0x230、+0x48，
++ *     四个口的已配模式作废；再照 smac 一块重开四个口；
 + *   pp：同第一次 open 的 PP 与交换配置：zx_halt()（TOPCRM 时钟位、四个 SMAC 清
 + *     收包位）；zx_pon_init()：RST_SW 与 RST 整体复位、TOPCRM 时钟位、
 + *     SW+0x08/+0x0c，PP 的 RED、DMA（含中断的四个字）与两个 TX 环基址、CLA、
@@ -2137,6 +2423,11 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +	priv = netdev_priv(ndev);
 +	priv->dev = dev;
 +	priv->ndev = ndev;
++	priv->sqmg_mode = sysfs_match_string(zx_sqmg_modes, sqmg);
++	if (priv->sqmg_mode < 0)
++		return dev_err_probe(dev, -EINVAL,
++				     "模块参数 sqmg=%s 不认识，可选 vendor（缺省）、plat、uboot\n",
++				     sqmg);
 +	mutex_init(&priv->lock);
 +	INIT_DELAYED_WORK(&priv->link_work, zx279131_eth_link_work);
 +	INIT_DELAYED_WORK(&priv->hb_work, zx_heartbeat);
