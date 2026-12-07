@@ -3,30 +3,30 @@ Subject: [PATCH] net: ethernet: zte: add the ZX279131 Ethernet driver
 
 ZX279131 的以太网驱动：包处理器（PP）、交换（SW）的四个 LAN 口（SMAC0–3）与各口的 GEPHY，绑 zte,zx279131-netfabric 节点，注册 eth0。寄存器序列照自研 U-Boot 的 drivers/net/zx279131_eth.c 移植（那份照原厂 U-Boot 逐写移植、上过真机，F7610M 设备文档 docs/09 §0–§4、§8），每一处写入旁注原厂 U-Boot 的运行地址：第一次 open 时做 GEPHY 侧初始化（TOPCRM+0x4c 的 GEPHY 时钟位、LSP1CRPM+0x04、PON 第一段 +0xc0、各 PHY 的 IDO 配置）、halt、pon_init（PP 与交换整体复位、PP 时钟位、RED、DMA、CLA、BMU、RX 队列表、MAC 槽 0、SPA、PVID、BRG、SQMG、SIPC、PON_WORK_MODE；SQMG 缺省照原厂内核运行期的终态，见下），之后每次 open 清 GEPHY 的 BMCR.PDOWN、按 GEPHY 厂商寄存器 0x1a 逐口配 SMAC；没有链路的口照原厂内核（plat 的 switch_smac_init 不看链路配口 0–3）也走一遍逐口序列，配成原厂缺省的 100M 全双工、开收发两位，交换复制给它的广播才出得去；链路起来时，配过的口照原厂内核的 phy_process 改速率与双工，双工没变只改控制字的速率位、不复位，双工变了才走整套序列；链路断开时口改回 100M 全双工、收发两位开着；每次配口记一行，写明口号、新旧模式与走的路径（整套序列、只改速率、只置收发两位），四个口处理完、改过 carrier 之后再打（没有 carrier 时发包丢帧，先打的话只有一个口有链路时链路回来与重开的那行经不了 netconsole），格式写在 zx_port_update() 前；从 U-Boot 交出前的停机状态与冷态都走这一个序列。
 
-收发都做（里程碑 2，供内核 netconsole 与协议栈）：发包向 BMU 要缓冲、帧拷到缓冲 +0x10、写 32 B 描述符、敲 DMA+0x64 的门铃，不等完成，发完的缓冲由硬件还给 BMU；没有 carrier 时发包直接丢、计 tx_dropped。收包照原厂内核的中断加 NAPI（plat 的 zx_pp_int、pp_net_poll、pp_net_rx，亲验反汇编），描述符字段与缓冲地址同 U-Boot 的 recv：PP 中断（SPI 39，PP+0x100 状态与 +0x104 屏蔽的 bit1:0）来了先屏蔽、调度 NAPI；NAPI 从队列 7 到 0 读 DMA+0x100+4q 的待收数，先收环 B 再收环 A，帧从缓冲 +0x10 拷进新 skb 交协议栈，逐个经 RED+0x64/+0x68 还描述符、经 BMU+0x10 还缓冲，收完放开中断、再读一遍待收数；DMA 另照原厂写 +0x28、+0x2c、+0x30、+0x34 四个与中断相关的字（语义是推断）。模块参数 rx_poll=<毫秒> 不用中断、按定时器调度 NAPI（诊断）。SMAC 开收发两位 bit1:0（U-Boot 与原厂内核同），halt 与 stop 只清收包位 bit0（清 bit0 关得住收包，U-Boot 提示符下与本驱动里都在 F7610M 真机上验过）。链路每秒读一次各口 GEPHY 的厂商寄存器 0x1a，任一口有链路即报 carrier。
+收发都做（里程碑 2，供内核 netconsole 与协议栈）：发包向 BMU 要缓冲、帧拷到缓冲 +0x10、写 32 B 描述符、敲 DMA+0x64 的门铃，不等完成，发完的缓冲由硬件还给 BMU；没有 carrier 时发包直接丢、计 tx_dropped。收包照原厂内核的中断加 NAPI（plat 的 zx_pp_int、pp_net_poll、pp_net_rx，亲验反汇编），描述符字段与缓冲地址同 U-Boot 的 recv：PP 中断（SPI 39，PP+0x100 状态与 +0x104 屏蔽的 bit1:0）来了先屏蔽、调度 NAPI；NAPI 从队列 7 到 0 读 DMA+0x100+4q 的待收数，先收环 B 再收环 A，帧从缓冲 +0x10 拷进新 skb 交协议栈（缓冲池缺省按 Normal WB 映射，照原厂内核 pp_net_rx 读帧前按帧失效 D-cache、pp_data_raw_send 写帧后按帧写回并失效，亲验反汇编：收包在拷贝前 dcache_inval_poc()、发包在拷贝后 dcache_clean_inval_poc()；这两个函数不导出给模块，Kconfig 是 bool、只能编进内核；模块参数 pool=wc 退回 Normal-NC 映射与 memcpy_fromio()/memcpy_toio()，取值不认识时 probe 失败并列出可选值，开机打一行本次用的是哪种），逐个经 RED+0x64/+0x68 还描述符、经 BMU+0x10 还缓冲，收完放开中断、再读一遍待收数；DMA 另照原厂写 +0x28、+0x2c、+0x30、+0x34 四个与中断相关的字（语义是推断）。模块参数 rx_poll=<毫秒> 不用中断、按定时器调度 NAPI（诊断）。SMAC 开收发两位 bit1:0（U-Boot 与原厂内核同），halt 与 stop 只清收包位 bit0（清 bit0 关得住收包，U-Boot 提示符下与本驱动里都在 F7610M 真机上验过）。链路每秒读一次各口 GEPHY 的厂商寄存器 0x1a，任一口有链路即报 carrier。
 
-与 U-Boot 不同的地方（代码旁各自注明）：收包用中断加 NAPI、也收环 B，还描述符时带环号与 word2 bit1 的标记、队列号取所在队列，还缓冲时带 jumbo 位、信用最多读 2000 次，word1 bit2 置着的帧不交协议栈，DMA 另写中断的四个字（这几处照原厂内核）；没有链路的口也配口、开收发两位，链路起来时双工没变只改速率位，单口复位置回后多等 100 µs，1000M 按全双工配、10M 开口后 500 µs 再开一次（这几处照原厂内核）；0x1a 的速率码 3 原厂算有链路、只是不配，这里当没有链路处理；链路断开时不关收发两位、改回 100M 全双工，与原厂内核也不同，是绕行（原厂在链路断开时清收发两位；照做时拔了线的口只入不出，几个这样的口加上别的积压就到 SQMG 的全局上限；原厂多半靠 SQMG 的配置兜底，SQMG 照原厂配上之后上机判清再定）；交换的 SQMG 缺省照原厂内核运行期的终态配（原厂 zx_pon_probe 另写的 SQMG+0x80 除外）：plat 模块的 switch_sqmg_init（80 组 incfg 与 ocfg、out_all_max、outside_en、multi_out_en）之上再照 tm.ko 的 tm_switch_sqmg_initial（全局各项按字段读改写、逐组的 self_space 与 share_space 两张表、+0x78），模块参数 sqmg=plat|uboot 退回只照 plat 或只照 U-Boot（U-Boot 只配 80 组 incfg 与两个上限），取值不认识时 probe 失败并列出可选值，每次配完打一行各全局字写前、写后的读数；交换源口 0–7 的转发放行位图（BRG+0x3c0+4p）缺省去掉硬件口 8、9（Wi-Fi 的 IDM 口，本驱动不收；U-Boot 与原厂内核都放行，原厂由 IDM 收走，原厂运行期最后由 switch.ko 的 chip_tm_init 写这组位图），模块参数 idm_fwd=1 照 U-Boot 放行，每次打一行各源口 <口>:<写前>><写后>；DMA 区在内核里是 no-map 的 reserved-memory，按 Normal-NC 映射，U-Boot 写回缓存行的几处由敲门铃的 writel() 自带的 dma_wmb() 保证先后；按次数的轮询上限改成按时间的上限（RED 就绪 200 µs、SQMG 就绪 1 ms、口就绪 1 s；口就绪等不到时不放行、报错，口记为失败、有没有链路照读数报，只在 open 时或 0x1a 的链路与模式变了时再试），能睡的地方睡；BMU 要不到缓冲时丢帧计 tx_dropped，发包路径不打日志（日志经 netconsole 又回到发包路径）；链路轮询不存取页寄存器 0x1e（open 时置 0 一次），有链路且没变化的口只读一遍 0x1a、不写 SMAC，open 时与上一轮没有链路的口照 U-Boot 读两遍、模式没变也重置收发两位。DMA 区只认 [0x80000000, 0x80b10000)：缓冲池、空闲表与 RX 队列表照 U-Boot，多出的一段放 RX 队列的环 B（原厂内核 pp_queue_init 记的第二个环，U-Boot 不收、DMA 区不含）与挪出队列表的两个 TX 环（U-Boot 把它们放在队列 1 的环里，分进队列 1 的帧会踩坏发送环）。与原厂内核仍不同、待对照的十三处（SMAC 的 +0xe0、+0xd00、+0xd30，口模式字的 bit25:23，BRG 表，SW+0x04，SW+0x283f0 整字清 0，GEPHY IDO 的温度补偿定时器，速率码 3 算不算有链路，收包时队列 2 的 FFE、word0 的标志位与环 B 交 PON 侧的 netdev，一批一起还描述符与 DMA+0x108 的收完条件，DMA 的 +0x04、+0x20、+0x24、+0x3c，PP+0x2d8，原厂 zx_pon_probe 另写的 SQMG+0x80、SW+0x0c 与 PON+0x128，原厂运行期由 tm.ko 在 plat 之后重写交换各块、只与 plat 比过的几条要再对 tm.ko，它末尾另写的 SW+0x38034 这里不写）列在文件头，原来的第 3 条（SQMG）已照原厂补上。
+与 U-Boot 不同的地方（代码旁各自注明）：收包用中断加 NAPI、也收环 B，还描述符时带环号与 word2 bit1 的标记、队列号取所在队列，还缓冲时带 jumbo 位、信用最多读 2000 次，word1 bit2 置着的帧不交协议栈，DMA 另写中断的四个字（这几处照原厂内核）；没有链路的口也配口、开收发两位，链路起来时双工没变只改速率位，单口复位置回后多等 100 µs，1000M 按全双工配、10M 开口后 500 µs 再开一次（这几处照原厂内核）；0x1a 的速率码 3 原厂算有链路、只是不配，这里当没有链路处理；链路断开时不关收发两位、改回 100M 全双工，与原厂内核也不同，是绕行（原厂在链路断开时清收发两位；照做时拔了线的口只入不出，几个这样的口加上别的积压就到 SQMG 的全局上限；原厂多半靠 SQMG 的配置兜底，SQMG 照原厂配上之后上机判清再定）；交换的 SQMG 缺省照原厂内核运行期的终态配（原厂 zx_pon_probe 另写的 SQMG+0x80 除外）：plat 模块的 switch_sqmg_init（80 组 incfg 与 ocfg、out_all_max、outside_en、multi_out_en）之上再照 tm.ko 的 tm_switch_sqmg_initial（全局各项按字段读改写、逐组的 self_space 与 share_space 两张表、+0x78），模块参数 sqmg=plat|uboot 退回只照 plat 或只照 U-Boot（U-Boot 只配 80 组 incfg 与两个上限），取值不认识时 probe 失败并列出可选值，每次配完打一行各全局字写前、写后的读数；交换源口 0–7 的转发放行位图（BRG+0x3c0+4p）缺省去掉硬件口 8、9（Wi-Fi 的 IDM 口，本驱动不收；U-Boot 与原厂内核都放行，原厂由 IDM 收走，原厂运行期最后由 switch.ko 的 chip_tm_init 写这组位图），模块参数 idm_fwd=1 照 U-Boot 放行，每次打一行各源口 <口>:<写前>><写后>；DMA 区在内核里是 no-map 的 reserved-memory，分两段映射：空闲表、RX 队列表与 TX 环按 Normal-NC，U-Boot 写回这几处缓存行的地方由敲门铃的 writel() 自带的 dma_wmb() 保证先后，缓冲池按 pool= 映射（见上，两段不重叠，没有属性不同的别名）；映射前先核 DMA 区不在 System RAM 里（no-map 保留没生效时 memremap() 会直接给线性映射的地址、不报错）；按次数的轮询上限改成按时间的上限（RED 就绪 200 µs、SQMG 就绪 1 ms、口就绪 1 s；口就绪等不到时不放行、报错，口记为失败、有没有链路照读数报，只在 open 时或 0x1a 的链路与模式变了时再试），能睡的地方睡；BMU 要不到缓冲时丢帧计 tx_dropped，发包路径不打日志（日志经 netconsole 又回到发包路径）；链路轮询不存取页寄存器 0x1e（open 时置 0 一次），有链路且没变化的口只读一遍 0x1a、不写 SMAC，open 时与上一轮没有链路的口照 U-Boot 读两遍、模式没变也重置收发两位。DMA 区只认 [0x80000000, 0x80b10000)：缓冲池、空闲表与 RX 队列表照 U-Boot，多出的一段放 RX 队列的环 B（原厂内核 pp_queue_init 记的第二个环，U-Boot 不收、DMA 区不含）与挪出队列表的两个 TX 环（U-Boot 把它们放在队列 1 的环里，分进队列 1 的帧会踩坏发送环）。与原厂内核仍不同、待对照的十三处（SMAC 的 +0xe0、+0xd00、+0xd30，口模式字的 bit25:23，BRG 表，SW+0x04，SW+0x283f0 整字清 0，GEPHY IDO 的温度补偿定时器，速率码 3 算不算有链路，收包时队列 2 的 FFE、word0 的标志位与环 B 交 PON 侧的 netdev，一批一起还描述符与 DMA+0x108 的收完条件，DMA 的 +0x04、+0x20、+0x24、+0x3c，PP+0x2d8，原厂 zx_pon_probe 另写的 SQMG+0x80、SW+0x0c 与 PON+0x128，原厂运行期由 tm.ko 在 plat 之后重写交换各块、只与 plat 比过的几条要再对 tm.ko，它末尾另写的 SW+0x38034 这里不写）列在文件头，原来的第 3 条（SQMG）已照原厂补上。
 
 复用库：PP 库（613）的 RED 队列写、BMU 使能、TX 环基址、RX 队列表、门铃与发送完成计数、RX 待收数与还描述符；交换库（611）的 SPA、SIPC、SQMG RAM 读写，写序与 U-Boot、原厂 plat 逐笔相同（原厂 tm.ko 的出口写只写命令字与 data0，效果相同）。库里与 U-Boot 写序列不同的初始化函数（pp_dma_init、pp_cla_init、pp_red_init、pp_bmu_init、sw_brg_init、sw_set_svid 等）不用。不用 phylib：四个 PHY 由一个 netdev 共用，经 MDIO 总线直接读写，不 attach（genphy 的 config 会软复位 BMCR，冲掉 IDO 配置）。
 
 MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境变量 ethaddr 写进来），没有时用随机地址并告警。解绑时照 U-Boot 交给 OS 前的停机关掉 PP 的 DMA；关机与重启不停机，最后几行日志还要经 netconsole 发出去。
 
-诊断（开发镜像用，缺省都关）：模块参数 heartbeat=<秒> 每 N 秒打五行：hb（netif_running、carrier、发送计数与丢帧细分、TX 环写指针、门铃数、DMA+0x68 的累计，PP 配好之后再加 BMU 状态字）、hb rx（收包与丢帧计数、中断与 NAPI 次数、各类丢弃、本地的还缓冲信用，PP 配好之后再加 PP 中断状态与屏蔽、八个队列的待收数、各队列各环收过的描述符数）、hb smac（SMAC0–3 的控制字、+0x24 debug 字、+0x70 流控字、发送总帧、发送正确帧、接收总帧）、hb sw（交换的包缓存余量，SPA、BRG、SQMG 的调试计数与 10 个口的转发、入队出队计数；逐口的入队、出队各 16 位，数值与转发计数一样按 8 位回绕；行尾再加 SQMG 的已用缓冲数、四个统计（入队被拒、入队成功、要不到缓冲指针被拒、描述符满丢，名字取自原厂 tm.ko 的打印串）与 SQMG RAM 10 个口各自的出口、入口占用）、hb phy（各 GEPHY 的 BMCR、BMSR、0x1a，有链路的口再加 EEE 通告与 PCS 的 LPI 状态）；寄存器与 PHY 在驱动锁下读进快照、锁外再打。DMA+0x68 读即清，只在发包路径的发送队列锁下读、累加；BMU+0xdc 只在还缓冲时读。模块参数 reinit=<秒>:<smac|sw|pp>[,…] 在开机第几秒依次只重配一块（SMAC 的逐口序列、交换整体复位加配置、PP 与交换整体），每步打一行，用来定位发包停在哪一段；每步前后停、开收包，三块都先把四个口的已配模式作废，中途失败时由链路轮询重开。open 与 stop 各打一行。各字段与各块的原厂出处、证据等级写在 zx_heartbeat() 与 zx_reinit_work() 前的注释里。
+诊断（开发镜像用，缺省都关）：模块参数 heartbeat=<秒> 每 N 秒打五行：hb（netif_running、carrier、发送计数与丢帧细分、TX 环写指针、门铃数、DMA+0x68 的累计，PP 配好之后再加 BMU 状态字）、hb rx（收包与丢帧计数、中断与 NAPI 次数、各类丢弃、本地的还缓冲信用，PP 配好之后再加 PP 中断状态与屏蔽、八个队列的待收数、各队列各环收过的描述符数，最后是缓冲池的映射与每帧耗时的抽样：交协议栈的帧每 61 个取一个，拷贝（含 D-cache 失效）与还描述符、缓冲两段的累计纳秒，用 local_clock() 量）、hb smac（SMAC0–3 的控制字、+0x24 debug 字、+0x70 流控字、发送总帧、发送正确帧、接收总帧）、hb sw（交换的包缓存余量，SPA、BRG、SQMG 的调试计数与 10 个口的转发、入队出队计数；逐口的入队、出队各 16 位，数值与转发计数一样按 8 位回绕；行尾再加 SQMG 的已用缓冲数、四个统计（入队被拒、入队成功、要不到缓冲指针被拒、描述符满丢，名字取自原厂 tm.ko 的打印串）与 SQMG RAM 10 个口各自的出口、入口占用）、hb phy（各 GEPHY 的 BMCR、BMSR、0x1a，有链路的口再加 EEE 通告与 PCS 的 LPI 状态）；寄存器与 PHY 在驱动锁下读进快照、锁外再打。DMA+0x68 读即清，只在发包路径的发送队列锁下读、累加；BMU+0xdc 只在还缓冲时读。模块参数 reinit=<秒>:<smac|sw|pp>[,…] 在开机第几秒依次只重配一块（SMAC 的逐口序列、交换整体复位加配置、PP 与交换整体），每步打一行，用来定位发包停在哪一段；每步前后停、开收包，三块都先把四个口的已配模式作废，中途失败时由链路轮询重开。open 与 stop 各打一行。各字段与各块的原厂出处、证据等级写在 zx_heartbeat() 与 zx_reinit_work() 前的注释里。
 
 已知边界（文件头写明）：netconsole 强制打开 eth0 后最多等 4 s carrier，超时则开机回放按没有 carrier 丢掉；不经自研 U-Boot 的 booti 进内核（如 kexec）时，段落落进 DMA 区会让 no-map 保留失败，probe 随之失败、没有 eth0（安全失败）；发送没有在途上限（DMA+0x68 已在真机上量清是读即清的取走数，照它再加）；收包拷贝、逐个还描述符，收发共用 2048 个缓冲，NAPI 停着时收进来的帧占着缓冲、占光后发包要不到缓冲；四个口都开收包位，交换在 LAN 口之间做二层转发，两个口接到两张网时会把它们桥在一起；交换把每帧广播复制进四个 LAN 口的出口队列，口的发送位开着才出得去；只配有链路的口时，除口 1 的队列（心跳 q 的 p1）外有三个队列各积到约 106 帧，入队与出队之差到 509 时所有口一齐停发，每次开机主机只收到内核的前 171 帧（F7610M 真机，逐口计数；q 的 p 与口的对应除 p1 外未定）；现在四个口都开发送位，停发不再出现（0174 上 F7610M 真机：主机收到 392 行内核日志，SQMG 入队与出队之差一直是 212、有界）；链路断开时不关发送位是绕行（见上）。
 
-层：芯片层（ZX279131）。验证：checkpatch --strict、主机侧单对象编译（W=1）、整机构建与 QEMU 引导模拟。上过 F7610M 真机的（到 0173 为止，那时只配有链路的口，开机后第 171 帧之后发包停住，见已知边界）：只发、链路、开机回放、netconsole、收包位关住、open/stop 两行、四行心跳、链路轮询读两遍与重置发送位、发包路径累加 DMA+0x68；0174 第五轮上过的：没有链路的口配口开发送位（停发不再出现、SQMG 积压有界）、心跳的 p8 与 p9、链路抖动后口 1 恢复发包（那一版断链只留着发送位、不改模式）；分块重配、链路起来时只改速率位、口就绪失败的重试、速率码 3 与 1000M、10M 的处理、单口复位后的 100 µs、配口日志、断链改回 100M 全双工、失败的口只在 open 与链路变化时重试只验到 checkpatch 与编译；0182 的两轮 eth-tx、eth-tput 上过 F7610M 真机的：收包（设备收约 296 Mbps）、第一次 open 时四个口开收发两位（netifd 关了再开之后，没有链路的口只剩发送位、ctl 为 0x0070e202，链路起来时由 zx_port_mode() 置回收发两位）、SQMG 的 sqmg=vendor 与 plat 两种取值、hb sw 行尾的 SQMG 读数（vendor 下口 8、9 只进不出的积压在开机约 4 min 后让 SMAC0、SMAC1 的出口副本被拒、SMAC1 停发，plat 下在 64/64 封顶；源口 0–7 去掉口 8、9 的放行由此而来）；环 B、DMA 中断的四个字、sqmg=uboot、源口 0–7 去掉口 8、9 的放行（idm_fwd）只验到 checkpatch 与编译：整机构建通过，QEMU 引导模拟用 virt 自己的设备树、没有 netfabric 节点，驱动不 probe。
+层：芯片层（ZX279131）。验证：checkpatch --strict、主机侧单对象编译（W=1）、整机构建与 QEMU 引导模拟。上过 F7610M 真机的（到 0173 为止，那时只配有链路的口，开机后第 171 帧之后发包停住，见已知边界）：只发、链路、开机回放、netconsole、收包位关住、open/stop 两行、四行心跳、链路轮询读两遍与重置发送位、发包路径累加 DMA+0x68；0174 第五轮上过的：没有链路的口配口开发送位（停发不再出现、SQMG 积压有界）、心跳的 p8 与 p9、链路抖动后口 1 恢复发包（那一版断链只留着发送位、不改模式）；分块重配、链路起来时只改速率位、口就绪失败的重试、速率码 3 与 1000M、10M 的处理、单口复位后的 100 µs、配口日志、断链改回 100M 全双工、失败的口只在 open 与链路变化时重试只验到 checkpatch 与编译；0182 的两轮 eth-tx、eth-tput 上过 F7610M 真机的：收包（设备收约 296 Mbps）、第一次 open 时四个口开收发两位（netifd 关了再开之后，没有链路的口只剩发送位、ctl 为 0x0070e202，链路起来时由 zx_port_mode() 置回收发两位）、SQMG 的 sqmg=vendor 与 plat 两种取值、hb sw 行尾的 SQMG 读数（vendor 下口 8、9 只进不出的积压在开机约 4 min 后让 SMAC0、SMAC1 的出口副本被拒、SMAC1 停发，plat 下在 64/64 封顶；源口 0–7 去掉口 8、9 的放行由此而来）；环 B、DMA 中断的四个字、sqmg=uboot、源口 0–7 去掉口 8、9 的放行（idm_fwd）、缓冲池的两种映射（pool=wb|wc）与收包耗时抽样只验到 checkpatch 与编译：整机构建通过，QEMU 引导模拟用 virt 自己的设备树、没有 netfabric 节点，驱动不 probe。
 
 ---
 --- a/drivers/net/ethernet/zte/Kconfig
 +++ b/drivers/net/ethernet/zte/Kconfig
-@@ -89,4 +89,16 @@
+@@ -89,4 +89,18 @@
  	  通过参数给出，库不采用原厂默认值；调用前必须确认 PP+0xf0 的
  	  语义、BMU 信用与池容量。本库不实现 SW/IDM 或 netdev。
  
 +config ZTE_ZX279131_ETH
-+	tristate "ZTE ZX279131 以太网（PP 与交换的四个 LAN 口）"
-+	depends on ARM64 && OF && HAS_IOMEM && HAS_DMA && OF_MDIO
++	bool "ZTE ZX279131 以太网（PP 与交换的四个 LAN 口）"
++	depends on ARM64 && OF && HAS_IOMEM && HAS_DMA && OF_MDIO=y
 +	select ZTE_ZX279131_PP
 +	select ZTE_ZX279131_SW
 +	help
@@ -35,6 +35,8 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +	  逐写移植、上过真机），DMA 区是板级 memory-region 给出的
 +	  [0x80000000, 0x80b10000)，链路每秒读一次 GEPHY 的厂商寄存器。
 +	  收发都做，收包用 PP 中断加 NAPI，供内核 netconsole 与协议栈使用。
++	  缓冲池按可缓存映射、直接调 arm64 的 D-cache 维护函数（不导出给
++	  模块），所以只能编进内核。
 +
  endif
 --- a/drivers/net/ethernet/zte/Makefile
@@ -46,7 +48,7 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +obj-$(CONFIG_ZTE_ZX279131_ETH) += zx279131-eth.o
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279131-eth.c
-@@ -0,0 +1,2615 @@
+@@ -0,0 +1,2772 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * 中兴微 ZX279131 的以太网：包处理器（PP）、交换（SW）的四个 LAN 口
@@ -83,7 +85,8 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 + *     丢、计 tx_dropped。
 + *   - 诊断（开发镜像用，缺省都关）：模块参数 heartbeat=<秒> 每 N 秒打五行
 + *     计数与状态（zx_heartbeat()），reinit=<秒>:<块>[,…] 在开机第几秒依次只重
-+ *     配一块（zx_reinit_work()）；open 与 stop 各打一行。
++ *     配一块（zx_reinit_work()）；open 与 stop 各打一行。收包计数与每帧耗时
++ *     的抽样（每 61 帧三次 local_clock()）常开，只在心跳里打出。
 + *
 + * 与 U-Boot 不同的地方（各自在代码旁注明）：
 + *   - 收包用中断加 NAPI（U-Boot 轮询），也收环 B；还描述符时带环号与
@@ -95,9 +98,12 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 + *     不复位；单口复位置回后多等 100 µs：这三处照原厂内核。链路断开时
 + *     不关收发两位、改回 100M 全双工，与原厂内核也不同，是绕行。都见
 + *     zx_port_update()、zx_port_config()；
-+ *   - DMA 区在内核里是 no-map 的 reserved-memory，按 Normal-NC 映射
-+ *     （ioremap_wc）：CPU 写不经 D-cache，U-Boot 里写回缓存行的几处（空闲表、
-+ *     帧、描述符）在这里由敲门铃的 writel() 自带的屏障保证先后；
++ *   - DMA 区在内核里是 no-map 的 reserved-memory。空闲表、RX 队列表与 TX
++ *     环按 Normal-NC 映射（ioremap_wc）：CPU 写不经 D-cache，U-Boot 里写回
++ *     这几处缓存行的地方在这里由敲门铃的 writel() 自带的屏障保证先后。
++ *     缓冲池缺省按 Normal WB 映射（可缓存，同原厂内核与 U-Boot），收包读
++ *     帧之前、发包写帧之后按帧维护 D-cache；模块参数 pool=wc 退回
++ *     Normal-NC 映射、不做 cache 维护。见 zx_map_dma()、zx_pool_read()；
 + *   - DMA 区多出 [0x80a80000, 0x80b10000)，放 RX 队列的环 B 与挪出队列表的两
 + *     个 TX 环（见 ZX_DMA_BASE 前）；
 + *   - 轮询有上限的地方用按时间的上限（readl_poll_timeout），能睡的地方睡；
@@ -172,10 +178,11 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 + *     PHY 从断电起来时千兆自协商约 3 s，超过 4 s 时开机积压的日志在链路
 + *     起来之前回放、按没有 carrier 全丢，这段只能从 ramoops 取。
 + *   - 不经自研 U-Boot 的 booti 进内核（如从原厂 Linux kexec）时，若有段落
-+ *     落进 DMA 区，no-map 保留失败（-EBUSY），这段留在线性映射里，
-+ *     devm_ioremap_wc() 对已映射的 RAM 报 WARN、返回 NULL，probe 失败、没有
-+ *     eth0 与 netconsole。这是安全失败：PP 不会写进内核在用的内存（评审的
-+ *     静态分析，没上过真机）。
++ *     落进 DMA 区，no-map 保留失败（-EBUSY），这段仍是线性映射里的 System
++ *     RAM。zx_map_dma() 见 DMA 区与 System RAM 相交就拒绝（memremap() 遇到
++ *     System RAM 直接给线性映射的地址、不报错），probe 失败、没有 eth0 与
++ *     netconsole。这是安全失败：PP 不会写进内核在用的内存（静态分析，没
++ *     上过真机）。
 + *   - 发送不跟踪完成、没有在途上限：512 项的 TX 环在 PP 不取描述符时会被
 + *     套圈。DMA+0x68 已在真机上量清是读即清的取走数（见 zx_heartbeat() 的
 + *     done），在途上限照它再加。
@@ -209,15 +216,18 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +
 +#include <linux/bitfield.h>
 +#include <linux/bitops.h>
++#include <linux/cacheflush.h>
 +#include <linux/delay.h>
 +#include <linux/etherdevice.h>
 +#include <linux/ethtool.h>
 +#include <linux/interrupt.h>
 +#include <linux/io.h>
 +#include <linux/iopoll.h>
++#include <linux/ioport.h>
 +#include <linux/jiffies.h>
 +#include <linux/mdio.h>
 +#include <linux/mii.h>
++#include <linux/mm.h>
 +#include <linux/module.h>
 +#include <linux/mutex.h>
 +#include <linux/netdevice.h>
@@ -229,6 +239,7 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +#include <linux/phy.h>
 +#include <linux/platform_device.h>
 +#include <linux/rtnetlink.h>
++#include <linux/sched/clock.h>
 +#include <linux/slab.h>
 +#include <linux/string.h>
 +#include <linux/timekeeping.h>
@@ -361,6 +372,7 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +#define ZX_RXQ_OFF		0x00a00000
 +#define ZX_TX_UP_RING_OFF	0x00b00000
 +#define ZX_TX_RING_OFF		0x00b08000
++#define ZX_TBL_OFF		ZX_FREELIST_OFF	/* 前面是两个池，后面是表与环 */
 +#define ZX_BUFS			2048
 +#define ZX_JBUFS		512
 +#define ZX_BUF_SHIFT		11
@@ -375,6 +387,7 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +#define ZX_RX_DESC_SIZE		ZX279131_PP_RX_DESC_SIZE
 +#define ZX_RX_W1_SKIP		BIT(2)		/* 原厂不交协议栈，见 zx_rx_one() */
 +#define ZX_RX_W2_MARKED		BIT(1)		/* 还描述符时分开数，见 zx_rx_one() */
++#define ZX_RX_TSAMPLE		61		/* 耗时抽样的间隔，见 zx_rx_one() */
 +
 +/* 轮询上限：U-Boot 按次数的（SQMG 5 次、BMU 4 次）在库里或下面照写 */
 +#define ZX_BMU_POLLS		4	/* 0x8800b248 */
@@ -407,6 +420,13 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +module_param(sqmg, charp, 0444);
 +MODULE_PARM_DESC(sqmg, "交换 SQMG 的配置：vendor（缺省，原厂内核运行期的终态，+0x80 除外）、plat（只照原厂 plat 模块）、uboot（只照原厂 U-Boot）；见 zx_sqmg_init()");
 +
++enum { ZX_POOL_WB, ZX_POOL_WC };
++static const char * const zx_pool_modes[] = { "wb", "wc" };
++
++static char *pool_param = "wb";
++module_param_named(pool, pool_param, charp, 0444);
++MODULE_PARM_DESC(pool, "缓冲池的映射：wb（缺省，Normal WB 可缓存，收发按帧维护 D-cache）、wc（Normal-NC，不经 cache）；见 zx_map_dma()");
++
 +static bool idm_fwd;
 +module_param(idm_fwd, bool, 0444);
 +MODULE_PARM_DESC(idm_fwd, "交换源口 0–7 是否放行转发到口 8、9（Wi-Fi 的 IDM 口）：0 不放行（缺省，本驱动不收 IDM），1 照 U-Boot 放行（原厂运行期也放行）；见 zx_brg_isolate_idm()");
@@ -424,7 +444,11 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +	struct device *dev;
 +	struct net_device *ndev;
 +	void __iomem *pp, *sw, *rst, *pon, *topcrm, *lsp1crpm, *pon_reg0;
-+	void __iomem *dma;		/* DMA 区的 Normal-NC 映射 */
++	/* DMA 区的两段映射，见 zx_map_dma()；缓冲池按 pool_mode 二者取一 */
++	void __iomem *tbl;		/* 表与环，Normal-NC，经 zx_tbl() 取址 */
++	void *pool;			/* pool=wb：缓冲池，Normal WB */
++	void __iomem *pool_wc;		/* pool=wc：缓冲池，Normal-NC */
++	int pool_mode;			/* ZX_POOL_*，probe 时按模块参数 pool 定 */
 +	u32 dma_base;			/* DMA 区的物理地址，也是 PP 用的地址 */
 +	struct mii_bus *mdio;
 +	u8 phy[ZX_PORTS];
@@ -457,6 +481,9 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +	u32 rx_irqs, rx_polls, rx_resched;
 +	u32 rx_got[ZX_RX_RINGS][ZX_RXQS];
 +	u32 rx_bad, rx_jumbo, rx_skip, rx_nomem, rx_nocredit, rx_relbusy, rx_qmis;
++	/* 诊断：收包每帧的耗时抽样（NAPI 里加），见 zx_rx_one() */
++	u32 rx_tframes, rx_tsamples;
++	u64 rx_cp_ns, rx_rel_ns;
 +
 +	/* 诊断：分块重配的计划，probe 时解析，见 zx_reinit_work() */
 +	struct delayed_work reinit_work;
@@ -669,10 +696,79 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +	writel(1, priv->pp + ZX_PP_CLA(0x8c));			/* 0x8800b640 */
 +}
 +
++/* DMA 区偏移 off（空闲表、RX 队列表、TX 环，不小于 ZX_TBL_OFF）的地址 */
++static void __iomem *zx_tbl(struct zx279131_eth *priv, u32 off)
++{
++	return priv->tbl + off - ZX_TBL_OFF;
++}
++
++/*
++ * 缓冲 bp 里的帧（缓冲 +0x10 起 len 字节）读出、写入。PP 与 CPU 的
++ * cache 不一致：原厂内核的缓冲池在线性映射里、可缓存，收包读帧前
++ * 按帧失效（pp_net_rx .text+0x4380，dma_cache_map_area 的
++ * FROM_DEVICE），发包拷完按帧写回并失效（pp_data_raw_send
++ * .text+0x3780，dma_cache_flush_range），亲验反汇编；不一致是据此推
++ * 断，没找到原厂开 CCI 一类一致性的写入。
++ *
++ * pool=wb 时照原厂：
++ *   - 读：dcache_inval_poc() 丢掉这一段的缓存行，再 memcpy。调用者已
++ *     用 readl() 读过待收数（之后的读不会提前），描述符给出的缓冲号
++ *     与长度是这之后读的，PP 那时已写完这一帧；失效的地址由描述符里
++ *     的缓冲号算出，这个地址依赖保证 dc 指令在读到描述符之后才执行
++ *     （没有屏障时按 VA 的 dc 与 Normal-NC 的读之间可以乱序）。可缓存
++ *     映射允许 CPU 投机地把池里任何一行读进来（包括 PP 正在写的缓
++ *     冲），所以失效放在知道这一帧写完之后、读之前。
++ *     dcache_inval_poc() 末尾的 dsb sy 让失效先于随后的读完成。首尾不满
++ *     一行时它用 dc civac（写回并失效）：池里没有脏行（下一条），写回
++ *     不会盖掉 PP 写的帧；帧不越过缓冲尾（len 不超过 ZX_BUF_DATA_MAX），
++ *     不碰相邻缓冲；
++ *   - 写：memcpy 之后 dcache_clean_inval_poc() 写回并失效，池里不留
++ *     CPU 的脏行（也不留这几行），末尾的 dsb sy 让帧先于随后的描述
++ *     符与门铃到达内存。
++ * pool=wc 时是 Normal-NC 映射，用 memcpy_fromio()、memcpy_toio()，不经
++ * cache，供与 wb 对照。
++ *
++ * 两个维护函数（arch/arm64/mm/cache.S）的用法同流式 DMA 的
++ * arch_sync_dma_for_cpu()（arch/arm64/mm/dma-mapping.c，收用
++ * dcache_inval_poc()）；发包照原厂用写回并失效，主线的
++ * arch_sync_dma_for_device() 只写回。它们不导出给模块，本驱动只能编
++ * 进内核（Kconfig 是 bool），drivers/irqchip/irq-gic-v5-irs.c 也是编进
++ * 内核、直接调它们。
++ */
++static void zx_pool_read(struct zx279131_eth *priv, void *dst, u32 bp,
++			 unsigned int len)
++{
++	unsigned long off = ZX_POOL_OFF + (bp << ZX_BUF_SHIFT) + ZX_BUF_HEAD;
++	void *src;
++
++	if (priv->pool_mode == ZX_POOL_WC) {
++		memcpy_fromio(dst, priv->pool_wc + off, len);
++		return;
++	}
++	src = priv->pool + off;
++	dcache_inval_poc((unsigned long)src, (unsigned long)src + len);
++	memcpy(dst, src, len);
++}
++
++static void zx_pool_write(struct zx279131_eth *priv, u32 bp, const void *src,
++			  unsigned int len)
++{
++	unsigned long off = ZX_POOL_OFF + (bp << ZX_BUF_SHIFT) + ZX_BUF_HEAD;
++	void *dst;
++
++	if (priv->pool_mode == ZX_POOL_WC) {
++		memcpy_toio(priv->pool_wc + off, src, len);
++		return;
++	}
++	dst = priv->pool + off;
++	memcpy(dst, src, len);
++	dcache_clean_inval_poc((unsigned long)dst, (unsigned long)dst + len);
++}
++
 +/*
 + * BMU（0x8800b0a8）：空闲表填 16 位大端的缓冲号，再把各基址交给 PP。U-Boot
-+ * 在这之间写回空闲表所在的缓存行；这里的映射不经缓存，writel() 自带的
-+ * 屏障保证空闲表先于基址寄存器到达。
++ * 在这之间写回空闲表所在的缓存行；这里空闲表的映射不经缓存，
++ * writel() 自带的屏障保证空闲表先于基址寄存器到达。
 + */
 +static void zx_bmu_init(struct zx279131_eth *priv)
 +{
@@ -684,10 +780,10 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +	writel(0x0104c040, priv->pp + ZX_PP_BMU(0x08));		/* 0x8800b0e8 */
 +	writel(0x3f, priv->pp + ZX_PP_BMU(0x58));		/* 0x8800b0f0 */
 +	writel(0xf, priv->pp + ZX_PP_BMU(0x5c));			/* 0x8800b120 */
-+	list = priv->dma + ZX_FREELIST_OFF;			/* 0x8800b13c */
++	list = zx_tbl(priv, ZX_FREELIST_OFF);			/* 0x8800b13c */
 +	for (i = 0; i < ZX_BUFS; i++)
 +		iowrite16be(i, list + 2 * i);
-+	list = priv->dma + ZX_JFREELIST_OFF;			/* 0x8800b15c */
++	list = zx_tbl(priv, ZX_JFREELIST_OFF);			/* 0x8800b15c */
 +	for (i = 0; i < ZX_JBUFS; i++)
 +		iowrite16be(i, list + 2 * i);
 +	writel(priv->dma_base + ZX_POOL_OFF, priv->pp + ZX_PP_POOL);	/* 0x8800b19c */
@@ -1516,12 +1612,20 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 + *     基址、帧不收，还缓冲、计 jumbo。
 + * 缓冲号越界（普通池 2048、jumbo 池 512）时只还描述符、计 bad（同两边）；
 + * 长度不到以太网头或超过缓冲时丢、计 bad（U-Boot 也丢过长的）。帧在普
-+ * 通池里缓冲 +0x10 处，拷进 napi_alloc_skb() 的 skb，要不到 skb 时丢、计 nomem。
++ * 通池里缓冲 +0x10 处，经 zx_pool_read() 拷进 napi_alloc_skb() 的 skb，要不到 skb
++ * 时丢、计 nomem。
 + *
-+ * 次序：待收数是 readl() 读的，它之后的读不会提前，读到的描述符与帧都
-+ * 是 PP 写完的；帧拷完之后 dma_mb() 才还描述符与缓冲，PP 重用缓冲时这
-+ * 边的读已经完成（映射是 Normal-NC，还的两笔是寄存器写，writel() 只对前
-+ * 面的写排序）。
++ * 次序：待收数是 readl() 读的，它之后的读不会提前，读到的描述符
++ * （Normal-NC）是 PP 写完的，帧的缓存行在知道缓冲号之后才失效（见
++ * zx_pool_read()）；帧拷完之后 dma_mb() 才还描述符与缓冲，PP 重用缓冲
++ * 时这边的读已经完成（还的两笔是寄存器写，writel() 只对前面的写排
++ * 序）。
++ *
++ * 耗时抽样（诊断，hb rx 的 ts、cpns、relns）：交协议栈的帧每
++ * ZX_RX_TSAMPLE 个取一个，用 local_clock() 量两段：拷贝（含 D-cache 失
++ * 效）、还描述符与缓冲（含 dma_mb()）；只在 NAPI 里加，心跳不加锁读。
++ * 间隔取 61，与 NAPI 权重 64 互素：满载时每次 poll 收满 64 帧，抽中的
++ * 帧在一次 poll 里的位置轮换，不总落在 poll 开头 cache 最冷的那一帧。
 + */
 +static void zx_rx_one(struct zx279131_eth *priv, unsigned int q,
 +		      unsigned int ring)
@@ -1530,9 +1634,10 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +	struct sk_buff *skb = NULL;
 +	void __iomem *desc;
 +	u32 w0, w1, w2, w3, bp, len;
-+	bool jumbo, marked;
++	bool jumbo, marked, timed = false;
++	u64 t0 = 0, t1 = 0;
 +
-+	desc = priv->dma + ZX_RXQ_OFF + ring * ZX_RXQ_RING_B +
++	desc = zx_tbl(priv, ZX_RXQ_OFF) + ring * ZX_RXQ_RING_B +
 +	       q * ZX_RXQ_STRIDE + priv->rx_rd[ring][q] * ZX_RX_DESC_SIZE;
 +	priv->rx_rd[ring][q] = (priv->rx_rd[ring][q] + 1) % ZX_RX_DESCS;
 +	w0 = readl_relaxed(desc);
@@ -1565,8 +1670,12 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +	} else {
 +		skb = napi_alloc_skb(&priv->napi, len);
 +		if (skb) {
-+			memcpy_fromio(skb_put(skb, len), priv->dma + ZX_POOL_OFF +
-+				      (bp << ZX_BUF_SHIFT) + ZX_BUF_HEAD, len);
++			timed = !(++priv->rx_tframes % ZX_RX_TSAMPLE);
++			if (timed)
++				t0 = local_clock();
++			zx_pool_read(priv, skb_put(skb, len), bp, len);
++			if (timed)
++				t1 = local_clock();
 +		} else {
 +			zx_count(&priv->rx_nomem);
 +			DEV_STATS_INC(ndev, rx_dropped);
@@ -1577,6 +1686,11 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +	zx_bmu_free(priv, bp, jumbo);
 +	if (!skb)
 +		return;
++	if (timed) {
++		WRITE_ONCE(priv->rx_rel_ns, priv->rx_rel_ns + local_clock() - t1);
++		WRITE_ONCE(priv->rx_cp_ns, priv->rx_cp_ns + t1 - t0);
++		zx_count(&priv->rx_tsamples);
++	}
 +	skb->protocol = eth_type_trans(skb, ndev);
 +	DEV_STATS_INC(ndev, rx_packets);
 +	DEV_STATS_ADD(ndev, rx_bytes, len);
@@ -1799,7 +1913,7 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +{
 +	struct zx279131_eth *priv = netdev_priv(ndev);
 +	unsigned int len = skb->len;
-+	void __iomem *desc, *buf;
++	void __iomem *desc;
 +	int bp;
 +
 +	/* 没有链路时帧出不了口，不占缓冲与描述符（netpoll 不看 carrier） */
@@ -1820,10 +1934,9 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +		DEV_STATS_INC(ndev, tx_errors);
 +		goto drop;
 +	}
-+	desc = priv->dma + ZX_TX_RING_OFF + priv->tx_wr * ZX_TX_DESC_SIZE;
++	desc = zx_tbl(priv, ZX_TX_RING_OFF) + priv->tx_wr * ZX_TX_DESC_SIZE;
 +	priv->tx_wr = (priv->tx_wr + 1) % ZX_TX_DESCS;		/* 0x8800bcd0 */
-+	buf = priv->dma + ZX_POOL_OFF + (bp << ZX_BUF_SHIFT) + ZX_BUF_HEAD;
-+	memcpy_toio(buf, skb->data, len);			/* 0x8800bb54 */
++	zx_pool_write(priv, bp, skb->data, len);		/* 0x8800bb54 */
 +	/*
 +	 * 0x8800bcfc–0x8800bd14 的常量，0x8800bb58–0x8800bb84 填缓冲号、长度与
 +	 * 数据偏移 0x10
@@ -1837,8 +1950,9 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +	writel_relaxed(4, desc + 0x18);
 +	writel_relaxed(0, desc + 0x1c);
 +	/*
-+	 * writel() 先做 dma_wmb()：帧与描述符先于门铃对 PP 可见（U-Boot 在这里
-+	 * 写回缓存行）
++	 * writel() 先做 dma_wmb()：描述符（Normal-NC）与 pool=wc 时的帧先于门铃对
++	 * PP 可见；pool=wb 时帧已由 zx_pool_write() 写回到内存（U-Boot 在这里写回
++	 * 缓存行）
 +	 */
 +	zx279131_pp_tx_doorbell(priv->pp, ZX_TXQ, 1);		/* 0x8800b500 */
 +	zx_count(&priv->tx_sub);
@@ -1912,7 +2026,12 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 + *     补丁 0022 一条真机验过）；
 + *   got：各队列收掉的描述符数，<环 A>,<环 B>，q = 0–7。PP 写进队列的数是
 + *     pend 加 got（只在描述符还成功时成立，relbusy 为 0）。各口收到的帧数
-+ *     是 hb smac 的 rxf。
++ *     是 hb smac 的 rxf；
++ *   pool：缓冲池的映射（模块参数 pool，wb 或 wc）；ts、cpns、relns：每帧
++ *     耗时的抽样（见 zx_rx_one()），依次是抽过的帧数、拷贝（含 D-cache
++ *     失效）与还描述符和缓冲两段的累计纳秒。两次心跳之差相除就是这
++ *     段时间里每帧两段的平均耗时；ts 不涨说明这段时间交协议栈的帧不
++ *     到一个抽样间隔。
 + *
 + * hb smac：SMAC0–3 各一组 <口>:ctl/dbg/flow/txf/txg/rxf，SMACn 在 SW+0x40000·(n+1)。
 + *   ctl：+0x00 控制字（bit0 收、bit1 发、bit15:13 速率与双工）；
@@ -2177,6 +2296,9 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +		len += scnprintf(buf + len, sizeof(buf) - len, "%s%u,%u",
 +				 i ? "/" : "", READ_ONCE(priv->rx_got[0][i]),
 +				 READ_ONCE(priv->rx_got[1][i]));
++	scnprintf(buf + len, sizeof(buf) - len, " pool=%s ts=%u cpns=%llu relns=%llu",
++		  zx_pool_modes[priv->pool_mode], READ_ONCE(priv->rx_tsamples),
++		  READ_ONCE(priv->rx_cp_ns), READ_ONCE(priv->rx_rel_ns));
 +	netdev_info(ndev, "hb rx pkt=%lu byte=%lu drop=%lu err=%lu mode=%s%d irq=%u poll=%u resched=%u bad=%u jumbo=%u skip=%u nomem=%u nocred=%u relbusy=%u qmis=%u credit=%u%s\n",
 +		    DEV_STATS_READ(ndev, rx_packets),
 +		    DEV_STATS_READ(ndev, rx_bytes),
@@ -2494,6 +2616,16 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 + * 个 TX 环。各基址都经寄存器交给 PP、描述符里只有缓冲号，换起点在原理
 + * 上可行，但没上过真机。PP 直接用物理地址（这颗 SoC 没有 IOMMU，DT 也没
 + * 有 dma-ranges）。
++ *
++ * 分两段映射，两段不重叠，同一物理地址不会有属性不同的两个映射：
++ *   - [ZX_TBL_OFF, ZX_DMA_SIZE)（空闲表、RX 队列表、两个 TX 环）按 Normal-NC
++ *     （ioremap_wc）；
++ *   - [0, ZX_TBL_OFF)（普通池与 jumbo 池）按模块参数 pool：wb（缺省）用
++ *     memremap(MEMREMAP_WB)，no-map 的区不在线性映射里，它经 ioremap_cache()
++ *     另建一个 Normal WB 映射；wc 用 ioremap_wc。cache 维护见 zx_pool_read()。
++ * no-map 保留没生效时（见文件头已知边界）这段是 System RAM，memremap()
++ * 会直接给线性映射里的地址、不报错，PP 就会写进内核在用的内存，所以
++ * 先拒绝。
 + */
 +static int zx_map_dma(struct zx279131_eth *priv)
 +{
@@ -2509,10 +2641,28 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +				     "DMA 区 %pR 不是驱动的布局 [0x%08x, 0x%08x)\n",
 +				     &res, ZX_DMA_BASE,
 +				     ZX_DMA_BASE + ZX_DMA_SIZE);
++	if (region_intersects(res.start, resource_size(&res),
++			      IORESOURCE_SYSTEM_RAM,
++			      IORES_DESC_NONE) != REGION_DISJOINT)
++		return dev_err_probe(dev, -EBUSY,
++				     "DMA 区 %pR 与 System RAM 相交（no-map 保留没生效），不用它\n",
++				     &res);
 +	priv->dma_base = res.start;
-+	priv->dma = devm_ioremap_wc(dev, res.start, resource_size(&res));
-+	if (!priv->dma)
-+		return -ENOMEM;
++	priv->tbl = devm_ioremap_wc(dev, res.start + ZX_TBL_OFF,
++				    ZX_DMA_SIZE - ZX_TBL_OFF);
++	if (!priv->tbl)
++		return dev_err_probe(dev, -ENOMEM, "表与环按 Normal-NC 映射失败\n");
++	if (priv->pool_mode == ZX_POOL_WC) {
++		priv->pool_wc = devm_ioremap_wc(dev, res.start, ZX_TBL_OFF);
++		if (!priv->pool_wc)
++			return dev_err_probe(dev, -ENOMEM,
++					     "缓冲池按 Normal-NC 映射失败\n");
++		return 0;
++	}
++	priv->pool = devm_memremap(dev, res.start, ZX_TBL_OFF, MEMREMAP_WB);
++	if (IS_ERR(priv->pool))
++		return dev_err_probe(dev, PTR_ERR(priv->pool),
++				     "缓冲池按 Normal WB 映射失败\n");
 +	return 0;
 +}
 +
@@ -2535,6 +2685,11 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +		return dev_err_probe(dev, -EINVAL,
 +				     "模块参数 sqmg=%s 不认识，可选 vendor（缺省）、plat、uboot\n",
 +				     sqmg);
++	priv->pool_mode = sysfs_match_string(zx_pool_modes, pool_param);
++	if (priv->pool_mode < 0)
++		return dev_err_probe(dev, -EINVAL,
++				     "模块参数 pool=%s 不认识，可选 wb（缺省）、wc\n",
++				     pool_param);
 +	mutex_init(&priv->lock);
 +	INIT_DELAYED_WORK(&priv->link_work, zx279131_eth_link_work);
 +	INIT_DELAYED_WORK(&priv->hb_work, zx_heartbeat);
@@ -2612,6 +2767,10 @@ MAC 取设备树的 local-mac-address（U-Boot 按 /aliases/ethernet0 从环境�
 +		netdev_info(ndev, "PP DMA 区 [0x%08x, 0x%08x)，收包用中断 %d，MAC %pM\n",
 +			    priv->dma_base, priv->dma_base + ZX_DMA_SIZE,
 +			    priv->irq, ndev->dev_addr);
++	netdev_info(ndev, "缓冲池 pool=%s：%s\n", zx_pool_modes[priv->pool_mode],
++		    priv->pool_mode == ZX_POOL_WB ?
++		    "Normal WB，收包读帧前失效、发包写帧后写回并失效 D-cache" :
++		    "Normal-NC，不经 D-cache");
 +	if (heartbeat)
 +		queue_delayed_work(system_power_efficient_wq, &priv->hb_work,
 +				   secs_to_jiffies(heartbeat));
