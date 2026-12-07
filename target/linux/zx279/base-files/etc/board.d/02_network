@@ -21,10 +21,11 @@ zte,f7615mv3)
 		ipaddr "192.168.76.15" netmask "255.255.255.0"
 	;;
 zte,f7610m)
-	# eth0 是四个 LAN 口共用的 netdev（补丁 614），这一版只发不收、给内核 netconsole 用（设备树 bootargs 的 netconsole=…/eth0,…）。
+	# eth0 是四个 LAN 口共用的 netdev（补丁 614），收发都做；内核 netconsole 也从它发（设备树 bootargs 的 netconsole=…/eth0,…）。
 	# 不叫 lan：config_generate 给 lan 一律建网桥 br-lan，eth0 进了网桥 netconsole 就停发（netconsole 收到 NETDEV_JOIN 停用目标）；preinit 与 failsafe 也只认 lan，所以都不碰 eth0。
-	# proto none：netifd 只把 eth0 拉起来、不配地址，netconsole 的源地址 192.168.76.10 在命令行里给；收包做好后再改成静态地址。
-	ucidef_set_interface "netconsole" device "eth0" protocol "none"
+	# 静态 192.168.76.10/24：同 netconsole 的源地址与自研 U-Boot 环境的 ipaddr，实验网段上主机（服务地址 192.168.76.2）经它 ping、ssh 设备；不设网关与 DNS。dropbear 照 OpenWrt 缺省监听所有接口，镜像里没有防火墙与 DHCP、RA 服务（不装 firewall4、dnsmasq、odhcpd），这个接口不用另开端口。
+	ucidef_set_interface "mgmt" device "eth0" protocol "static" \
+		ipaddr "192.168.76.10" netmask "255.255.255.0"
 	;;
 esac
 
