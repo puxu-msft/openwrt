@@ -654,6 +654,43 @@
 			status = "disabled";
 		};
 
+		/*
+		 * 两路 I2C：地址、中断、时钟与复位取自原厂运行时设备树的 i2c@14f03000、i2c@14f04000
+		 * （zte,zx-i2c，SPI 0x2b、0x2c，时钟 i2c0_clk/i2c1_clk）；工作时钟按原厂 zx_i2c_probe
+		 * 选 25 MHz。引脚复用不在这里选：p0-8、p0-9 同时是 PWM 的脚，由板级文件按实际接法定。
+		 */
+		i2c0: i2c@14f03000 {
+			compatible = "zte,zx279133-i2c";
+			reg = <0x0 0x14f03000 0x0 0x1000>;
+			interrupts = <GIC_SPI 43 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&lsp1_clk ZX279133_LSP1_CLK_I2C0_PCLK>,
+				 <&lsp1_clk ZX279133_LSP1_CLK_I2C0_WCLK>;
+			clock-names = "pclk", "wclk";
+			assigned-clocks = <&lsp1_clk ZX279133_LSP1_CLK_I2C0_WCLK>;
+			assigned-clock-parents = <&topcrm ZX279133_TOPCRM_CLK_LSP1_25M>;
+			resets = <&lsp1_clk ZX279133_LSP1_RESET_I2C0>;
+			clock-frequency = <100000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		i2c1: i2c@14f04000 {
+			compatible = "zte,zx279133-i2c";
+			reg = <0x0 0x14f04000 0x0 0x1000>;
+			interrupts = <GIC_SPI 44 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&lsp1_clk ZX279133_LSP1_CLK_I2C1_PCLK>,
+				 <&lsp1_clk ZX279133_LSP1_CLK_I2C1_WCLK>;
+			clock-names = "pclk", "wclk";
+			assigned-clocks = <&lsp1_clk ZX279133_LSP1_CLK_I2C1_WCLK>;
+			assigned-clock-parents = <&topcrm ZX279133_TOPCRM_CLK_LSP1_25M>;
+			resets = <&lsp1_clk ZX279133_LSP1_RESET_I2C1>;
+			clock-frequency = <100000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
 		pwm: pwm@14f10000 {
 			compatible = "zte,zx279133-pwm";
 			reg = <0x0 0x14f10000 0x0 0x1000>;
