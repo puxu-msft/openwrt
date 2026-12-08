@@ -1,0 +1,1166 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] misc: gn28l9x: Semtech GN28L96/GN28L97 光前端驱动
+
+PON BOSA 里的突发模式激光驱动加限幅放大器，经 I2C 的 A2 页（0x51）访问。探测时先把 tx-disable 脚驱动成关断、再置 Soft TX Disable（A2 0x6E bit6），读 ID 页的型号串；DDM（A2 0x60–0x69，SFF-8472 内部校准）进 hwmon（温度、电压、偏置、发光与收光功率）；配置表（1024 字节加 CRC32）从 nvmem 单元 calibration 只读取，经 sysfs 的 table 写 1 时才写进芯片，写序照原厂 GN28L96.ko 的 init_GN25L95（表 0x82–0x86 由两段合成表拆出、下半页、表 0x81、0x80、上半页），写入掩码逐字节照抄原厂；0x6E 只写 Soft TX Disable，不做原厂加载末尾的清除，不写口令区；A0 页由表的前 256 字节经 sysfs 的 a0 提供。加载末尾照原厂 init_module 关掉表 0x80 的 0x87 bit5（原厂日志 close longser，推断是长发光）并读回核对，核不过算加载失败；导出 gn28l9x_tx_arm_check() 给 PON MAC 在放行发射前只读核对一次（本驱动这次开机写过表、芯片里的加载标记——表 0x81 的 0x88 = 0x6a——现读也对、bit5 为 0；芯片热复位后会留着上次写表的状态，所以软件标志与硬件读数都要对），gn28l9x_tx_set() 给 PON MAC 开关发射（PON MAC 是发射的唯一所有者；开时先做同样的核对，再清 Soft TX Disable、最后放开 tx-disable 脚并读回，关时先驱动脚再置软件位）；PON MAC 开着发射时写 table 返回 -EBUSY；禁用 sysfs 解绑（解绑会放掉 tx-disable 脚，用户态就能重新申请并拉低）。加载标记的依据：原厂从不读 0x81:0x88，它是 init_GN25L95@0x1824–0x1830 写序的最后一步；本机观测过一次加载前为 0x00（试验 pon-bosa），加载后与热复位后为 0x6a；拿它当“加载过”的标记是我方推断，与软件标志合起来才用。本驱动面向用户态的只有读（tx_state），没有发射开关。debugfs（gn28l9x/<设备>/）的 pages 依次读各页，load_mismatch 列出最近一次加载里写后读回不一致的全部字节。判定 tx-disable 脚去向用的 debugfs tx_pin_probe 只在试验 pon-e3、pon-e4 里存在过，判定做完已删（结果：GPIO34 接 GN28L97 的 TX_DISABLE，zte-f7615mv3 的 docs/15-PON-XGPON.md §5.7）。没加载表时 hwmon 返回 -ENODATA（DDM 读出全 0，不是测量值）。remove 与关机时再关一次发射。
+
+与原厂核对（F7615MV3）：原厂 GN28L96.ko 的 init_module（读 ID 页、读 0x81:0x89 判无 EEPROM；init_GN25L95 之后的 close longser：0x81:0x8D=0、0x80:0x87 清 bit5、0x81:0x8D=1、run_iic_to_flash）、init_GN25L95、load_A2_Table_to_GN25L95（各表的数据来源与右移）、bob_i2c_writes_GN25L95（掩码只管写不写、每字节 3 ms）、.rodata 的 8 张写入掩码；optical.ko 的 GetOptical*_Default（DDM 地址与换算）。出处与逐条证据在 zte-f7615mv3 的 docs/15-PON-XGPON.md 第 5 节。
+
+类别：长远可用方案；根因在我方（缺驱动）。适用范围：寄存器访问、DDM 与发射关断是器件通用（GN28L96/GN28L97）；配置表的格式（1024 字节加 CRC32、各段的拆法）是中兴的，写序与掩码只在 F7615MV3 的原厂驱动上核过。与原厂不同：close longser 不看区域码、总做，改完不存回 flash；不写 0x7B–0x7E（原厂写 FF）；不做原厂 init_module 末尾第二次清 0x6E bit6（等于开发射）。边界：表 0x80、0x81 与合成表的字段含义未解（数据手册要签 NDA），照原厂写值；开发射不在本驱动里；配置表只在用户态写 table 时加载，开机不自动加载（接 PON MAC 时再定）。
+验证层级：真机（F7615MV3，试验 pon-bosa2，2026-12-08 02:30–02:32，captures/20261208-pon-bosa/）：探测读到 tx-disable 脚原为输出 1、0x6E = 0xC0，驱动后仍是关断；ID 页 `GN28L97_A5`；nvmem 单元 1028 字节、CRC 对；写表约 3 s，读回有字节与写值不同（当时的日志每页只打前 8 个、探针又截了尾，个数不可靠）；写表后 0x6E = 0xC2（RX_LOS 置位，没接光纤），DDM 45.8 °C、3.336 V、偏置 0、发光 0、收光 0.1 µW，0x71/0x75 报收光低告警；0x50 写表前后都不应答。真机（试验 pon-bosa4，2026-12-08 17:24，captures/20261208-pon-bosa4/）：load_mismatch 列出 24 个读回不一致的字节（下半页 0x6E、0x6F、0x71、0x75，表 0x83 的 0xEE，表 0x80 的 12 个、表 0x81 的 7 个，推断是芯片自己更新的状态）；加载前后 0x80:0x87 = 0x53，读回核对通过（表里 bit5 本来就是 0，close longser 的改写分支没走到）；hwmon、debugfs 目录 gn28l9x/1-0051/ 正常。只过了内核编译：close longser 的改写分支、gn28l9x_tx_arm_check 与 gn28l9x_tx_set（PON MAC 的放行没在真机上做）、硬件加载标记的核对、i2c_check_functionality 失败路径。未验证：remove 与关机路径、表写入后的激光参数是否正确（要接光纤、开发射才看得到）。
+
+--- /dev/null
++++ b/Documentation/devicetree/bindings/misc/semtech,gn28l97.yaml
+@@ -0,0 +1,57 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/misc/semtech,gn28l97.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Semtech GN28L96/GN28L97 PON laser driver and limiting amplifier
++
++maintainers:
++  - xp <a.xp@live.com>
++
++description: |
++  PON BOSA 里的光前端芯片，经 I2C 的 A2 页（地址 0x51）访问：下半页是 SFF-8472 的告警门限、DDM 与状态控制，0x7F 选上半页（用户区、芯片配置表、ID 页）。
++  芯片没有自带 EEPROM 时每次上电由主机写配置表，表从 nvmem 单元取。驱动只把发射往关断方向推，打开发射留给 PON MAC。
++
++properties:
++  compatible:
++    enum:
++      - semtech,gn28l96
++      - semtech,gn28l97
++
++  reg:
++    maxItems: 1
++
++  tx-disable-gpios:
++    maxItems: 1
++    description: 发射关断脚，有效 = 关断。
++
++  nvmem-cells:
++    maxItems: 1
++    description: 配置表，1024 字节加 4 字节 CRC32（小端）。
++
++  nvmem-cell-names:
++    const: calibration
++
++required:
++  - compatible
++  - reg
++
++additionalProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/gpio/gpio.h>
++
++    i2c {
++        #address-cells = <1>;
++        #size-cells = <0>;
++
++        bosa@51 {
++            compatible = "semtech,gn28l97";
++            reg = <0x51>;
++            tx-disable-gpios = <&gpio2 2 GPIO_ACTIVE_HIGH>;
++            nvmem-cells = <&bosa_table>;
++            nvmem-cell-names = "calibration";
++        };
++    };
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -644,6 +644,17 @@ config MCHP_LAN966X_PCI
+ 	    - lan966x-miim (MDIO_MSCC_MIIM)
+ 	    - lan966x-switch (LAN966X_SWITCH)
+ 
++config SEMTECH_GN28L9X
++	tristate "Semtech GN28L96/GN28L97 PON laser driver"
++	depends on I2C && HWMON
++	depends on GPIOLIB || COMPILE_TEST
++	select CRC32
++	help
++	  Driver for the Semtech GN28L96/GN28L97 burst-mode laser driver and
++	  limiting amplifier found in PON BOSAs: keeps the transmitter
++	  disabled, loads the calibration table from an nvmem cell, and
++	  exports the digital diagnostics through hwmon.
++
+ source "drivers/misc/c2port/Kconfig"
+ source "drivers/misc/eeprom/Kconfig"
+ source "drivers/misc/cb710/Kconfig"
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -75,3 +75,4 @@ obj-$(CONFIG_MCHP_LAN966X_PCI)	+= lan966x-pci.o
+ obj-y				+= keba/
+ obj-y				+= amd-sbi/
+ obj-$(CONFIG_MISC_RP1)		+= rp1/
++obj-$(CONFIG_SEMTECH_GN28L9X)	+= gn28l9x.o
+--- /dev/null
++++ b/drivers/misc/gn28l9x.c
+@@ -0,0 +1,1036 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Semtech GN28L96/GN28L97：PON 突发模式激光驱动加限幅放大器（BOSA 里的光前端芯片），经 I2C 的 A2 页（0x51）访问。
++ *
++ * 寄存器与加载序列按中兴原厂驱动 GN28L96.ko（中兴 F7615MV3 的原厂归档，同族通用驱动，认 GN28L96/GN28L97）与 optical.ko 定，出处与证据在 devices/openwrt/zte-f7615mv3/docs/15-PON-XGPON.md 第 5 节：
++ *  - A2 下半页 0x00–0x7F 总可访问（SFF-8472：0x60–0x69 是 DDM 实时值，0x6E 是状态与控制，bit6 Soft TX Disable、bit7 TX_DISABLE 脚的状态）；0x7F 选上半页 0x80–0xFF 的页：0x00 用户区、0x80–0x86 芯片配置表、0xFF 是 ID 页（0x80 起 7 字节 ASCII 型号）。
++ *  - 本族芯片自身没有 EEPROM 时（配置表 0x81 的 0x89 bit0 = 1）每次上电都要由主机写配置表；表是 1024 字节（A0 页、A2 下半页、上半页、表 0x80、0x81 与两段“合成表”）加 4 字节 CRC32（小端），本驱动从 nvmem 单元 "calibration" 只读取（中兴板子上是 parameter tags 分区里的 bob_GN28L96_gpon.bin）。
++ *  - 板子上没有 A0 器件，A0 页（SFF-8472 的厂商名、PN 等）就是表的前 256 字节，经 sysfs 的 a0 提供。
++ *
++ * 发射：本驱动在任何路径上都只把发射往“关”的方向推——探测时先把 tx-disable 脚置为关断、再置 Soft TX Disable；加载配置表时 0x6E 强制写成只有 Soft TX Disable，不做原厂加载末尾那次清除；remove 与关机时再关一次。打开发射不在本驱动里（留给 PON MAC 的激活流程，接光纤之前先经用户确认）。
++ * 表 0x80 的 0x87 bit5（原厂日志叫 longser，推断是“长发光/不受突发门控”）：加载后照原厂 init_module 关掉并读回核对，核不过就算加载失败；PON MAC 放行发射之前经 gn28l9x_tx_arm_check() 再读一次。
++ */
++
++#include <linux/bitfield.h>
++#include <linux/crc32.h>
++#include <linux/debugfs.h>
++#include <linux/gn28l9x.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/hwmon.h>
++#include <linux/i2c.h>
++#include <linux/kstrtox.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/nvmem-consumer.h>
++#include <linux/of.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
++#include <linux/sysfs.h>
++#include <linux/unaligned.h>
++
++#define GN_REG_DDM		0x60	/* 温度、电压、偏置、发光、收光，各 2 字节大端 */
++#define GN_DDM_LEN		10
++#define GN_REG_STATUS		0x6e
++#define GN_STATUS_TXDIS_PIN	BIT(7)
++#define GN_STATUS_SOFT_TXDIS	BIT(6)
++#define GN_REG_PAGE		0x7f
++
++#define GN_PAGE_LEN		128
++#define GN_MISMATCH_MAX		256
++#define GN_MISMATCH_LOWER	0xff	/* 清单里代表 A2 下半页（加载不写 ID 页，不会混） */
++#define GN_PAGE_USER		0x00
++#define GN_PAGE_CTRL0		0x80
++#define GN_PAGE_CTRL1		0x81
++#define GN_PAGE_ID		0xff
++
++#define GN_ID_REG		0x80
++#define GN_ID_LEN		7
++#define GN_CTRL0_A1		0xa1	/* 原厂加载后清零，含义未解 */
++#define GN_CTRL0_LONGSER	0x87	/* bit5：原厂加载后清掉（日志 close longser），推断是长发光 */
++#define GN_LONGSER		BIT(5)
++#define GN_CTRL1_LATCH		0x8d	/* 原厂改 0x80:0x87 前写 0、改完写 1，含义未解 */
++#define GN_CTRL1_FINISH		0x88	/* 原厂加载末尾写 0x6a，开源 GN28L95 驱动同样写，含义未解 */
++#define GN_CTRL1_FINISH_VAL	0x6a
++#define GN_CTRL1_FLAGS		0x89
++#define GN_CTRL1_NO_EEPROM	BIT(0)	/* 芯片没有自带 EEPROM，要主机写表 */
++
++/* 配置表（1024 字节加 CRC32）里各段的偏移 */
++#define GN_TBL_A0		0x000
++#define GN_TBL_LOWER		0x100
++#define GN_TBL_UPPER		0x180
++#define GN_TBL_CTRL0		0x200
++#define GN_TBL_CTRL1		0x280
++#define GN_TBL_LUT_AB		0x300
++#define GN_TBL_LUT_CD		0x380
++#define GN_TBL_LEN		0x400
++#define GN_TBL_FILE_LEN		(GN_TBL_LEN + 4)
++
++/* 原厂 bob_i2c_writes_GN25L95：芯片无 EEPROM 时每写一字节等 3 ms；切页后等 5 ms */
++#define GN_WRITE_DELAY_US	3000
++#define GN_PAGE_DELAY_US	5000
++
++/* GN28L96.ko .rodata+0x010 */
++/* 写入掩码：逐字节照抄原厂（非 0 的字节才写，写的是数据原值）；表 0x80 原厂不带掩码、全写 */
++static const u8 gn_mask_lower[GN_PAGE_LEN] = {
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0xff,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x6b,
++	0xff, 0xf0, 0x00, 0xff, 0xff, 0xf0, 0xff, 0x00, 0xff, 0xff, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00,
++};
++
++/* GN28L96.ko .rodata+0x090 */
++static const u8 gn_mask_upper[GN_PAGE_LEN] = {
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xf0, 0x00, 0x00, 0xff, 0xf0, 0x00, 0x00,
++};
++
++/* GN28L96.ko .rodata+0x110 */
++static const u8 gn_mask_t81[GN_PAGE_LEN] = {
++	0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00, 0x0c, 0xfe, 0xdf, 0x1f, 0x63, 0x0f, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0x01, 0x77, 0x77, 0x77, 0x77, 0xff, 0x77, 0xff, 0xff, 0xff, 0x19, 0xff, 0x0f, 0xff, 0xff, 0xff,
++	0x0f, 0xff, 0x0f, 0xff, 0x0f, 0xff, 0xff, 0x1f, 0x00, 0x3f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0xff, 0xf0, 0x00, 0x00, 0xff, 0xf0, 0x00, 0x00,
++};
++
++/* GN28L96.ko .rodata+0x190 */
++static const u8 gn_mask_t82[GN_PAGE_LEN] = {
++	0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff,
++	0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff,
++	0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff,
++	0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff,
++	0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff,
++	0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff,
++	0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff,
++	0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff, 0x03, 0xff,
++};
++
++/* GN28L96.ko .rodata+0x290 */
++static const u8 gn_mask_t83[GN_PAGE_LEN] = {
++	0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff,
++	0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff,
++	0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff,
++	0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff,
++	0x01, 0xff, 0x01, 0xff, 0x01, 0xff, 0x01, 0xff, 0x01, 0xff, 0x01, 0xff, 0x01, 0xff, 0x01, 0xff,
++	0x01, 0xff, 0x01, 0xff, 0x01, 0xff, 0x01, 0xff, 0x01, 0xff, 0x01, 0xff, 0x01, 0xff, 0x01, 0xff,
++	0x01, 0xff, 0x01, 0xff, 0x01, 0xff, 0x01, 0xff, 0x01, 0xff, 0x01, 0xff, 0x01, 0xff, 0x01, 0xff,
++	0x01, 0xff, 0x01, 0xff, 0x01, 0xff, 0x01, 0xff, 0x01, 0xff, 0x01, 0xff, 0x01, 0xff, 0x01, 0xff,
++};
++
++/* GN28L96.ko .rodata+0x210 */
++static const u8 gn_mask_t84[GN_PAGE_LEN] = {
++	0x3f, 0x00, 0x3f, 0x00, 0x3f, 0x00, 0x3f, 0x00, 0x3f, 0x00, 0x3f, 0x00, 0x3f, 0x00, 0x3f, 0x00,
++	0x3f, 0x00, 0x3f, 0x00, 0x3f, 0x00, 0x3f, 0x00, 0x3f, 0x00, 0x3f, 0x00, 0x3f, 0x00, 0x3f, 0x00,
++	0x3f, 0x00, 0x3f, 0x00, 0x3f, 0x00, 0x3f, 0x00, 0x3f, 0x00, 0x3f, 0x00, 0x3f, 0x00, 0x3f, 0x00,
++	0x3f, 0x00, 0x3f, 0x00, 0x3f, 0x00, 0x3f, 0x00, 0x3f, 0x00, 0x3f, 0x00, 0x3f, 0x00, 0x3f, 0x00,
++	0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00,
++	0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00,
++	0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00,
++	0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00,
++};
++
++/* GN28L96.ko .rodata+0x310 */
++static const u8 gn_mask_t85[GN_PAGE_LEN] = {
++	0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00,
++	0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00,
++	0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00,
++	0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00,
++	0x7f, 0x00, 0x7f, 0x00, 0x7f, 0x00, 0x7f, 0x00, 0x7f, 0x00, 0x7f, 0x00, 0x7f, 0x00, 0x7f, 0x00,
++	0x7f, 0x00, 0x7f, 0x00, 0x7f, 0x00, 0x7f, 0x00, 0x7f, 0x00, 0x7f, 0x00, 0x7f, 0x00, 0x7f, 0x00,
++	0x7f, 0x00, 0x7f, 0x00, 0x7f, 0x00, 0x7f, 0x00, 0x7f, 0x00, 0x7f, 0x00, 0x7f, 0x00, 0x7f, 0x00,
++	0x7f, 0x00, 0x7f, 0x00, 0x7f, 0x00, 0x7f, 0x00, 0x7f, 0x00, 0x7f, 0x00, 0x7f, 0x00, 0x7f, 0x00,
++};
++
++/* GN28L96.ko .rodata+0x390 */
++static const u8 gn_mask_t86[GN_PAGE_LEN] = {
++	0x07, 0x00, 0x07, 0x00, 0x07, 0x00, 0x07, 0x00, 0x07, 0x00, 0x07, 0x00, 0x07, 0x00, 0x07, 0x00,
++	0x07, 0x00, 0x07, 0x00, 0x07, 0x00, 0x07, 0x00, 0x07, 0x00, 0x07, 0x00, 0x07, 0x00, 0x07, 0x00,
++	0x07, 0x00, 0x07, 0x00, 0x07, 0x00, 0x07, 0x00, 0x07, 0x00, 0x07, 0x00, 0x07, 0x00, 0x07, 0x00,
++	0x07, 0x00, 0x07, 0x00, 0x07, 0x00, 0x07, 0x00, 0x07, 0x00, 0x07, 0x00, 0x07, 0x00, 0x07, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++};
++
++static const u8 gn_mask_t80[GN_PAGE_LEN] = { [0 ... GN_PAGE_LEN - 1] = 0xff };
++
++struct gn28l9x {
++	struct i2c_client *client;
++	struct device *hwmon;
++	struct dentry *debugfs;
++	struct gpio_desc *tx_disable;
++	struct mutex lock;		/* 一次芯片访问序列（切页、读写、恢复页）不被打断 */
++	char model[GN_ID_LEN + 1];
++	bool model_ok;
++	/* 探测时、驱动动手之前看到的现状 */
++	int boot_gpio_dir;		/* gpiod_get_direction()：0 输出、1 输入，没有这条线为负 */
++	int boot_gpio_level;
++	int boot_status;		/* A2 0x6E，读不出为负 */
++	int boot_page;
++	u8 *table;			/* 校验过的配置表（GN_TBL_LEN 字节），未取到为 NULL */
++	int table_err;			/* 最近一次取表的结果 */
++	bool table_loaded;
++	/* 最近一次加载的读回不一致清单：页、地址、写值、读回 */
++	struct { u8 page, reg, wrote, got; } mismatch[GN_MISMATCH_MAX];
++	unsigned int mismatches;
++	bool tx_on;			/* PON MAC 经 gn28l9x_tx_set() 开着发射；这时不许重写配置表 */
++};
++
++static int gn_read(struct gn28l9x *gn, u8 reg)
++{
++	return i2c_smbus_read_byte_data(gn->client, reg);
++}
++
++static int gn_write(struct gn28l9x *gn, u8 reg, u8 val)
++{
++	int ret = i2c_smbus_write_byte_data(gn->client, reg, val);
++
++	if (ret)
++		dev_err(&gn->client->dev, "write 0x%02x = 0x%02x: %d\n", reg, val, ret);
++	return ret;
++}
++
++static int gn_read_block(struct gn28l9x *gn, u8 reg, u8 *buf, unsigned int len)
++{
++	unsigned int done = 0;
++
++	while (done < len) {
++		unsigned int n = min(len - done, (unsigned int)I2C_SMBUS_BLOCK_MAX);
++		int ret = i2c_smbus_read_i2c_block_data(gn->client, reg + done, n,
++							buf + done);
++
++		if (ret < 0)
++			return ret;
++		if (ret != n)
++			return -EIO;
++		done += n;
++	}
++	return 0;
++}
++
++static int gn_select_page(struct gn28l9x *gn, u8 page)
++{
++	int ret = gn_write(gn, GN_REG_PAGE, page);
++
++	if (!ret)
++		usleep_range(GN_PAGE_DELAY_US, GN_PAGE_DELAY_US + 1000);
++	return ret;
++}
++
++/* 只往“关”的方向写：读 0x6E、置 Soft TX Disable，返回写后读回的值 */
++static int gn_soft_tx_disable(struct gn28l9x *gn)
++{
++	int st = gn_read(gn, GN_REG_STATUS);
++
++	if (st < 0)
++		return st;
++	if (!(st & GN_STATUS_SOFT_TXDIS)) {
++		int ret = gn_write(gn, GN_REG_STATUS, st | GN_STATUS_SOFT_TXDIS);
++
++		if (ret)
++			return ret;
++		st = gn_read(gn, GN_REG_STATUS);
++		if (st < 0)
++			return st;
++	}
++	return (st & GN_STATUS_SOFT_TXDIS) ? st : -EIO;
++}
++
++static void gn_tx_off(struct gn28l9x *gn)
++{
++	if (gn->tx_disable)
++		gpiod_set_value_cansleep(gn->tx_disable, 1);
++	if (gn_soft_tx_disable(gn) < 0)
++		dev_warn(&gn->client->dev, "soft TX disable not confirmed\n");
++}
++
++/*
++ * 按掩码写一页 0x80–0xFF（或下半页 0x00–0x7F）：掩码为 0 的字节不写，写的是数据原值（与原厂一致，掩码只管写不写）；
++ * 写完读回，逐字节比对写过的字节，不一致的记进清单（debugfs 的 load_mismatch），返回不一致的个数（负数是 I2C 错误）。
++ */
++static int gn_write_page(struct gn28l9x *gn, u8 page, u8 base, const u8 *data,
++			 const u8 *mask)
++{
++	u8 back[GN_PAGE_LEN];
++	int i, ret, diff = 0;
++
++	for (i = 0; i < GN_PAGE_LEN; i++) {
++		if (!mask[i])
++			continue;
++		ret = gn_write(gn, base + i, data[i]);
++		if (ret)
++			return ret;
++		usleep_range(GN_WRITE_DELAY_US, GN_WRITE_DELAY_US + 500);
++	}
++	ret = gn_read_block(gn, base, back, GN_PAGE_LEN);
++	if (ret)
++		return ret;
++	for (i = 0; i < GN_PAGE_LEN; i++) {
++		if (mask[i] && back[i] != data[i]) {
++			if (gn->mismatches < GN_MISMATCH_MAX) {
++				gn->mismatch[gn->mismatches].page = page;
++				gn->mismatch[gn->mismatches].reg = base + i;
++				gn->mismatch[gn->mismatches].wrote = data[i];
++				gn->mismatch[gn->mismatches].got = back[i];
++				gn->mismatches++;
++			}
++			diff++;
++		}
++	}
++	return diff;
++}
++
++static int gn_write_table_page(struct gn28l9x *gn, u8 page, const u8 *data,
++			       const u8 *mask, int *mismatch)
++{
++	int ret = gn_select_page(gn, page);
++
++	if (ret)
++		return ret;
++	ret = gn_write_page(gn, page, 0x80, data, mask);
++	if (ret < 0)
++		return ret;
++	*mismatch += ret;
++	dev_dbg(&gn->client->dev, "page 0x%02x: %d readback mismatches\n", page, ret);
++	return 0;
++}
++
++/* 取 nvmem 单元 "calibration"，核长度与 CRC32，留一份在 gn->table */
++static int gn_get_table(struct gn28l9x *gn)
++{
++	struct device *dev = &gn->client->dev;
++	struct nvmem_cell *cell;
++	size_t len;
++	u32 want, got;
++	u8 *buf;
++	int ret;
++
++	if (gn->table)
++		return 0;
++	cell = nvmem_cell_get(dev, "calibration");
++	if (IS_ERR(cell)) {
++		ret = PTR_ERR(cell);
++		goto out;
++	}
++	buf = nvmem_cell_read(cell, &len);
++	nvmem_cell_put(cell);
++	if (IS_ERR(buf)) {
++		ret = PTR_ERR(buf);
++		goto out;
++	}
++	if (len != GN_TBL_FILE_LEN) {
++		dev_err(dev, "calibration table is %zu bytes, want %d\n", len,
++			GN_TBL_FILE_LEN);
++		ret = -EINVAL;
++		goto free;
++	}
++	want = get_unaligned_le32(buf + GN_TBL_LEN);
++	got = ~crc32_le(~0U, buf, GN_TBL_LEN);
++	if (want != got) {
++		dev_err(dev, "calibration table CRC32 %08x, stored %08x\n", got, want);
++		ret = -EBADMSG;
++		goto free;
++	}
++	gn->table = devm_kmemdup(dev, buf, GN_TBL_LEN, GFP_KERNEL);
++	ret = gn->table ? 0 : -ENOMEM;
++	if (!ret)
++		dev_info(dev, "calibration table: %d bytes, crc32 %08x\n",
++			 GN_TBL_LEN, got);
++free:
++	kfree(buf);
++out:
++	gn->table_err = ret;
++	return ret;
++}
++
++/* 读表 0x80 的 0x87；调用方持锁，读完回到页 0 由调用方负责 */
++static int gn_read_longser(struct gn28l9x *gn)
++{
++	int ret = gn_select_page(gn, GN_PAGE_CTRL0);
++
++	return ret ? ret : gn_read(gn, GN_CTRL0_LONGSER);
++}
++
++/*
++ * 原厂 init_module 在 init_GN25L95 之后（区域码不是 0、-1、0xC6 时；本驱动不看区域码、总做）：0x80:0x87 bit5 置位就
++ * 0x81:0x8D = 0 → 0x80:0x87 清 bit5 → 0x81:0x8D = 1（原厂随后把芯片状态存回 flash，本驱动不存）。之后读回，bit5 仍在就报错。
++ */
++static int gn_close_longser(struct gn28l9x *gn)
++{
++	int v = gn_read_longser(gn);
++	int ret;
++
++	if (v < 0)
++		return v;
++	if (v & GN_LONGSER) {
++		dev_info(&gn->client->dev, "0x80:0x87 = 0x%02x, closing longser as the vendor does\n", v);
++		ret = gn_select_page(gn, GN_PAGE_CTRL1);
++		if (!ret)
++			ret = gn_write(gn, GN_CTRL1_LATCH, 0);
++		if (!ret)
++			ret = gn_select_page(gn, GN_PAGE_CTRL0);
++		if (!ret)
++			ret = gn_write(gn, GN_CTRL0_LONGSER, v & ~GN_LONGSER);
++		if (!ret)
++			ret = gn_select_page(gn, GN_PAGE_CTRL1);
++		if (!ret)
++			ret = gn_write(gn, GN_CTRL1_LATCH, 1);
++		if (ret)
++			return ret;
++		v = gn_read_longser(gn);
++		if (v < 0)
++			return v;
++	}
++	if (v & GN_LONGSER) {
++		dev_err(&gn->client->dev, "0x80:0x87 bit5 still set (0x%02x)\n", v);
++		return -EIO;
++	}
++	return 0;
++}
++
++/*
++ * 原厂 init_GN25L95 的写序：表 0x82–0x86（由两段合成表拆出）→ A2 下半页 → 表 0x81、0x80 → 表 0x80 的 0xA1 清零 → 上半页用户区
++ * → 表 0x81 的 0x88 = 0x6A。与原厂不同：0x6E 只写 Soft TX Disable（原厂写表里的 bit6 后打 200 ms 关断脉冲再清除，等于开发射）；
++ * 不写口令区（原厂末尾写 FF，含义未核，写了可能锁住之后对 0x6E 的写）。
++ */
++static int gn_load_table(struct gn28l9x *gn)
++{
++	struct device *dev = &gn->client->dev;
++	const u8 *t = gn->table;
++	u8 page[GN_PAGE_LEN];
++	int i, ret, flags, mismatch = 0;
++
++	gn->table_loaded = false;
++	gn->mismatches = 0;
++	ret = gn_select_page(gn, GN_PAGE_CTRL1);
++	if (ret)
++		return ret;
++	flags = gn_read(gn, GN_CTRL1_FLAGS);
++	if (flags < 0) {
++		ret = flags;
++		goto restore;
++	}
++	if (!(flags & GN_CTRL1_NO_EEPROM)) {
++		dev_err(dev, "chip reports its own EEPROM (0x81:0x89 = 0x%02x); not loading\n",
++			flags);
++		ret = -EEXIST;
++		goto restore;
++	}
++
++	/* 表 0x82：合成表 A/B 原样；表 0x84：偶数字节（u16 高字节）右移 2 */
++	ret = gn_write_table_page(gn, 0x82, t + GN_TBL_LUT_AB, gn_mask_t82, &mismatch);
++	if (ret)
++		goto restore;
++	ret = gn_write_table_page(gn, 0x83, t + GN_TBL_LUT_CD, gn_mask_t83, &mismatch);
++	if (ret)
++		goto restore;
++	memcpy(page, t + GN_TBL_LUT_AB, GN_PAGE_LEN);
++	for (i = 0; i < GN_PAGE_LEN; i += 2)
++		page[i] >>= 2;
++	ret = gn_write_table_page(gn, 0x84, page, gn_mask_t84, &mismatch);
++	if (ret)
++		goto restore;
++	/* 表 0x85：合成表 C/D 后 32 项的高字节右移 1；表 0x86：前 32 项的高字节右移 5 */
++	memcpy(page, t + GN_TBL_LUT_CD, GN_PAGE_LEN);
++	for (i = 0x40; i < GN_PAGE_LEN; i += 2)
++		page[i] >>= 1;
++	ret = gn_write_table_page(gn, 0x85, page, gn_mask_t85, &mismatch);
++	if (ret)
++		goto restore;
++	memcpy(page, t + GN_TBL_LUT_CD, GN_PAGE_LEN);
++	for (i = 0; i < 0x40; i += 2)
++		page[i] >>= 5;
++	ret = gn_write_table_page(gn, 0x86, page, gn_mask_t86, &mismatch);
++	if (ret)
++		goto restore;
++
++	memcpy(page, t + GN_TBL_LOWER, GN_PAGE_LEN);
++	page[GN_REG_STATUS] = GN_STATUS_SOFT_TXDIS;
++	ret = gn_write_page(gn, GN_MISMATCH_LOWER, 0x00, page, gn_mask_lower);
++	if (ret < 0)
++		goto restore;
++	mismatch += ret;
++
++	ret = gn_write_table_page(gn, GN_PAGE_CTRL1, t + GN_TBL_CTRL1, gn_mask_t81, &mismatch);
++	if (ret)
++		goto restore;
++	ret = gn_write_table_page(gn, GN_PAGE_CTRL0, t + GN_TBL_CTRL0, gn_mask_t80, &mismatch);
++	if (ret)
++		goto restore;
++	ret = gn_write(gn, GN_CTRL0_A1, 0);
++	if (ret)
++		goto restore;
++	ret = gn_write_table_page(gn, GN_PAGE_USER, t + GN_TBL_UPPER, gn_mask_upper, &mismatch);
++	if (ret)
++		goto restore;
++	ret = gn_select_page(gn, GN_PAGE_CTRL1);
++	if (!ret)
++		ret = gn_write(gn, GN_CTRL1_FINISH, GN_CTRL1_FINISH_VAL);
++	if (!ret)
++		ret = gn_close_longser(gn);
++
++restore:
++	if (gn_select_page(gn, GN_PAGE_USER) && !ret)
++		ret = -EIO;
++	/* 无论成败都再确认一次发射关断 */
++	gn_tx_off(gn);
++	if (!ret) {
++		gn->table_loaded = true;
++		dev_info(dev, "calibration table loaded, %d readback mismatches (debugfs load_mismatch), longser off, status 0x%02x\n",
++			 mismatch, gn_read(gn, GN_REG_STATUS));
++	}
++	return ret;
++}
++
++/* 持锁调用 */
++static int __gn_read_ddm(struct gn28l9x *gn, u16 raw[5])
++{
++	u8 buf[GN_DDM_LEN];
++	int i, ret;
++
++	ret = gn_read_block(gn, GN_REG_DDM, buf, GN_DDM_LEN);
++	if (ret)
++		return ret;
++	for (i = 0; i < 5; i++)
++		raw[i] = get_unaligned_be16(buf + 2 * i);
++	return 0;
++}
++
++static int gn_read_ddm(struct gn28l9x *gn, u16 raw[5])
++{
++	int ret;
++
++	mutex_lock(&gn->lock);
++	ret = __gn_read_ddm(gn, raw);
++	mutex_unlock(&gn->lock);
++	return ret;
++}
++
++/*
++ * DDM 按 SFF-8472 的内部校准换算（原厂 optical.ko 对 GN28L97 走缺省读法：A0 0x5C bit5 = 1，A2 的外部校准常数是恒等值）：
++ * 温度 s16/256 °C、电压 100 µV、偏置 2 µA、光功率 0.1 µW 一个单位。原厂按功率分段修正与读数全 0 时“造数”的做法不照搬。
++ */
++static int gn_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
++			 u32 attr, int channel, long *val)
++{
++	struct gn28l9x *gn = dev_get_drvdata(dev);
++	u16 raw[5];
++	int ret;
++
++	/* 没加载配置表时 DDM 读出全 0，不是测量值 */
++	if (!READ_ONCE(gn->table_loaded))
++		return -ENODATA;
++	ret = gn_read_ddm(gn, raw);
++	if (ret)
++		return ret;
++	switch (type) {
++	case hwmon_temp:
++		*val = DIV_ROUND_CLOSEST((s16)raw[0] * 1000, 256);
++		return 0;
++	case hwmon_in:
++		*val = DIV_ROUND_CLOSEST(raw[1], 10);
++		return 0;
++	case hwmon_curr:
++		*val = DIV_ROUND_CLOSEST(raw[2] * 2, 1000);
++		return 0;
++	case hwmon_power:
++		*val = DIV_ROUND_CLOSEST(raw[channel ? 4 : 3], 10);
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static const char * const gn_power_labels[] = { "tx_power", "rx_power" };
++
++static int gn_hwmon_read_string(struct device *dev,
++				enum hwmon_sensor_types type, u32 attr,
++				int channel, const char **str)
++{
++	switch (type) {
++	case hwmon_temp:
++		*str = "temperature";
++		return 0;
++	case hwmon_in:
++		*str = "vcc";
++		return 0;
++	case hwmon_curr:
++		*str = "laser_bias";
++		return 0;
++	case hwmon_power:
++		*str = gn_power_labels[channel];
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static umode_t gn_hwmon_is_visible(const void *data,
++				   enum hwmon_sensor_types type, u32 attr,
++				   int channel)
++{
++	return 0444;
++}
++
++static const struct hwmon_channel_info * const gn_hwmon_info[] = {
++	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT | HWMON_T_LABEL),
++	HWMON_CHANNEL_INFO(in, HWMON_I_INPUT | HWMON_I_LABEL),
++	HWMON_CHANNEL_INFO(curr, HWMON_C_INPUT | HWMON_C_LABEL),
++	HWMON_CHANNEL_INFO(power, HWMON_P_INPUT | HWMON_P_LABEL,
++			   HWMON_P_INPUT | HWMON_P_LABEL),
++	NULL
++};
++
++static const struct hwmon_ops gn_hwmon_ops = {
++	.is_visible = gn_hwmon_is_visible,
++	.read = gn_hwmon_read,
++	.read_string = gn_hwmon_read_string,
++};
++
++static const struct hwmon_chip_info gn_hwmon_chip = {
++	.ops = &gn_hwmon_ops,
++	.info = gn_hwmon_info,
++};
++
++static ssize_t model_show(struct device *dev, struct device_attribute *attr,
++			  char *buf)
++{
++	struct gn28l9x *gn = i2c_get_clientdata(to_i2c_client(dev));
++
++	return sysfs_emit(buf, "%s\n", gn->model);
++}
++static DEVICE_ATTR_RO(model);
++
++/* 发射的现状：tx-disable 脚的电平（1 = 关断）、0x6E 的 Soft TX Disable 与 TX_DISABLE 脚状态位 */
++static ssize_t tx_state_show(struct device *dev, struct device_attribute *attr,
++			     char *buf)
++{
++	struct gn28l9x *gn = i2c_get_clientdata(to_i2c_client(dev));
++	int gpio = gn->tx_disable ? gpiod_get_raw_value_cansleep(gn->tx_disable) : -1;
++	int st;
++
++	mutex_lock(&gn->lock);
++	st = gn_read(gn, GN_REG_STATUS);
++	mutex_unlock(&gn->lock);
++	if (st < 0)
++		return st;
++	return sysfs_emit(buf, "tx_disable_gpio=%d status=0x%02x soft_tx_disable=%d tx_disable_pin=%d\n",
++			  gpio, st, !!(st & GN_STATUS_SOFT_TXDIS),
++			  !!(st & GN_STATUS_TXDIS_PIN));
++}
++static DEVICE_ATTR_RO(tx_state);
++
++/* 探测时、驱动动手之前看到的现状：tx-disable 脚是请求 GPIO（GPIOD_ASIS，不改方向与电平）之后、驱动成关断之前读的；0x6E 与页寄存器是置 Soft TX Disable 之前读的 */
++static ssize_t boot_state_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct gn28l9x *gn = i2c_get_clientdata(to_i2c_client(dev));
++
++	return sysfs_emit(buf, "tx_disable_gpio_dir=%s tx_disable_gpio_level=%d status=0x%02x page=0x%02x\n",
++			  gn->boot_gpio_dir < 0 ? "unknown" :
++			  gn->boot_gpio_dir == 0 ? "out" : "in",
++			  gn->boot_gpio_level, gn->boot_status & 0xff,
++			  gn->boot_page & 0xff);
++}
++static DEVICE_ATTR_RO(boot_state);
++
++static ssize_t ddm_raw_show(struct device *dev, struct device_attribute *attr,
++			    char *buf)
++{
++	struct gn28l9x *gn = i2c_get_clientdata(to_i2c_client(dev));
++	u16 raw[5];
++	int ret = gn_read_ddm(gn, raw);
++
++	if (ret)
++		return ret;
++	return sysfs_emit(buf, "temp=%d vcc=%u bias=%u tx_power=%u rx_power=%u\n",
++			  (s16)raw[0], raw[1], raw[2], raw[3], raw[4]);
++}
++static DEVICE_ATTR_RO(ddm_raw);
++
++static ssize_t table_show(struct device *dev, struct device_attribute *attr,
++			  char *buf)
++{
++	struct gn28l9x *gn = i2c_get_clientdata(to_i2c_client(dev));
++
++	return sysfs_emit(buf, "%s loaded=%d\n",
++			  gn->table ? "valid" : gn->table_err ? "unavailable" : "not-read",
++			  gn->table_loaded);
++}
++
++/* 写 1 把配置表写进芯片（约 2–3 s）；只在用户态明确要求时做 */
++static ssize_t table_store(struct device *dev, struct device_attribute *attr,
++			   const char *buf, size_t count)
++{
++	struct gn28l9x *gn = i2c_get_clientdata(to_i2c_client(dev));
++	bool load;
++	int ret = kstrtobool(buf, &load);
++
++	if (ret)
++		return ret;
++	if (!load)
++		return -EINVAL;
++	if (!gn->model_ok)
++		return -ENODEV;
++	mutex_lock(&gn->lock);
++	if (gn->tx_on)
++		ret = -EBUSY;	/* PON MAC 开着发射时不重写表 */
++	else
++		ret = gn_get_table(gn);
++	if (!ret)
++		ret = gn_load_table(gn);
++	mutex_unlock(&gn->lock);
++	if (ret == -EPROBE_DEFER)	/* nvmem 提供者还没就绪，用户态稍后再写 */
++		ret = -EAGAIN;
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_RW(table);
++
++static ssize_t a0_read(struct file *filp, struct kobject *kobj,
++		       const struct bin_attribute *attr, char *buf,
++		       loff_t off, size_t count)
++{
++	struct gn28l9x *gn = i2c_get_clientdata(kobj_to_i2c_client(kobj));
++	int ret;
++
++	mutex_lock(&gn->lock);
++	ret = gn_get_table(gn);
++	mutex_unlock(&gn->lock);
++	if (ret)
++		return ret;
++	return memory_read_from_buffer(buf, count, &off, gn->table + GN_TBL_A0, 256);
++}
++static const BIN_ATTR_RO(a0, 256);
++
++static struct attribute *gn_attrs[] = {
++	&dev_attr_model.attr,
++	&dev_attr_tx_state.attr,
++	&dev_attr_boot_state.attr,
++	&dev_attr_ddm_raw.attr,
++	&dev_attr_table.attr,
++	NULL
++};
++
++static const struct bin_attribute *const gn_bin_attrs[] = {
++	&bin_attr_a0,
++	NULL
++};
++
++static const struct attribute_group gn_group = {
++	.attrs = gn_attrs,
++	.bin_attrs = gn_bin_attrs,
++};
++__ATTRIBUTE_GROUPS(gn);
++
++/* debugfs 的 pages：依次选页 0x00、0x80–0x86、0xFF 读 0x80–0xFF，再读下半页；读完回到页 0 */
++static int gn_pages_show(struct seq_file *s, void *unused)
++{
++	static const u8 pages[] = { 0x00, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0xff };
++	struct gn28l9x *gn = s->private;
++	u8 buf[GN_PAGE_LEN];
++	unsigned int p;
++	int ret = 0;
++
++	mutex_lock(&gn->lock);
++	ret = gn_read_block(gn, 0x00, buf, GN_PAGE_LEN);
++	if (!ret) {
++		seq_puts(s, "lower 0x00-0x7f:\n");
++		seq_hex_dump(s, "", DUMP_PREFIX_OFFSET, 16, 1, buf, GN_PAGE_LEN, false);
++	}
++	for (p = 0; !ret && p < ARRAY_SIZE(pages); p++) {
++		ret = gn_select_page(gn, pages[p]);
++		if (!ret)
++			ret = gn_read_block(gn, 0x80, buf, GN_PAGE_LEN);
++		if (!ret) {
++			seq_printf(s, "page 0x%02x, 0x80-0xff:\n", pages[p]);
++			seq_hex_dump(s, "", DUMP_PREFIX_OFFSET, 16, 1, buf, GN_PAGE_LEN, false);
++		}
++	}
++	if (gn_select_page(gn, GN_PAGE_USER) && !ret)
++		ret = -EIO;
++	mutex_unlock(&gn->lock);
++	return ret;
++}
++DEFINE_SHOW_ATTRIBUTE(gn_pages);
++
++/* debugfs 的 load_mismatch：最近一次加载里写后读回不一致的全部字节 */
++static int gn_load_mismatch_show(struct seq_file *s, void *unused)
++{
++	struct gn28l9x *gn = s->private;
++	unsigned int i;
++
++	mutex_lock(&gn->lock);
++	seq_printf(s, "loaded=%d count=%u\n", gn->table_loaded, gn->mismatches);
++	for (i = 0; i < gn->mismatches; i++) {
++		if (gn->mismatch[i].page == GN_MISMATCH_LOWER)
++			seq_puts(s, "lower     ");
++		else
++			seq_printf(s, "page 0x%02x", gn->mismatch[i].page);
++		seq_printf(s, " reg 0x%02x wrote 0x%02x got 0x%02x\n", gn->mismatch[i].reg,
++			   gn->mismatch[i].wrote, gn->mismatch[i].got);
++	}
++	mutex_unlock(&gn->lock);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(gn_load_mismatch);
++
++
++static struct dentry *gn_debugfs_root;
++
++static int gn_read_model(struct gn28l9x *gn)
++{
++	int ret = gn_select_page(gn, GN_PAGE_ID);
++
++	if (!ret)
++		ret = gn_read_block(gn, GN_ID_REG, gn->model, GN_ID_LEN);
++	if (gn_select_page(gn, GN_PAGE_USER) && !ret)
++		ret = -EIO;
++	if (ret)
++		return ret;
++	gn->model[GN_ID_LEN] = '\0';
++	gn->model_ok = !strcmp(gn->model, "GN28L96") || !strcmp(gn->model, "GN28L97");
++	return 0;
++}
++
++static void gn_debugfs_remove(void *data)
++{
++	debugfs_remove_recursive(data);
++}
++
++static int gn_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct gn28l9x *gn;
++	int ret;
++
++	if (!i2c_check_functionality(client->adapter, I2C_FUNC_SMBUS_BYTE_DATA |
++				     I2C_FUNC_SMBUS_READ_I2C_BLOCK))
++		return dev_err_probe(dev, -EOPNOTSUPP, "adapter lacks SMBus byte/block access\n");
++	gn = devm_kzalloc(dev, sizeof(*gn), GFP_KERNEL);
++	if (!gn)
++		return -ENOMEM;
++	gn->client = client;
++	gn->boot_gpio_dir = -1;
++	gn->boot_gpio_level = -1;
++	mutex_init(&gn->lock);
++	i2c_set_clientdata(client, gn);
++
++	/* 先关发射：记下 tx-disable 脚的现状，再驱动成关断 */
++	gn->tx_disable = devm_gpiod_get_optional(dev, "tx-disable", GPIOD_ASIS);
++	if (IS_ERR(gn->tx_disable))
++		return dev_err_probe(dev, PTR_ERR(gn->tx_disable), "tx-disable gpio\n");
++	if (gn->tx_disable) {
++		gn->boot_gpio_dir = gpiod_get_direction(gn->tx_disable);
++		gn->boot_gpio_level = gpiod_get_raw_value_cansleep(gn->tx_disable);
++		ret = gpiod_direction_output(gn->tx_disable, 1);
++		if (ret) {
++			/* 脚驱不动时至少把软件关断置上，再报错退出 */
++			mutex_lock(&gn->lock);
++			gn_soft_tx_disable(gn);
++			mutex_unlock(&gn->lock);
++			return dev_err_probe(dev, ret, "cannot drive tx-disable\n");
++		}
++	}
++
++	mutex_lock(&gn->lock);
++	gn->boot_status = gn_read(gn, GN_REG_STATUS);
++	gn->boot_page = gn_read(gn, GN_REG_PAGE);
++	ret = gn->boot_status < 0 ? gn->boot_status : gn_soft_tx_disable(gn);
++	if (ret >= 0)
++		ret = gn_read_model(gn);
++	mutex_unlock(&gn->lock);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "no answer on the A2 page\n");
++
++	dev_info(dev, "%s%s; tx-disable gpio was %s/%d, status 0x%02x, page 0x%02x; transmitter disabled\n",
++		 gn->model, gn->model_ok ? "" : " (unexpected model)",
++		 gn->boot_gpio_dir < 0 ? "none" :
++		 gn->boot_gpio_dir == 0 ? "out" : "in",
++		 gn->boot_gpio_level, gn->boot_status, gn->boot_page);
++
++	gn->hwmon = devm_hwmon_device_register_with_info(dev, "gn28l9x", gn,
++							 &gn_hwmon_chip, NULL);
++	if (IS_ERR(gn->hwmon))
++		return dev_err_probe(dev, PTR_ERR(gn->hwmon), "hwmon\n");
++
++	gn->debugfs = debugfs_create_dir(dev_name(dev), gn_debugfs_root);
++	debugfs_create_file("pages", 0400, gn->debugfs, gn, &gn_pages_fops);
++	debugfs_create_file("load_mismatch", 0400, gn->debugfs, gn, &gn_load_mismatch_fops);
++	return devm_add_action_or_reset(dev, gn_debugfs_remove, gn->debugfs);
++}
++
++static void gn_remove(struct i2c_client *client)
++{
++	struct gn28l9x *gn = i2c_get_clientdata(client);
++
++	mutex_lock(&gn->lock);
++	gn_tx_off(gn);
++	mutex_unlock(&gn->lock);
++}
++
++static struct i2c_driver gn_driver;
++
++/*
++ * 发射前的只读核对：本驱动这次开机写过配置表，芯片里的加载标记（表 0x81 的 0x88，加载末尾写 0x6a）现读也对，0x80:0x87 bit5（推断是长发光）现读为 0；读完回到页 0。
++ * 软件标志与硬件读数都要对：芯片热复位后会留着上次写表的状态，软件标志不代表芯片；只看硬件又放过了本驱动没核对过的表。持锁调用。
++ */
++static int __gn_tx_check(struct gn28l9x *gn)
++{
++	int v, ret;
++
++	if (!gn->table_loaded)
++		return -ENODATA;
++	ret = gn_select_page(gn, GN_PAGE_CTRL1);
++	v = ret ? ret : gn_read(gn, GN_CTRL1_FINISH);
++	if (v >= 0 && v != GN_CTRL1_FINISH_VAL)
++		v = -ENODATA;
++	if (v >= 0) {
++		v = gn_read_longser(gn);
++		if (v >= 0)
++			v = (v & GN_LONGSER) ? -EPERM : 0;
++	}
++	ret = v < 0 ? v : 0;
++	if (gn_select_page(gn, GN_PAGE_USER) && !ret)
++		ret = -EIO;
++	return ret;
++}
++
++/*
++ * 开发射：先核表与长发光位，再清 Soft TX Disable、最后放开 tx-disable 脚（脚是最后一道），读回 0x6E 核 bit6 已清；
++ * 任何一步不成就退回关断。持锁调用。
++ */
++static int __gn_tx_on(struct gn28l9x *gn)
++{
++	int st, ret = __gn_tx_check(gn);
++
++	if (ret)
++		return ret;
++	st = gn_read(gn, GN_REG_STATUS);
++	if (st < 0)
++		return st;
++	ret = gn_write(gn, GN_REG_STATUS, st & ~GN_STATUS_SOFT_TXDIS);
++	if (!ret && gn->tx_disable)
++		gpiod_set_value_cansleep(gn->tx_disable, 0);
++	st = ret ? ret : gn_read(gn, GN_REG_STATUS);
++	if (st < 0 || (st & GN_STATUS_SOFT_TXDIS)) {
++		gn_tx_off(gn);
++		return st < 0 ? st : -EIO;
++	}
++	gn->tx_on = true;
++	dev_warn(&gn->client->dev, "transmitter enabled by the PON MAC (status 0x%02x)\n", st);
++	return 0;
++}
++
++/* 关发射：先驱动 tx-disable 脚（最快的一道），再置 Soft TX Disable 并读回。持锁调用 */
++static int __gn_tx_off(struct gn28l9x *gn)
++{
++	int st;
++
++	if (gn->tx_disable)
++		gpiod_set_value_cansleep(gn->tx_disable, 1);
++	st = gn_soft_tx_disable(gn);
++	if (st < 0)
++		return st;
++	gn->tx_on = false;
++	return 0;
++}
++
++/* 找到 np 上绑着本驱动的芯片，持设备锁与芯片锁调用 fn；节点上还没绑本驱动返回 -EPROBE_DEFER */
++static int gn_call(struct device_node *np, int (*fn)(struct gn28l9x *gn))
++{
++	struct i2c_client *client = of_find_i2c_device_by_node(np);
++	struct gn28l9x *gn;
++	int ret;
++
++	if (!client)
++		return -EPROBE_DEFER;
++	device_lock(&client->dev);
++	if (client->dev.driver != &gn_driver.driver) {
++		ret = -EPROBE_DEFER;
++	} else {
++		gn = i2c_get_clientdata(client);
++		mutex_lock(&gn->lock);
++		ret = fn(gn);
++		mutex_unlock(&gn->lock);
++	}
++	device_unlock(&client->dev);
++	put_device(&client->dev);
++	return ret;
++}
++
++/*
++ * 给 PON MAC 放行发射之前的检查：np 是光前端的 DT 节点（PON MAC 节点里的 phandle）。配置表已加载、0x80:0x87 bit5 现读为 0 才返回 0；
++ * 节点上还没绑本驱动返回 -EPROBE_DEFER，表没加载 -ENODATA，bit5 置位 -EPERM。只读，不改芯片状态。
++ */
++int gn28l9x_tx_arm_check(struct device_node *np)
++{
++	return gn_call(np, __gn_tx_check);
++}
++EXPORT_SYMBOL_GPL(gn28l9x_tx_arm_check);
++
++/*
++ * PON MAC 开、关光前端的发射（PON MAC 是发射的唯一所有者，见 zx279133-xgpon 的 tx_armed）：on 先做 gn28l9x_tx_arm_check 的核对再开，
++ * off 驱动 tx-disable 脚并置 Soft TX Disable、读回核对。返回 0 成功，负数是原因（on 失败时已退回关断）。
++ */
++int gn28l9x_tx_set(struct device_node *np, bool on)
++{
++	return gn_call(np, on ? __gn_tx_on : __gn_tx_off);
++}
++EXPORT_SYMBOL_GPL(gn28l9x_tx_set);
++
++static const struct of_device_id gn_of_match[] = {
++	{ .compatible = "semtech,gn28l96" },
++	{ .compatible = "semtech,gn28l97" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, gn_of_match);
++
++static struct i2c_driver gn_driver = {
++	.driver = {
++		.name = "gn28l9x",
++		.of_match_table = gn_of_match,
++		.dev_groups = gn_groups,
++		/* 经 sysfs 解绑会放掉 tx-disable 脚，用户态就能重新申请并拉低；只随驱动卸载走 remove */
++		.suppress_bind_attrs = true,
++	},
++	.probe = gn_probe,
++	.remove = gn_remove,
++	.shutdown = gn_remove,
++};
++
++static int __init gn_init(void)
++{
++	int ret;
++
++	gn_debugfs_root = debugfs_create_dir("gn28l9x", NULL);
++	ret = i2c_add_driver(&gn_driver);
++	if (ret)
++		debugfs_remove_recursive(gn_debugfs_root);
++	return ret;
++}
++module_init(gn_init);
++
++static void __exit gn_exit(void)
++{
++	i2c_del_driver(&gn_driver);
++	debugfs_remove_recursive(gn_debugfs_root);
++}
++module_exit(gn_exit);
++
++MODULE_DESCRIPTION("Semtech GN28L96/GN28L97 PON laser driver and limiting amplifier");
++MODULE_LICENSE("GPL");
+--- /dev/null
++++ b/include/linux/gn28l9x.h
+@@ -0,0 +1,27 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Semtech GN28L96/GN28L97 光前端给 PON MAC 的接口 */
++#ifndef _LINUX_GN28L9X_H
++#define _LINUX_GN28L9X_H
++
++#include <linux/errno.h>
++
++struct device_node;
++
++#if IS_REACHABLE(CONFIG_SEMTECH_GN28L9X)
++/* 放行发射之前的只读检查：0 = 可以放行；负数是不放行的原因 */
++int gn28l9x_tx_arm_check(struct device_node *np);
++/* 开、关发射（on 时先做上面的检查）；只给 PON MAC 用，它是发射的唯一所有者 */
++int gn28l9x_tx_set(struct device_node *np, bool on);
++#else
++static inline int gn28l9x_tx_arm_check(struct device_node *np)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline int gn28l9x_tx_set(struct device_node *np, bool on)
++{
++	return on ? -EOPNOTSUPP : 0;
++}
++#endif
++
++#endif
