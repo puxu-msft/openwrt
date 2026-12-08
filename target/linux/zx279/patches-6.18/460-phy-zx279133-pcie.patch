@@ -1,0 +1,483 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] phy: zte: add ZX279133 PCIe PHY
+
+中兴微 ZX279133 两路 PCIe 根复合体共用的 PHY（0x15204000）。初始化序列照原厂内核（Linux 5.4.196，F7615MV3 原厂归档还原的内核本体）里 zx133_pcie_controller_setup() 的读写：先清两路的使能字（原厂 Sys 区 0x10e00040、0x10e00048 的 bit0），TOPCRM+0x60 bit6 的 PHY 复位清了再置（各等 500 us），写车道参数表，控制字或上 0x808、等 10 ms，再或上 0x707、等 500 ms，等先初始化的那一路应用层 +0x10cc 的车道时钟待定位清零，最后置回两路的使能字。原厂在清使能字之后、PHY 复位之前选 pinctrl 的 pcie0、pcie1 两组引脚，选不上只打一行错、接着初始化；这里把两组挂在 PHY 节点的 default 状态上，由驱动核心在 PHY probe 时选上，先后与原厂不同（早于清使能字），选不上时 PHY probe 失败、两路控制器都不起来：有意让引脚配置的错误显式暴露，不带着未知的引脚状态初始化。原厂只在第一个控制器 probe 时做一次（全局标志 is_sw_inited_133），这里由 Generic PHY 的 init 引用计数保证只做一次。
+
+两条车道上挂的同一颗器件（F7615MV3 是 MT7916）的复位与电源也放在共用的 PHY 上：一颗器件的两个功能分挂两路控制器，任一路单独复位或断电都会拉掉另一路的链路。可选的 endpoint-reset-gpios（F7615MV3 是 WLAN_RESET，GPIO38）在 PHY 初始化开始时拉住、两路开 LTSSM 之前放开；可选的 vpcie3v3、vpcie1v8、vpcie1v0 三路电源在拉住复位之后按这个先后接通，路间间隔是各路电源节点的 startup-delay-us，PHY 退出与初始化失败时反序断开。F7615MV3 的原厂 U-Boot（U+0x31a14 起）开机把三路设成输出 0，依次接通 3.3 V、等 7 ms 接通 1.8 V、等 3 ms 接通 1.0 V，之后才把 WLAN_RESET 拉低 500 ms；这里改成先拉住复位再上电、复位一直拉到 PHY 初始化结束（510 ms 以上）。电源节点不带 regulator-boot-on 时注册就断开，节点的 off-on-delay-us 是断开时长的下限（regulator 核心从注册时或上一次断开时起算，开机第一次接通与 exit 之后再接通都适用）；轨上电压是否放到 0 取决于板上的电容。配了电源时取复位脚就拉住复位，不让复位脚以高电平驱动没电的器件。exit 先拉住两个复位再断电、总是返回 0（phy-core 在 exit 出错时不减 init_count，之后的 phy_init 都成了空操作，端点会一直没电）；初始化失败时同样重新拉住 PHY 复位再断电。
+
+两路各一条车道（原厂 num-lanes 为 1 的分支，“133_PCIE independent”）是 F7615MV3 走的路；两条车道并给 pcie0 的分支（zte,x2-lanes）只照原厂字节写出，没有上过实机。各寄存器的语义原厂没有符号，照原值写。
+
+类别：长远可用方案。适用范围：范围内通用（中兴微 ZX279133 这颗芯片的 PCIe PHY；车道参数表与等待时长取自本机原厂内核，同芯片别的板没有核过）；x2 分支未上实机。证据等级：PHY 初始化序列是原厂内核反汇编亲验（独立评审逐条对照过）；端点电源的先后与间隔是原厂 U-Boot 反汇编 U+0x31a14–0x31d98 亲验（独立评审亦亲验）。
+验证层级：真机端到端（F7615MV3，2026-12-08，试验件 wifi-pcie 至 wifi-pcie8）：PHY 控制字读回 0x80033f3f，与原厂开机读到的相同；两路链路起来（pcie0 5 GT/s x1、pcie1 2.5 GT/s x1），MT7916 两个功能经它们跑 Wi-Fi 流量；本补丁现在的样子（wifi-pcie8，`f5160d17f25`）开机打出 `endpoint power on: vpcie3v3 115318 us vpcie1v8 3768 us vpcie1v0 6 us`（原样，run-20261208-215559 的 log-boot.txt:274），三次开机里 3.3 V 那路 110–119 ms（含从注册起算的断开下限与 7 ms 间隔）、1.8 V 3.77 ms（含 3 ms）、1.0 V 5–6 µs，之后 verifyflow 的 wifi 业务经两路 PCIe 跑 2.4G 与 5G 的吞吐与随机文件往返，四个 PCI 功能的 AER 无增量。电源只核到软件侧：引导程序交给内核时三路已接通、复位已放开，断开时轨上电压是否掉到 0 未验证（要表笔）。断链与 ASPM 没验。
+
+--- /dev/null
++++ b/Documentation/devicetree/bindings/phy/zte,zx279133-pcie-phy.yaml
+@@ -0,0 +1,86 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/phy/zte,zx279133-pcie-phy.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: ZTE ZX279133 PCIe PHY
++
++maintainers:
++  - xp <a.xp@live.com>
++
++description: |
++  中兴微 ZX279133 两路 PCIe 根复合体共用的 PHY。两路控制器引用同一个 PHY，初始化只做一次（Generic PHY 的引用计数）：清两路使能字、PHY 复位脉冲、写车道参数表、分两步开控制字、等 pcie0 的车道时钟、置回两路使能字。两路各一条车道是缺省；zte,x2-lanes 是两条车道并给 pcie0 的接法（只照原厂字节写出，未上实机）。
++  endpoint-reset-gpios 与 vpcie3v3、vpcie1v8、vpcie1v0 三路电源属于两条车道上挂的同一颗器件（它的两个功能分挂两路控制器，任一路单独复位或断电都会拉掉另一路）：PHY 初始化开始时拉住复位，按 3.3 V、1.8 V、1.0 V 的先后接通电源（各路之间的间隔用电源节点自己的 startup-delay-us 描述，断开时长的下限用它们的 off-on-delay-us），复位在 PHY 初始化结束、两路控制器开链路训练之前放开；PHY 退出时拉住复位、按反序断开电源。两路的 PCIe 引脚组（pinctrl 的 pcie0、pcie1）挂在 PHY 的 default 状态上，PHY probe 时选上，早于 PHY 初始化（原厂在初始化里清两路使能字之后、PHY 复位之前才选）；选不上时 PHY probe 失败（原厂只报错、接着初始化）。
++
++properties:
++  compatible:
++    const: zte,zx279133-pcie-phy
++
++  reg:
++    items:
++      - description: PHY 寄存器
++      - description: 两路控制器的使能字（原厂 Sys 区 +0x40 起，只映射不占用）
++      - description: 先初始化的那一路控制器（本板 pcie0；只开 pcie1 的板写 pcie1）应用层区里的车道时钟状态字（+0x10cc，只映射不占用）
++
++  reg-names:
++    items:
++      - const: phy
++      - const: sys
++      - const: clk-status
++
++  resets:
++    maxItems: 1
++    description: PHY 复位（TOPCRM+0x60 bit6）
++
++  "#phy-cells":
++    const: 0
++
++  zte,x2-lanes:
++    type: boolean
++    description: 两条车道并给 pcie0（x2），缺省两路各一条
++
++  endpoint-reset-gpios:
++    maxItems: 1
++    description: 两条车道上挂的同一颗器件的复位脚
++
++  vpcie3v3-supply:
++    description: 这颗器件的 3.3 V 电源，最先接通
++
++  vpcie1v8-supply:
++    description: 这颗器件的 1.8 V 电源，3.3 V 之后接通
++
++  vpcie1v0-supply:
++    description: 这颗器件的 1.0 V 电源，最后接通
++
++  pinctrl-0: true
++
++  pinctrl-names:
++    const: default
++
++required:
++  - compatible
++  - reg
++  - reg-names
++  - resets
++  - "#phy-cells"
++
++additionalProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/gpio/gpio.h>
++
++    phy@15204000 {
++        compatible = "zte,zx279133-pcie-phy";
++        reg = <0x15204000 0x1000>, <0x10e00040 0x10>, <0x152010cc 0x4>;
++        reg-names = "phy", "sys", "clk-status";
++        resets = <&top_reset 6>;
++        endpoint-reset-gpios = <&gpio2 6 GPIO_ACTIVE_LOW>;
++        vpcie3v3-supply = <&reg_wifi_3v3>;
++        vpcie1v8-supply = <&reg_wifi_1v8>;
++        vpcie1v0-supply = <&reg_wifi_1v0>;
++        pinctrl-names = "default";
++        pinctrl-0 = <&pcie0_pins>, <&pcie1_pins>;
++        #phy-cells = <0>;
++    };
+--- a/drivers/phy/zte/Kconfig
++++ b/drivers/phy/zte/Kconfig
+@@ -24,3 +24,16 @@
+ 	  used by the SR1010 WAN path. It controls the SerDes clock, local
+ 	  resets, PLL mode words, and lock polling through the Generic PHY
+ 	  framework.
++
++config PHY_ZX279133_PCIE
++	tristate "ZTE ZX279133 PCIe PHY"
++	depends on OF && HAS_IOMEM
++	depends on ARM64 || COMPILE_TEST
++	select GENERIC_PHY
++	help
++	  Enable the PHY shared by the two PCIe root complexes of the ZTE
++	  ZX279133 SoC. The driver programs the vendor lane settings, pulses
++	  the PHY reset and waits for the lane clock before the controllers
++	  start link training. It also manages the reset line and the power
++	  rails of the device wired to both lanes, so that neither controller
++	  resets or powers off the function behind the other one.
+--- a/drivers/phy/zte/Makefile
++++ b/drivers/phy/zte/Makefile
+@@ -2,3 +2,4 @@
+ 
+ obj-$(CONFIG_PHY_ZX279133_UNI_SERDES) += phy-zx279133-uni-serdes.o
+ obj-$(CONFIG_PHY_ZX279133_PON_SERDES) += phy-zx279133-pon-serdes.o
++obj-$(CONFIG_PHY_ZX279133_PCIE) += phy-zx279133-pcie.o
+--- /dev/null
++++ b/drivers/phy/zte/phy-zx279133-pcie.c
+@@ -0,0 +1,353 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * 中兴微 ZX279133 两路 PCIe 根复合体共用的 PHY（0x15204000）。
++ *
++ * 初始化序列照原厂内核（Linux 5.4.196，原厂归档还原的内核本体）里
++ * zx133_pcie_controller_setup() 的逐条读写：两路控制器共用这一个 PHY，原厂只在第一个
++ * 控制器 probe 时做一次（全局标志 is_sw_inited_133），这里由 Generic PHY 框架的
++ * init 引用计数保证只做一次。两路各一条车道（“133_PCIE independent”，原厂 num-lanes
++ * 为 1 的分支）是本板实测走的路；两条车道并给 pcie0 作 x2 的分支（num-lanes 大于 1）
++ * 只照原厂字节写出，没有上过实机。各寄存器的语义原厂没有符号，未知的照原值写、不臆造名字。
++ *
++ * 两条车道上挂的同一颗器件（F7615MV3 是 MT7916）的复位与电源也由这里管，因为它的两个功能
++ * 分挂两路控制器，任一路单独复位或断电都会把另一路的链路一起拉掉：
++ * - 可选的 endpoint-reset-gpios 是它的复位（F7615MV3 是 WLAN_RESET，GPIO38）：PHY 初始化开始时
++ *   拉住，车道时钟起来、两路使能置位之前放开，拉住的时长不短于 PHY 初始化本身（510 ms 以上），
++ *   两路控制器开 LTSSM 都在这之后。原厂 U-Boot 在三路电源都接通之后把它拉低 500 ms 再拉高。
++ * - 可选的 vpcie3v3、vpcie1v8、vpcie1v0 三路电源（F7615MV3 是 GPIO 17、7、8 开关的三路）：
++ *   拉住复位之后按 3.3 V、1.8 V、1.0 V 的先后接通，两路之间的间隔是各路电源节点的
++ *   startup-delay-us（F7615MV3 照原厂 U-Boot 写 7 ms、3 ms）；exit 时与初始化失败时按反序断开。
++ *   电源节点不带 regulator-boot-on 时，regulator-fixed 注册时就把开关脚拉成断开；节点的
++ *   off-on-delay-us 是断开时长的下限，regulator 核心从注册时（或上一次断开时）起算，
++ *   所以开机的第一次接通与 exit 之后的再接通都至少断开这么久。断开时轨上电压是否放到 0
++ *   取决于板上的电容，驱动看不到。配了电源时，取复位脚时就拉住复位：注册时三路已断开，
++ *   不让复位脚以高电平驱动没电的器件（从电源注册到 PHY probe 的那段仍是引导程序交来的电平）。
++ */
++
++#include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/ktime.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/phy/phy.h>
++#include <linux/platform_device.h>
++#include <linux/regulator/consumer.h>
++#include <linux/reset.h>
++
++/* PHY 区 +0x000：原厂先整字写初值，再分两步或上 0x808、0x707；读回只有部分位可写（原厂开机读到 0x80033f3f）。无 Wi-Fi 的机型由原厂脚本写 0x80032020 关 PCIe。 */
++#define ZX279133_PCIE_PHY_CTRL			0x000
++#define ZX279133_PCIE_PHY_CTRL_STEP1		0x00000808
++#define ZX279133_PCIE_PHY_CTRL_STEP2		0x00000707
++
++/* "sys" 区从 0x10e00040 起：+0x0、+0x8 的 bit0 是 pcie0、pcie1 的使能，原厂在 PHY 初始化前清、初始化完置位 */
++#define ZX279133_PCIE_SYS_EN(n)			((n) * 0x8)
++#define ZX279133_PCIE_SYS_EN_BIT		BIT(0)
++
++/* "clk-status" 是先初始化的那一路控制器 Csr 区的 +0x10cc（原厂读先 probe 那一路自己的；本板是 pcie0）：车道时钟没起来时 bit14（x2 时 bit14、bit15）为 1，原厂一直等到清零。只开 pcie1 的板把它指到 pcie1 的 Csr+0x10cc */
++#define ZX279133_PCIE_CLK_PENDING_X1		BIT(14)
++#define ZX279133_PCIE_CLK_PENDING_X2		(BIT(14) | BIT(15))
++#define ZX279133_PCIE_CLK_TIMEOUT_US		100000
++
++/* 原厂 PHY 复位脉冲两侧各等 500 us、置 0x808 后等 10 ms、置 0x707 后等 500 ms */
++#define ZX279133_PCIE_PHY_RESET_US		500
++#define ZX279133_PCIE_PHY_STEP1_MS		10
++#define ZX279133_PCIE_PHY_STEP2_MS		500
++
++struct zx279133_pcie_phy_word {
++	u16 off;
++	u32 val;
++};
++
++/* 原厂 num-lanes 为 1 的分支（两路各一条车道），按原厂写的先后顺序；0x11c 写两次是原厂原样 */
++static const struct zx279133_pcie_phy_word zx279133_pcie_phy_x1x1[] = {
++	{ 0x000, 0xfffff0f0 }, { 0x174, 0x00752752 }, { 0x338, 0x00752752 },
++	{ 0x17c, 0x00643643 }, { 0x340, 0x00643643 }, { 0x11c, 0x60000d10 },
++	{ 0x0a4, 0x183e0000 }, { 0x0b4, 0x0000d009 }, { 0x15c, 0x07d55000 },
++	{ 0x160, 0x030e3f00 }, { 0x168, 0x102a5880 }, { 0x16c, 0x0000000b },
++	{ 0x180, 0x01970377 }, { 0x184, 0x00190287 }, { 0x188, 0x00190028 },
++	{ 0x2e0, 0x60000d10 }, { 0x2e4, 0x08330100 }, { 0x264, 0x183e0000 },
++	{ 0x274, 0x0000d009 }, { 0x320, 0x07d55000 }, { 0x324, 0x030e3f00 },
++	{ 0x32c, 0x102a5880 }, { 0x330, 0x0000000b }, { 0x344, 0x01970377 },
++	{ 0x348, 0x00190287 }, { 0x34c, 0x00190028 }, { 0x124, 0x00c21407 },
++	{ 0x11c, 0x60000d00 }, { 0x128, 0x017c0010 }, { 0x2e8, 0x00c21407 },
++	{ 0x2e0, 0x60000d00 }, { 0x2ec, 0x017c0010 },
++};
++
++/* 原厂 num-lanes 大于 1 的分支（两条车道并给 pcie0）：只照原厂字节，未上实机 */
++static const struct zx279133_pcie_phy_word zx279133_pcie_phy_x2[] = {
++	{ 0x000, 0x7ffff0f0 }, { 0x174, 0x00752752 }, { 0x338, 0x00752752 },
++	{ 0x17c, 0x00643643 }, { 0x340, 0x00643643 }, { 0x00c, 0x00080016 },
++	{ 0x1cc, 0x00080016 }, { 0x11c, 0x60000d10 }, { 0x0a4, 0x183e0000 },
++	{ 0x0b4, 0x0000d009 }, { 0x15c, 0x07d55000 }, { 0x160, 0x030e3f00 },
++	{ 0x168, 0x102a5880 }, { 0x16c, 0x0000000b }, { 0x180, 0x01970377 },
++	{ 0x184, 0x00190287 }, { 0x188, 0x00190028 }, { 0x2e0, 0x00000d10 },
++	{ 0x2e4, 0x08310142 }, { 0x30c, 0x0222000c }, { 0x320, 0x07d55000 },
++	{ 0x324, 0x030e3f00 }, { 0x32c, 0x102c5880 }, { 0x330, 0x0000000b },
++	{ 0x344, 0x01970377 }, { 0x348, 0x00190287 }, { 0x34c, 0x00190028 },
++	{ 0x264, 0x183e0000 }, { 0x274, 0x0000d009 }, { 0x290, 0x07000000 },
++	{ 0x2a4, 0x00005034 }, { 0x124, 0x00c21407 }, { 0x11c, 0x60000d00 },
++	{ 0x128, 0x017c0010 }, { 0x2e8, 0x00c21407 }, { 0x2e0, 0x00000d00 },
++	{ 0x2ec, 0x017c0010 },
++};
++
++/* 端点电源的接通先后；断开按反序 */
++static const char * const zx279133_pcie_phy_supplies[] = {
++	"vpcie3v3", "vpcie1v8", "vpcie1v0",
++};
++
++struct zx279133_pcie_phy {
++	struct device *dev;
++	void __iomem *base;
++	void __iomem *sys;
++	void __iomem *clk_status;
++	struct reset_control *rst;
++	struct gpio_desc *ep_reset;
++	struct regulator *supply[ARRAY_SIZE(zx279133_pcie_phy_supplies)];	/* 没写的为 NULL */
++	bool x2;
++};
++
++static void zx279133_pcie_phy_power_off(struct zx279133_pcie_phy *zphy, unsigned int n)
++{
++	while (n--)
++		if (zphy->supply[n])
++			regulator_disable(zphy->supply[n]);
++}
++
++/*
++ * 按 3.3 V、1.8 V、1.0 V 的先后接通；每路的 regulator_enable 里，regulator 核心先等够这一路的
++ * off-on-delay-us（从注册或上一次断开起算），接通后再等 startup-delay-us，才轮到下一路。
++ * 每路 regulator_enable 的耗时打一行，作两段间隔与断开下限确实在软件里走过的证据（轨上的电压另要表笔）。
++ */
++static int zx279133_pcie_phy_power_on(struct zx279133_pcie_phy *zphy)
++{
++	char buf[96];
++	size_t len = 0;
++	unsigned int i;
++	ktime_t t0;
++	int ret;
++
++	for (i = 0; i < ARRAY_SIZE(zphy->supply); i++) {
++		if (!zphy->supply[i])
++			continue;
++		t0 = ktime_get();
++		ret = regulator_enable(zphy->supply[i]);
++		if (ret) {
++			dev_err(zphy->dev, "enable %s-supply: %d\n",
++				zx279133_pcie_phy_supplies[i], ret);
++			zx279133_pcie_phy_power_off(zphy, i);
++			return ret;
++		}
++		len += scnprintf(buf + len, sizeof(buf) - len, " %s %lld us",
++				 zx279133_pcie_phy_supplies[i],
++				 ktime_us_delta(ktime_get(), t0));
++	}
++	if (len)
++		dev_info(zphy->dev, "endpoint power on:%s\n", buf);
++	return 0;
++}
++
++static void zx279133_pcie_phy_set_enable(struct zx279133_pcie_phy *zphy, bool on)
++{
++	unsigned int n;
++
++	for (n = 0; n < 2; n++) {
++		void __iomem *reg = zphy->sys + ZX279133_PCIE_SYS_EN(n);
++		u32 val = readl(reg);
++
++		if (on)
++			val |= ZX279133_PCIE_SYS_EN_BIT;
++		else
++			val &= ~ZX279133_PCIE_SYS_EN_BIT;
++		writel(val, reg);
++	}
++}
++
++static int zx279133_pcie_phy_init(struct phy *phy)
++{
++	struct zx279133_pcie_phy *zphy = phy_get_drvdata(phy);
++	const struct zx279133_pcie_phy_word *tbl;
++	unsigned int i, n;
++	u32 pending, val;
++	int ret;
++
++	if (zphy->x2) {
++		tbl = zx279133_pcie_phy_x2;
++		n = ARRAY_SIZE(zx279133_pcie_phy_x2);
++		pending = ZX279133_PCIE_CLK_PENDING_X2;
++	} else {
++		tbl = zx279133_pcie_phy_x1x1;
++		n = ARRAY_SIZE(zx279133_pcie_phy_x1x1);
++		pending = ZX279133_PCIE_CLK_PENDING_X1;
++	}
++
++	zx279133_pcie_phy_set_enable(zphy, false);
++	if (zphy->ep_reset) {
++		ret = gpiod_direction_output(zphy->ep_reset, 1);
++		if (ret)
++			return ret;
++	}
++
++	ret = zx279133_pcie_phy_power_on(zphy);
++	if (ret)
++		return ret;
++
++	ret = reset_control_assert(zphy->rst);
++	if (ret)
++		goto err_power;
++	udelay(ZX279133_PCIE_PHY_RESET_US);
++	ret = reset_control_deassert(zphy->rst);
++	if (ret)
++		goto err_power;
++	udelay(ZX279133_PCIE_PHY_RESET_US);
++
++	for (i = 0; i < n; i++)
++		writel(tbl[i].val, zphy->base + tbl[i].off);
++
++	val = readl(zphy->base + ZX279133_PCIE_PHY_CTRL);
++	writel(val | ZX279133_PCIE_PHY_CTRL_STEP1, zphy->base + ZX279133_PCIE_PHY_CTRL);
++	msleep(ZX279133_PCIE_PHY_STEP1_MS);
++	val = readl(zphy->base + ZX279133_PCIE_PHY_CTRL);
++	writel(val | ZX279133_PCIE_PHY_CTRL_STEP2, zphy->base + ZX279133_PCIE_PHY_CTRL);
++	msleep(ZX279133_PCIE_PHY_STEP2_MS);
++
++	ret = readl_poll_timeout(zphy->clk_status, val, !(val & pending),
++				 100, ZX279133_PCIE_CLK_TIMEOUT_US);
++	if (ret) {
++		dev_err(zphy->dev, "lane clock not generated (status %#x)\n", val);
++		goto err_power;
++	}
++
++	if (zphy->ep_reset)
++		gpiod_set_value_cansleep(zphy->ep_reset, 0);
++	zx279133_pcie_phy_set_enable(zphy, true);
++
++	dev_info(zphy->dev, "%s lanes up, ctrl %#x%s\n", zphy->x2 ? "x2" : "x1+x1",
++		 readl(zphy->base + ZX279133_PCIE_PHY_CTRL),
++		 zphy->ep_reset ? ", endpoint reset released" : "");
++	return 0;
++
++err_power:
++	reset_control_assert(zphy->rst);
++	zx279133_pcie_phy_power_off(zphy, ARRAY_SIZE(zphy->supply));
++	return ret;
++}
++
++/*
++ * 先拉住端点与 PHY 的复位、再断电，总是返回 0：phy-core 在 exit 返回错误时不减 init_count，
++ * 之后的 phy_init 都成了空操作，端点会一直没电；PHY 复位拉不住只告警。
++ */
++static int zx279133_pcie_phy_exit(struct phy *phy)
++{
++	struct zx279133_pcie_phy *zphy = phy_get_drvdata(phy);
++	int ret;
++
++	zx279133_pcie_phy_set_enable(zphy, false);
++	if (zphy->ep_reset)
++		gpiod_set_value_cansleep(zphy->ep_reset, 1);
++	ret = reset_control_assert(zphy->rst);
++	if (ret)
++		dev_warn(zphy->dev, "assert PHY reset: %d\n", ret);
++	zx279133_pcie_phy_power_off(zphy, ARRAY_SIZE(zphy->supply));
++	return 0;
++}
++
++static const struct phy_ops zx279133_pcie_phy_ops = {
++	.init = zx279133_pcie_phy_init,
++	.exit = zx279133_pcie_phy_exit,
++	.owner = THIS_MODULE,
++};
++
++static void __iomem *zx279133_pcie_phy_map_shared(struct platform_device *pdev,
++						  const char *name)
++{
++	struct resource *res;
++
++	/* sys 与 clk-status 落在别的块里（clk-status 在 pcie0 控制器的 Csr 区内），只映射、不占用区间 */
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
++	if (!res)
++		return IOMEM_ERR_PTR(-EINVAL);
++	return devm_ioremap(&pdev->dev, res->start, resource_size(res)) ?:
++	       IOMEM_ERR_PTR(-ENOMEM);
++}
++
++static int zx279133_pcie_phy_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct zx279133_pcie_phy *zphy;
++	struct phy_provider *provider;
++	struct phy *phy;
++	unsigned int i;
++	enum gpiod_flags ep_flags = GPIOD_ASIS;
++
++	zphy = devm_kzalloc(dev, sizeof(*zphy), GFP_KERNEL);
++	if (!zphy)
++		return -ENOMEM;
++	zphy->dev = dev;
++	zphy->x2 = of_property_read_bool(dev->of_node, "zte,x2-lanes");
++
++	zphy->base = devm_platform_ioremap_resource_byname(pdev, "phy");
++	if (IS_ERR(zphy->base))
++		return PTR_ERR(zphy->base);
++
++	zphy->sys = zx279133_pcie_phy_map_shared(pdev, "sys");
++	if (IS_ERR(zphy->sys))
++		return dev_err_probe(dev, PTR_ERR(zphy->sys), "no sys region\n");
++
++	zphy->clk_status = zx279133_pcie_phy_map_shared(pdev, "clk-status");
++	if (IS_ERR(zphy->clk_status))
++		return dev_err_probe(dev, PTR_ERR(zphy->clk_status),
++				     "no clk-status region\n");
++
++	zphy->rst = devm_reset_control_get_exclusive(dev, NULL);
++	if (IS_ERR(zphy->rst))
++		return dev_err_probe(dev, PTR_ERR(zphy->rst), "no reset\n");
++
++	for (i = 0; i < ARRAY_SIZE(zphy->supply); i++) {
++		struct regulator *reg = devm_regulator_get_optional(dev, zx279133_pcie_phy_supplies[i]);
++
++		if (IS_ERR(reg) && PTR_ERR(reg) != -ENODEV)
++			return dev_err_probe(dev, PTR_ERR(reg), "no %s-supply\n",
++					     zx279133_pcie_phy_supplies[i]);
++		zphy->supply[i] = IS_ERR(reg) ? NULL : reg;
++		if (zphy->supply[i])
++			ep_flags = GPIOD_OUT_HIGH;
++	}
++
++	/*
++	 * 配了端点电源时取脚就拉住复位（电源注册时已断开，见文件头）；没配时不改电平，
++	 * 引导程序放开的器件在 init 之前保持原样
++	 */
++	zphy->ep_reset = devm_gpiod_get_optional(dev, "endpoint-reset", ep_flags);
++	if (IS_ERR(zphy->ep_reset))
++		return dev_err_probe(dev, PTR_ERR(zphy->ep_reset), "no endpoint reset GPIO\n");
++
++	phy = devm_phy_create(dev, NULL, &zx279133_pcie_phy_ops);
++	if (IS_ERR(phy))
++		return PTR_ERR(phy);
++	phy_set_drvdata(phy, zphy);
++
++	provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
++	return PTR_ERR_OR_ZERO(provider);
++}
++
++static const struct of_device_id zx279133_pcie_phy_of_match[] = {
++	{ .compatible = "zte,zx279133-pcie-phy" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, zx279133_pcie_phy_of_match);
++
++static struct platform_driver zx279133_pcie_phy_driver = {
++	.probe = zx279133_pcie_phy_probe,
++	.driver = {
++		.name = "zx279133-pcie-phy",
++		.of_match_table = zx279133_pcie_phy_of_match,
++		.suppress_bind_attrs = true,
++	},
++};
++module_platform_driver(zx279133_pcie_phy_driver);
++
++MODULE_DESCRIPTION("ZTE ZX279133 PCIe PHY");
++MODULE_LICENSE("GPL");
