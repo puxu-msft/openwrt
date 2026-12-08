@@ -18,6 +18,7 @@
 		serial0 = &uart0;
 		watchdog0 = &watchdog0;
 		watchdog1 = &watchdog1;
+		i2c1 = &i2c1;
 	};
 
 	/*
@@ -138,11 +139,21 @@
 };
 
 /*
- * 核电压 PWM（第 1 路）：原厂设备树的 pwm 节点不带 pinctrl（原厂启动日志 "zx-pwm 14f10000.pwm: Failed to get pwm pins"，facts:1999），原厂内核不动这几个引脚的复用（由一级引导或复位缺省决定）；dtsi 的 pwm_pins 四个引脚里 p0-8、p0-9 在原厂设备树里也列为 i2c1 的引脚（runtime-dts:856、880），本机实际接法未核。照原厂不改引脚复用。
+ * 核电压 PWM（第 1 路）：原厂设备树的 pwm 节点不带 pinctrl（原厂启动日志 "zx-pwm 14f10000.pwm: Failed to get pwm pins"，facts:1999），原厂由内核内建的 zte_gpio_init 按板级表整字写 pinmux；这里不选 pwm_pins。dtsi 的 pwm_pins 四个候选脚里 p0-8、p0-9 在本板是 i2c1（原厂板级表 vid 29 写复用值 0；2026-12-08 实测现值 0，下面的 &i2c1），p0-12、p0-13 实测是 3、1，也不在 PWM 功能上（PWM 的复用值是 1、1、2、2），核电压 PWM 实际从哪个脚出未核（docs/TASKS.md「核电压 PWM 的输出脚」）。
  */
 &pwm {
 	/delete-property/ pinctrl-names;
 	/delete-property/ pinctrl-0;
+};
+
+/*
+ * i2c1 挂光模块的光前端 GN28L97：真总线上应答的是 A2 页（0x51），本板没有 A0 器件，A0 页由驱动从校准表提供（原厂同样如此：facts:2654–2659 的 vendor/PN 读的是内存里的 A0 副本，docs/15-PON-XGPON.md §5.1）。
+ * 引脚复用 p0-8、p0-9 选 i2c1（复用值 0）：原厂由 zte_gpio_init 按板级表写成 0，实测现值也是 0（captures/20261208-pon-i2c/probe.txt），这里显式选上，不依赖引导留下的值。
+ */
+&i2c1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c1_pins>;
+	status = "okay";
 };
 
 /* 温度传感器（PVT）：原厂运行时设备树 pvt@10e70000（runtime-dts:1065–1075）okay；温度按 eFuse 0x44 的 ttrim 校准（dtsi 的 efuse 节点）。 */
