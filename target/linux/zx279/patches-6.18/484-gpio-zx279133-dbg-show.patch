@@ -1,0 +1,63 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] gpio: zx279133: debugfs 里打出全部线的方向与电平
+
+gpiolib 缺省的 debugfs 只列被申请了的线；板级的使能脚在内核里没有消费者时（如光模块的发射开关 GPIO34、供电控制 GPIO3、BOB 使能 GPIO36），它们的方向与电平只能从寄存器读。dbg_show 先打 DIR 与 DATA 两个字，再逐条打方向、物理电平与申请者，线被用作中断时另标 IRQ；申请者声明的低有效在描述符里、驱动接口拿不到，不标（gpiolib 自己的部分照旧列出被申请的线及其 ACTIVE LOW）。
+
+类别：长远可用方案（可观测性）；适用范围：范围内通用（中兴微 ZX279133 的 GPIO）。验证层级：内核编译（-Werror）；上机读 /sys/kernel/debug/gpio。
+
+--- a/drivers/gpio/gpio-zx279133.c
++++ b/drivers/gpio/gpio-zx279133.c
+@@ -10,6 +10,8 @@
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+ #include <linux/property.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
+ #include <linux/spinlock.h>
+ 
+ #define ZX279133_GPIO_DIR		0x00
+@@ -57,6 +59,36 @@
+ 	return 0;
+ }
+ 
++/*
++ * debugfs 的 gpio 文件逐条打出全部 16 条线的方向与输入电平，包括没被谁申请的线：
++ * 板级的使能脚（如光模块的发射开关、供电控制）在内核里没有消费者时，现值只能从这里读。
++ */
++static void zx279133_gpio_dbg_show(struct seq_file *s, struct gpio_chip *chip)
++{
++	struct zx279133_gpio *gpio = gpiochip_get_data(chip);
++	u16 direction = readw(gpio->base + ZX279133_GPIO_DIR);
++	u16 data = readw(gpio->base + ZX279133_GPIO_DATA);
++	unsigned int offset;
++
++	seq_printf(s, " dir 0x%04x data 0x%04x\n", direction, data);
++	for (offset = 0; offset < chip->ngpio; offset++) {
++		char *label = gpiochip_dup_line_label(chip, offset);
++
++		/*
++		 * 电平是引脚上的物理电平。线被用作中断时标 IRQ；申请者声明的低有效在描述符里，
++		 * 驱动侧接口拿不到（gpiochip_get_desc 只在 gpiolib 内部），要看就读 /sys/kernel/debug/gpio 的 gpiolib 部分。
++		 */
++		seq_printf(s, " gpio-%-3u line %2u %-3s %s %s%s\n",
++			   chip->base + offset, offset,
++			   direction & BIT(offset) ? "out" : "in",
++			   data & BIT(offset) ? "hi" : "lo",
++			   IS_ERR_OR_NULL(label) ? "" : label,
++			   gpiochip_line_is_irq(chip, offset) ? " IRQ" : "");
++		if (!IS_ERR(label))
++			kfree(label);
++	}
++}
++
+ static int zx279133_gpio_get(struct gpio_chip *chip, unsigned int offset)
+ {
+ 	struct zx279133_gpio *gpio = gpiochip_get_data(chip);
+@@ -289,6 +321,7 @@
+ 	gpio->chip.direction_output = zx279133_gpio_direction_output;
+ 	gpio->chip.get = zx279133_gpio_get;
+ 	gpio->chip.set = zx279133_gpio_set;
++	gpio->chip.dbg_show = zx279133_gpio_dbg_show;
+ 
+ 	irq_chip = &gpio->chip.irq;
+ 	gpio_irq_chip_set_chip(irq_chip, &zx279133_gpio_irq_chip);
