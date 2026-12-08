@@ -6,6 +6,8 @@
  */
 /dts-v1/;
 
+#include <dt-bindings/gpio/gpio.h>
+
 #include "zx279133.dtsi"
 
 / {
@@ -16,6 +18,46 @@
 		serial0 = &uart0;
 		watchdog0 = &watchdog0;
 		watchdog1 = &watchdog1;
+	};
+
+	/*
+	 * MT7916 的三路电源，GPIO 号取自原厂 U-Boot 的板级 GPIO 表（WIFI_3DOT3V 17、WIFI_1DOT8V 7、WIFI_1V 8，高有效；
+	 * docs/14 gpio-pinctrl）。原厂 U-Boot（U+0x31a14 起）开机按表把三路设成输出 0，再依次接通 3.3 V、等 7 ms 接通 1.8 V、
+	 * 等 3 ms 接通 1.0 V，之后 PHY_RST 拉低 100 ms、WLAN_RESET 拉低 500 ms。这里由 PCIe PHY 驱动（&pcie_phy 的三个 *-supply）
+	 * 在拉住 WLAN_RESET 之后按同样先后接通，两路之间的 7 ms、3 ms 是前两路的 startup-delay-us。不带 regulator-boot-on，
+	 * 注册时开关脚就拉成断开；off-on-delay-us 是断开时长的下限（regulator 核心从注册时或上一次断开时起算，开机的第一次接通
+	 * 与 PHY exit 之后的再接通都适用），100 ms 是保守取值、没有原厂或数据手册依据。轨上电压是否放到 0 取决于板上的电容，未测。
+	 */
+	reg_wifi_3v3: regulator-wifi-3v3 {
+		compatible = "regulator-fixed";
+		regulator-name = "wifi-3v3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&gpio1 1 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <7000>;
+		off-on-delay-us = <100000>;
+	};
+
+	reg_wifi_1v8: regulator-wifi-1v8 {
+		compatible = "regulator-fixed";
+		regulator-name = "wifi-1v8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&gpio0 7 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <3000>;
+		off-on-delay-us = <100000>;
+	};
+
+	reg_wifi_1v0: regulator-wifi-1v0 {
+		compatible = "regulator-fixed";
+		regulator-name = "wifi-1v0";
+		regulator-min-microvolt = <1000000>;
+		regulator-max-microvolt = <1000000>;
+		gpio = <&gpio0 8 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		off-on-delay-us = <100000>;
 	};
 
 	chosen {
@@ -145,6 +187,69 @@
 };
 
 /*
+ * MT7916（DBDC：band 0 是 2.4G、band 1 是 5G）以两个 PCIe 功能接入：主功能 14c3:7906 在 pcie1（原厂 0001:01:00.0，2.5 GT/s x1），
+ * HIF2 从属功能 14c3:790a 在 pcie0（原厂 0000:01:00.0，5 GT/s x1）；mt76 的 mt7915e 先绑 HIF2、再由主功能按识别号配对。
+ * EEPROM 取 wlan 分区 caldata 的前 4 KiB；MAC 照原厂：2.4G 与 LAN 同用标签 0x0100（原厂 wlan0 = 80:88:00:c0:73:22），5G 用标签 0x0101。
+ * MT7916 的复位是 WLAN_RESET（GPIO38，低有效；原厂 U-Boot 每次开机拉低 500 ms，串口日志 “mtk reset,66” 的 66 是板级表的表项号）：
+ * 两个功能分挂两路控制器，复位与三路电源都挂在两路共用的 PHY 上：PHY 初始化开始时拉住复位、按 3.3 V、1.8 V、1.0 V 接通电源，
+ * 两路开 LTSSM 之前放开复位；PHY 退出时拉住复位、反序断电。
+ */
+&pcie_phy {
+	endpoint-reset-gpios = <&gpio2 6 GPIO_ACTIVE_LOW>;
+	vpcie3v3-supply = <&reg_wifi_3v3>;
+	vpcie1v8-supply = <&reg_wifi_1v8>;
+	vpcie1v0-supply = <&reg_wifi_1v0>;
+	status = "okay";
+};
+
+&pcie0 {
+	status = "okay";
+
+	pcie@0,0 {
+		reg = <0x0000 0 0 0 0>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		device_type = "pci";
+		ranges;
+	};
+};
+
+/* 主功能那一路照原厂只跑 Gen1（原厂设备树 target-speed = 1，开机读到 2.5 GT/s x1，器件能力 5 GT/s x2）；是不是板级限制未核（docs/TASKS「PCIe 与 Wi-Fi（MT7916）移植」⑤） */
+&pcie1 {
+	max-link-speed = <1>;
+	status = "okay";
+
+	pcie@0,0 {
+		reg = <0x0000 0 0 0 0>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		device_type = "pci";
+		ranges;
+
+		wifi@0,0 {
+			compatible = "mediatek,mt76";
+			reg = <0x0000 0 0 0 0>;
+			nvmem-cells = <&mt7916_eeprom>;
+			nvmem-cell-names = "eeprom";
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			band@0 {
+				reg = <0>;
+				nvmem-cells = <&macaddr_paramtag_100>;
+				nvmem-cell-names = "mac-address";
+			};
+
+			band@1 {
+				reg = <1>;
+				nvmem-cells = <&macaddr_paramtag_101>;
+				nvmem-cell-names = "mac-address";
+			};
+		};
+	};
+};
+
+/*
  * SPI-NAND（SkyHigh S35ML02G300，256 MiB）。整片 NAND 是本机唯一的启动入口，mtd1 是原厂首级与原厂 U-Boot、mtd3 是设备身份与配置密钥（刷写红线），写坏只能上编程器，所以写的限制在内核里分层强制，不靠上层自觉。
  *
  * 缺省（本设备树原样，测试系统都这样起）严格只读，三层：
@@ -218,6 +323,11 @@
 					macaddr_paramtag_100: mac-address@100 {
 						reg = <0x100>;
 					};
+
+					/* 5G（MT7916 band 1）用第二个 MAC：原厂 wlan4 是 80:88:00:c0:73:23（facts:1764） */
+					macaddr_paramtag_101: mac-address@101 {
+						reg = <0x101>;
+					};
 				};
 			};
 
@@ -233,7 +343,7 @@
 					#address-cells = <1>;
 					#size-cells = <1>;
 
-					/* Wi-Fi 移植时 PCIe 下 MT7916 的节点以 nvmem-cells = <&mt7916_eeprom>、nvmem-cell-names = "eeprom" 取它（mt76 的 mt76_get_of_data_from_nvmem()） */
+					/* PCIe 下 MT7916 的节点（&pcie1 里的 wifi@0,0）以 nvmem-cells = <&mt7916_eeprom>、nvmem-cell-names = "eeprom" 取它（mt76 的 mt76_get_of_data_from_nvmem()） */
 					mt7916_eeprom: eeprom@0 {
 						reg = <0x0 0x1000>;
 					};

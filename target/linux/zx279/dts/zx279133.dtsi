@@ -278,6 +278,17 @@
 				function = "pwm";
 				pins = "p0-8", "p0-9", "p0-12", "p0-13";
 			};
+
+			/* PCIe 两路的引脚，复用值 0（原厂运行时设备树 pcie0-pins、pcie1-pins，runtime-dts:972–985） */
+			pcie0_pins: pcie0-pins {
+				function = "pcie0";
+				pins = "p4-2", "p4-3";
+			};
+
+			pcie1_pins: pcie1-pins {
+				function = "pcie1";
+				pins = "p4-4", "p4-5";
+			};
 		};
 
 		gpio0: gpio@10d10000 {
@@ -434,6 +445,165 @@
 				 <&topcrm ZX279133_TOPCRM_CLK_USB_PCLK>,
 				 <&topcrm ZX279133_TOPCRM_CLK_USB_CCI_ACLK>;
 			clock-names = "core", "reg", "cci";
+			dma-coherent;
+			status = "disabled";
+		};
+
+		/*
+		 * 两路 PCIe 根复合体共用的 PHY（原厂运行时设备树两个 pcie 节点的 Phy 区，runtime-dts:1411、1450）。
+		 * sys 是原厂 Sys 区（0x10e00000）+0x40 起的两个使能字，clk-status 是先初始化的那一路（pcie0）控制器应用层区的 +0x10cc（车道时钟没起来时 bit14 为 1），都只映射不占用；
+		 * 复位是 TOPCRM+0x60 的 bit6（原厂 zx133_pcie_controller_setup() 清了再置，各等 500 us）。
+		 */
+		pcie_phy: phy@15204000 {
+			compatible = "zte,zx279133-pcie-phy";
+			reg = <0x0 0x15204000 0x0 0x1000>,
+			      <0x0 0x10e00040 0x0 0x10>,
+			      <0x0 0x152010cc 0x0 0x4>;
+			reg-names = "phy", "sys", "clk-status";
+			resets = <&top_reset 6>;
+			/* 原厂在两路共用的 PHY 初始化里、清两路使能字之后选这两组引脚；这里挂在 PHY 上，PHY probe 时就选上（早于清使能字），选不上时 PHY probe 失败 */
+			pinctrl-names = "default";
+			pinctrl-0 = <&pcie0_pins>, <&pcie1_pins>;
+			#phy-cells = <0>;
+			status = "disabled";
+		};
+
+		/*
+		 * PCIe 根复合体（Synopsys DesignWare 核，DBI 4 MiB，iATU 在 DBI +0x300000）。地址与中断照原厂运行时设备树（runtime-dts:1395–1472）：
+		 * app 是原厂 Csr 区，config 是原厂 Config 区，spimode 是原厂 Spimode 区；INTx 依次是 SPI 0x71、0x70、0x6f、0x6e（pcie1 是 0xa4..0xa1），电平高。
+		 * 原厂两路都写 dma-coherent（USB/PCIe 一侧的 CCI 字 0x1500001c/+0x20 在我们这条链上已是原厂 zxboot 写的 0x20022002，docs/11 §2.7 的基线读数）。
+		 * 原厂 dma-ranges 只给了恒等映射，原厂驱动不编程入站 iATU；这里不写 dma-ranges，与原厂一样不开入站窗口。
+		 * iMSI-RX 的 32 个向量各有一条 SPI（pcie0 0x43..0x62、pcie1 0x76..0x95，电平高，原厂 msi 节点的 msi_num）；msi-route 是原厂 Msi 区（0x10e00000、0x10e00004），原厂开 MSI 前往里写全 1。
+		 * 原厂的 MSI 控制器节点是 disabled，原厂 Wi-Fi 走的是 INTx；去掉 msi-route 与 vec0..vec31 就只用 INTx。
+		 */
+		pcie0: pcie@1f000000 {
+			compatible = "zte,zx279133-pcie";
+			reg = <0x0 0x1f000000 0x0 0x400000>,
+			      <0x0 0x15200000 0x0 0x2000>,
+			      <0x0 0x2f800000 0x0 0x800000>,
+			      <0x0 0x00600060 0x0 0x4>,
+			      <0x0 0x10e00000 0x0 0x4>;
+			reg-names = "dbi", "app", "config", "spimode", "msi-route";
+			interrupts = <GIC_SPI 0x43 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x44 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x45 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x46 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x47 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x48 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x49 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x4a IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x4b IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x4c IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x4d IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x4e IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x4f IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x50 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x51 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x52 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x53 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x54 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x55 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x56 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x57 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x58 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x59 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x5a IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x5b IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x5c IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x5d IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x5e IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x5f IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x60 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x61 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x62 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "vec0", "vec1", "vec2", "vec3", "vec4", "vec5", "vec6", "vec7",
+					  "vec8", "vec9", "vec10", "vec11", "vec12", "vec13", "vec14", "vec15",
+					  "vec16", "vec17", "vec18", "vec19", "vec20", "vec21", "vec22", "vec23",
+					  "vec24", "vec25", "vec26", "vec27", "vec28", "vec29", "vec30", "vec31";
+			#address-cells = <3>;
+			#size-cells = <2>;
+			device_type = "pci";
+			linux,pci-domain = <0>;
+			bus-range = <0x0 0xff>;
+			num-lanes = <1>;
+			/* 照原厂设备树：pcie0 写的是 target-speed = 2（原厂配置，不是实测的芯片上限）；pcie1 的板级取值见各板 DTS */
+			max-link-speed = <2>;
+			ranges = <0x01000000 0x0 0x2f000000 0x0 0x2f000000 0x0 0x100000>,
+				 <0x02000000 0x0 0x20000000 0x0 0x20000000 0x0 0xf000000>;
+			#interrupt-cells = <1>;
+			interrupt-map-mask = <0 0 0 7>;
+			interrupt-map = <0 0 0 1 &gic 0 0 GIC_SPI 0x71 IRQ_TYPE_LEVEL_HIGH>,
+					<0 0 0 2 &gic 0 0 GIC_SPI 0x70 IRQ_TYPE_LEVEL_HIGH>,
+					<0 0 0 3 &gic 0 0 GIC_SPI 0x6f IRQ_TYPE_LEVEL_HIGH>,
+					<0 0 0 4 &gic 0 0 GIC_SPI 0x6e IRQ_TYPE_LEVEL_HIGH>;
+			phys = <&pcie_phy>;
+			phy-names = "pcie";
+			dma-coherent;
+			status = "disabled";
+		};
+
+		pcie1: pcie@1f400000 {
+			compatible = "zte,zx279133-pcie";
+			reg = <0x0 0x1f400000 0x0 0x400000>,
+			      <0x0 0x15202000 0x0 0x2000>,
+			      <0x0 0x3f800000 0x0 0x800000>,
+			      <0x0 0x0060006c 0x0 0x4>,
+			      <0x0 0x10e00004 0x0 0x4>;
+			reg-names = "dbi", "app", "config", "spimode", "msi-route";
+			interrupts = <GIC_SPI 0x76 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x77 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x78 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x79 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x7a IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x7b IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x7c IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x7d IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x7e IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x7f IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x80 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x81 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x82 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x83 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x84 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x85 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x86 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x87 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x88 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x89 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x8a IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x8b IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x8c IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x8d IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x8e IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x8f IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x90 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x91 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x92 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x93 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x94 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x95 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "vec0", "vec1", "vec2", "vec3", "vec4", "vec5", "vec6", "vec7",
+					  "vec8", "vec9", "vec10", "vec11", "vec12", "vec13", "vec14", "vec15",
+					  "vec16", "vec17", "vec18", "vec19", "vec20", "vec21", "vec22", "vec23",
+					  "vec24", "vec25", "vec26", "vec27", "vec28", "vec29", "vec30", "vec31";
+			#address-cells = <3>;
+			#size-cells = <2>;
+			device_type = "pci";
+			linux,pci-domain = <1>;
+			bus-range = <0x0 0xff>;
+			num-lanes = <1>;
+			/* 照原厂设备树：pcie0 写的是 target-speed = 2（原厂配置，不是实测的芯片上限）；pcie1 的板级取值见各板 DTS */
+			max-link-speed = <2>;
+			ranges = <0x01000000 0x0 0x3f000000 0x0 0x3f000000 0x0 0x100000>,
+				 <0x02000000 0x0 0x30000000 0x0 0x30000000 0x0 0xf000000>;
+			#interrupt-cells = <1>;
+			interrupt-map-mask = <0 0 0 7>;
+			interrupt-map = <0 0 0 1 &gic 0 0 GIC_SPI 0xa4 IRQ_TYPE_LEVEL_HIGH>,
+					<0 0 0 2 &gic 0 0 GIC_SPI 0xa3 IRQ_TYPE_LEVEL_HIGH>,
+					<0 0 0 3 &gic 0 0 GIC_SPI 0xa2 IRQ_TYPE_LEVEL_HIGH>,
+					<0 0 0 4 &gic 0 0 GIC_SPI 0xa1 IRQ_TYPE_LEVEL_HIGH>;
+			phys = <&pcie_phy>;
+			phy-names = "pcie";
 			dma-coherent;
 			status = "disabled";
 		};
