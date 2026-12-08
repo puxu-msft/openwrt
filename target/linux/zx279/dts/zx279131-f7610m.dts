@@ -3,7 +3,7 @@
  * 中兴 ZXHN F7610M（中国移动定制光猫，SoC 中兴微 ZX279131）。板级事实取自本机原厂设备树与运行期只读预检：
  * vendor-dts = 设备的 build/vendor-kernel/fdt-131G.dts；预检 = captures/20261129-kexec-preflight/run-20261129-001552/（iomem.txt、mtd.txt、cmdline.txt）；
  * dmesg = captures/20261127-bootrom-probe/dmesg.txt。
- * 由原厂系统里的交接模块装进内存后跳入（设备 docs/04），只开串口、SPI NAND（严格只读，见 &spifc）、两颗看门狗、MDIO 与四个 LAN 口的收发。
+ * 由原厂系统里的交接模块装进内存后跳入（设备 docs/04），只开串口、SPI NAND（严格只读，见 &spifc）、两颗看门狗、MDIO、四个 LAN 口的收发、CPU 调频（见 cpu_opp_table）与片上温度传感器（见 &tsensor）。
  * 两颗看门狗交给驱动续喂（见 &wdt0/&wdt1），回原厂走 wdt0 的 restart handler。
  * 四个 LAN 口经 PP 与交换收发（见 &netfabric），供内核 netconsole 与协议栈用；PCIe 与 Wi-Fi、USB、PON 不在范围。
  */
@@ -81,6 +81,37 @@
 			no-map;
 		};
 	};
+
+	/*
+	 * CPU 调频档位（cpufreq-dt，两个核同一个时钟，opp-shared）：900 MHz 是原厂 U-Boot 留下、原厂系统常态运行的频率（TOPCRM +0x18 = 0x08041211），也是开机频率；1200 MHz 是原厂 Wi-Fi 性能脚本 /etc/wireless/wifi_script.sh 经 /proc/tm/shell 调 core_clk_change_131 设的频率（时钟驱动 clk-zx279131 照它的写序列），这个函数接受 800–1600 MHz 中 50 的倍数。原厂不调电压，这里不写 opp-microvolt。
+	 * 缺省调速器是 powersave（zx279131/config-6.18），取最低一档，开机即 900，交接前原厂改过频也拉回 900；这张表加更低的档位时要改缺省调速器。试 1200 时在 /sys/devices/system/cpu/cpufreq/policy0/ 写 scaling_governor = performance（切回写 powersave；或 userspace 加 scaling_setspeed），整轮测量从开机就跑 1200 用启动参数 cpufreq.default_governor=performance。opp-suspend 让关机与重启前（device_shutdown 里的 cpufreq_suspend）回到 900。
+	 */
+	cpu_opp_table: opp-table-cpu {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-900000000 {
+			opp-hz = /bits/ 64 <900000000>;
+			opp-suspend;
+		};
+
+		opp-1200000000 {
+			opp-hz = /bits/ 64 <1200000000>;
+		};
+	};
+};
+
+&cpu0 {
+	operating-points-v2 = <&cpu_opp_table>;
+};
+
+&cpu1 {
+	operating-points-v2 = <&cpu_opp_table>;
+};
+
+/* 片上温度传感器：读数在 hwmon 的 temp1_input（m°C），只读、不设门限与热区 */
+&tsensor {
+	status = "okay";
 };
 
 &uart0 {

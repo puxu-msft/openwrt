@@ -1,0 +1,343 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] hwmon: zx279131: 片上温度传感器
+
+中兴微 ZX279131 片上温度传感器（0x10e00028 起三个字，原厂设备树的 temp@10e00028、compatible zxic,tempsensor）的 hwmon 驱动，给出 temp1_input（毫摄氏度）。做法照本机原厂 4.1.25 内核的 drivers/tempsensor/temp_zx.c（vmlinux 带符号，F7610M 设备 build/vendor-kernel/；反汇编亲读 zx_temp_probe、bsp_temp_start.part.3、temp_ctrl_read、temp_ctrl_read_proc、zx_temp_remove，eFuse 一段见设备 docs/02-SOC-EFUSE.md §1.2）：
+- 开机：工作时钟 temp_sensor_clk_sel（TOPCRM +0x0c bits[7:6]）设 4 MHz；控制字 +0x00 清 bit12（掉电）、等 10 µs、置 bit13（运行），清 bits[17:16]（门限中断的选择器），+0x08 写 0x3fffffff（三路 10 位门限全满）。卸载时清 bit13、置 bit12。
+- 读数：+0x04 bits[25:16] 是温度码，原厂随时直接读（连续转换）。
+- 换算：原厂 probe 把 eFuse（0x14f0d000）控制字写 1 后读 +0x21c bits[17:8]（码 a）与 +0x214 bits[25:16]（码 b），temp_ctrl_read 算 (code·⌊55296/(b−a)⌋ − ⌊(a·55296 − (b−a)·25600)/(b−a)⌋) >> 10，约为 T = 25 + 54·(code − a)/(b − a) °C 再截成整数，a、b 是 25 °C 与 79 °C 的出厂测点（由式子反推）；斜率为 0（b ≤ a 等）时用兜底 T = code·3/2 − 1064。本机 a、b 是 748、785（原厂 dmesg 的 get ref dout 748 785，与原厂系统里读的 eFuse 0x0102ec00、0x031100b3 互证）。
+与原厂不同处：换算按同一条直线算到毫摄氏度、不截断（原厂斜率取整再右移截断，本机校准码下 0–125 °C 内比原厂 /proc/tempsensor 的整数高约 0.4–1.4 °C；0 °C 以下原厂溢出成极大的数，这里给负值）；eFuse 控制字置 bit0、读完恢复原值（原厂整字写 1、不恢复；保存—置位—恢复是原厂 zx_pon_clk_reset_init 的做法）；三路门限中断（原厂 SPI 83–85，处理函数什么都不做）与 /proc/tempsensor 的门限设置不做。
+另带 eFuse 块的 binding（zte,zx279131-efuse，只写 compatible 与 reg；没有驱动绑定它，温度驱动经 zte,efuse 映射来读校准码）。
+不注册 thermal zone，没有温控与过温保护：要不要加、加多高由用户定（升频的稳定性靠这个读数判）。
+
+类别：长远可用方案（缺驱动，照原厂补上）；范围内通用（中兴微 ZX279131 的温度传感器与 eFuse 校准段）；证据：寄存器序列与换算亲读原厂反汇编，校准码与原厂 dmesg 互证；温度码的读法、转换周期与换算结果在我们这一侧都未上机。
+验证：源文件过 checkpatch --strict（放开注释行宽；0 错误、0 警告、0 检查），单对象 W=1 编译无警告；未上机。
+
+--- /dev/null
++++ b/Documentation/devicetree/bindings/hwmon/zte,zx279131-temp.yaml
+@@ -0,0 +1,54 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/hwmon/zte,zx279131-temp.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: ZTE ZX279131 die temperature sensor
++
++maintainers:
++  - xp <a.xp@live.com>
++
++description:
++  The continuously converting die temperature sensor of the ZTE ZX279131 SoC. Its two-point calibration codes are stored in the SoC eFuse block referenced by zte,efuse.
++
++properties:
++  compatible:
++    const: zte,zx279131-temp
++
++  reg:
++    maxItems: 1
++
++  clocks:
++    maxItems: 1
++    description: Conversion clock; the driver sets it to 4 MHz like the vendor kernel.
++
++  interrupts:
++    maxItems: 3
++    description: The three threshold interrupts.
++
++  zte,efuse:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description: SoC eFuse block (zte,zx279131-efuse) holding the calibration codes.
++
++required:
++  - compatible
++  - reg
++  - clocks
++  - zte,efuse
++
++additionalProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/interrupt-controller/arm-gic.h>
++
++    temperature-sensor@10e00028 {
++        compatible = "zte,zx279131-temp";
++        reg = <0x10e00028 0xc>;
++        interrupts = <GIC_SPI 83 IRQ_TYPE_LEVEL_HIGH>,
++                     <GIC_SPI 84 IRQ_TYPE_LEVEL_HIGH>,
++                     <GIC_SPI 85 IRQ_TYPE_LEVEL_HIGH>;
++        clocks = <&topcrm 68>;
++        zte,efuse = <&efuse>;
++    };
+--- /dev/null
++++ b/Documentation/devicetree/bindings/soc/zte/zte,zx279131-efuse.yaml
+@@ -0,0 +1,33 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/soc/zte/zte,zx279131-efuse.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: ZTE ZX279131 eFuse block
++
++maintainers:
++  - xp <a.xp@live.com>
++
++description:
++  The eFuse register block of the ZTE ZX279131 SoC. Setting bit 0 of the control word at offset 0x0 makes the fuse words readable in the data window at 0x200-0x23f. No driver binds this node; consumers such as the die temperature sensor (zte,zx279131-temp) map it through a phandle to read their calibration words.
++
++properties:
++  compatible:
++    const: zte,zx279131-efuse
++
++  reg:
++    maxItems: 1
++
++required:
++  - compatible
++  - reg
++
++additionalProperties: false
++
++examples:
++  - |
++    efuse@14f0d000 {
++        compatible = "zte,zx279131-efuse";
++        reg = <0x14f0d000 0x1000>;
++    };
+--- a/drivers/hwmon/Kconfig
++++ b/drivers/hwmon/Kconfig
+@@ -2653,6 +2653,14 @@
+ 	  If you say yes here you get support for the temperature
+ 	  and power sensors for APM X-Gene SoC.
+ 
++config SENSORS_ZX279131_TEMP
++	tristate "ZTE ZX279131 temperature sensor"
++	depends on ARM64 || COMPILE_TEST
++	depends on OF
++	depends on COMMON_CLK
++	help
++	  Read-only hwmon support for the die temperature sensor of the ZTE ZX279131 SoC, calibrated with the two reference codes stored in the SoC eFuse.
++
+ config SENSORS_ZX279133_PVT
+ 	tristate "ZTE ZX279133 PVT sensor"
+ 	depends on OF
+--- a/drivers/hwmon/Makefile
++++ b/drivers/hwmon/Makefile
+@@ -244,6 +244,7 @@
+ obj-$(CONFIG_SENSORS_WM831X)	+= wm831x-hwmon.o
+ obj-$(CONFIG_SENSORS_WM8350)	+= wm8350-hwmon.o
+ obj-$(CONFIG_SENSORS_XGENE)	+= xgene-hwmon.o
++obj-$(CONFIG_SENSORS_ZX279131_TEMP)	+= zx279131-temp.o
+ obj-$(CONFIG_SENSORS_ZX279133_PVT)	+= zx279133-pvt.o
+ 
+ obj-$(CONFIG_SENSORS_OCC)	+= occ/
+--- /dev/null
++++ b/drivers/hwmon/zx279131-temp.c
+@@ -0,0 +1,206 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * 中兴微 ZX279131 的片上温度传感器（0x10e00028 起三个字）。做法照本机原厂 4.1.25 内核的 drivers/tempsensor/temp_zx.c（vmlinux 带符号，反汇编亲读 zx_temp_probe 0xffffffc00044c1d8、bsp_temp_start.part.3、temp_ctrl_read、zx_temp_remove；设备 docs/02-SOC-EFUSE.md §1.2）：
++ * +0x00 控制：bit12 置位掉电，bit13 置位运行，bits[17:16] 选门限中断用哪一路（原厂开机写 0）；+0x04 bits[25:16] 温度码，连续转换、随时可读；+0x08 三路门限中断各 10 位，原厂开机写 0x3fffffff（全满，不触发）。工作时钟 temp_sensor_clk_sel 原厂设成 4 MHz（原厂 dmesg：work clock 4000000）。
++ * 开机照原厂：清掉电位、等 10 µs、置运行位，选择器清零，门限写满；卸载时照原厂清运行位、置掉电位。门限中断（原厂 SPI 83–85，原厂的处理函数什么都不做）不用。
++ * 换算照原厂的两点校准：eFuse（0x14f0d000）的控制字置 bit0 后直接读，+0x21c bits[17:8] 是码 a、+0x214 bits[25:16] 是码 b；原厂 temp_ctrl_read 算 (code·⌊55296/(b−a)⌋ − ⌊(a·55296 − (b−a)·25600)/(b−a)⌋) >> 10，约为 T = 25 + 54·(code − a)/(b − a) °C 再截成整数，a、b 是 25 °C 与 79 °C 的出厂测点（由式子反推）。本机 a、b 是 748、785（原厂 dmesg 的 get ref dout 748 785，与 eFuse 读数 0x0102ec00、0x031100b3 互证）。
++ * 这里按同一条直线算到毫摄氏度、不截断：原厂斜率取整（⌊55296/37⌋ = 1494）再右移截断，本机校准码下 0–125 °C 内这里比原厂高约 0.4–1.4 °C；0 °C 以下原厂按无符号右移得出极大的数，这里给负值。b ≤ a（eFuse 没烧）时照原厂的兜底 T = code·3/2 − 1064 °C。原厂读 eFuse 时把控制字整字写 1、不恢复，这里置 bit0、读完恢复原值（同原厂 zx_pon_clk_reset_init 的做法）。
++ */
++
++#include <linux/bitfield.h>
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/hwmon.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/platform_device.h>
++
++#define ZX279131_TEMP_CTRL		0x00
++#define ZX279131_TEMP_CTRL_PD		BIT(12)
++#define ZX279131_TEMP_CTRL_RUN		BIT(13)
++#define ZX279131_TEMP_CTRL_SEL		GENMASK(17, 16)
++#define ZX279131_TEMP_DATA		0x04
++#define ZX279131_TEMP_DATA_CODE		GENMASK(25, 16)
++#define ZX279131_TEMP_THRESH		0x08
++#define ZX279131_TEMP_THRESH_OFF	0x3fffffff
++#define ZX279131_TEMP_WCLK_RATE		4000000
++#define ZX279131_TEMP_PD_US		10
++
++#define ZX279131_EFUSE_CTRL		0x000
++#define ZX279131_EFUSE_CTRL_READ	BIT(0)
++#define ZX279131_EFUSE_CAL_B		0x214
++#define ZX279131_EFUSE_CAL_B_CODE	GENMASK(25, 16)
++#define ZX279131_EFUSE_CAL_A		0x21c
++#define ZX279131_EFUSE_CAL_A_CODE	GENMASK(17, 8)
++
++/* 原厂式子里两个测点的温度（毫摄氏度） */
++#define ZX279131_TEMP_CAL_A_MC		25000
++#define ZX279131_TEMP_CAL_SPAN_MC	54000
++
++struct zx279131_temp {
++	void __iomem *base;
++	u32 cal_a;
++	u32 cal_b;
++};
++
++static long zx279131_temp_mc(const struct zx279131_temp *t, u32 code)
++{
++	long span = (long)t->cal_b - (long)t->cal_a;
++
++	if (span > 0)
++		return ZX279131_TEMP_CAL_A_MC +
++		       ZX279131_TEMP_CAL_SPAN_MC * ((long)code - (long)t->cal_a) / span;
++	return (long)code * 1500 - 1064000;
++}
++
++static umode_t zx279131_temp_is_visible(const void *data, enum hwmon_sensor_types type, u32 attr,
++					int channel)
++{
++	return type == hwmon_temp && attr == hwmon_temp_input ? 0444 : 0;
++}
++
++static int zx279131_temp_read(struct device *dev, enum hwmon_sensor_types type, u32 attr,
++			      int channel, long *val)
++{
++	struct zx279131_temp *t = dev_get_drvdata(dev);
++	u32 code;
++
++	if (type != hwmon_temp || attr != hwmon_temp_input)
++		return -EOPNOTSUPP;
++	code = FIELD_GET(ZX279131_TEMP_DATA_CODE, readl(t->base + ZX279131_TEMP_DATA));
++	if (!code)
++		return -ENODATA;	/* 还没转换出第一个码 */
++	*val = zx279131_temp_mc(t, code);
++	return 0;
++}
++
++static const struct hwmon_ops zx279131_temp_ops = {
++	.is_visible = zx279131_temp_is_visible,
++	.read = zx279131_temp_read,
++};
++
++static const struct hwmon_channel_info * const zx279131_temp_info[] = {
++	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT),
++	NULL
++};
++
++static const struct hwmon_chip_info zx279131_temp_chip_info = {
++	.ops = &zx279131_temp_ops,
++	.info = zx279131_temp_info,
++};
++
++/* 读 eFuse 里的两个校准码；没有 zte,efuse 或映射不上时校准码留 0，换算走兜底 */
++static void zx279131_temp_read_cal(struct device *dev, struct zx279131_temp *t)
++{
++	struct device_node *np;
++	void __iomem *efuse;
++	u32 ctrl;
++
++	np = of_parse_phandle(dev->of_node, "zte,efuse", 0);
++	if (!np) {
++		dev_warn(dev, "没有 zte,efuse，温度按原厂的兜底式换算\n");
++		return;
++	}
++	efuse = of_iomap(np, 0);
++	of_node_put(np);
++	if (!efuse) {
++		dev_warn(dev, "eFuse 映射不上，温度按原厂的兜底式换算\n");
++		return;
++	}
++	ctrl = readl(efuse + ZX279131_EFUSE_CTRL);
++	writel(ctrl | ZX279131_EFUSE_CTRL_READ, efuse + ZX279131_EFUSE_CTRL);
++	t->cal_a = FIELD_GET(ZX279131_EFUSE_CAL_A_CODE, readl(efuse + ZX279131_EFUSE_CAL_A));
++	t->cal_b = FIELD_GET(ZX279131_EFUSE_CAL_B_CODE, readl(efuse + ZX279131_EFUSE_CAL_B));
++	writel(ctrl, efuse + ZX279131_EFUSE_CTRL);
++	iounmap(efuse);
++	if (t->cal_b <= t->cal_a)
++		dev_warn(dev, "eFuse 校准码 %u/%u 不成直线，温度按原厂的兜底式换算\n",
++			 t->cal_a, t->cal_b);
++}
++
++static void zx279131_temp_stop(void *data)
++{
++	struct zx279131_temp *t = data;
++	void __iomem *ctrl = t->base + ZX279131_TEMP_CTRL;
++
++	writel(readl(ctrl) & ~ZX279131_TEMP_CTRL_RUN, ctrl);
++	writel(readl(ctrl) | ZX279131_TEMP_CTRL_PD, ctrl);
++}
++
++static void zx279131_temp_start(struct zx279131_temp *t)
++{
++	void __iomem *ctrl = t->base + ZX279131_TEMP_CTRL;
++
++	writel(readl(ctrl) & ~ZX279131_TEMP_CTRL_PD, ctrl);
++	udelay(ZX279131_TEMP_PD_US);
++	writel(readl(ctrl) | ZX279131_TEMP_CTRL_RUN, ctrl);
++	writel(readl(ctrl) & ~ZX279131_TEMP_CTRL_SEL, ctrl);
++	writel(ZX279131_TEMP_THRESH_OFF, t->base + ZX279131_TEMP_THRESH);
++}
++
++static int zx279131_temp_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct zx279131_temp *t;
++	struct device *hwmon;
++	struct clk *clk;
++	u32 data, code;
++	int ret;
++
++	t = devm_kzalloc(dev, sizeof(*t), GFP_KERNEL);
++	if (!t)
++		return -ENOMEM;
++	t->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(t->base))
++		return PTR_ERR(t->base);
++	clk = devm_clk_get_enabled(dev, NULL);
++	if (IS_ERR(clk))
++		return dev_err_probe(dev, PTR_ERR(clk), "取不到工作时钟\n");
++	ret = clk_set_rate(clk, ZX279131_TEMP_WCLK_RATE);
++	if (ret)
++		dev_warn(dev, "工作时钟设不成 %u Hz：%d\n", ZX279131_TEMP_WCLK_RATE, ret);
++
++	zx279131_temp_read_cal(dev, t);
++	zx279131_temp_start(t);
++	ret = devm_add_action_or_reset(dev, zx279131_temp_stop, t);
++	if (ret)
++		return ret;
++
++	hwmon = devm_hwmon_device_register_with_info(dev, "zx279131_temp", t,
++						     &zx279131_temp_chip_info, NULL);
++	if (IS_ERR(hwmon))
++		return dev_err_probe(dev, PTR_ERR(hwmon), "注册 hwmon 失败\n");
++
++	/* 开机读数：等第一个码（转换周期没有原厂依据，等到 100 ms 为止） */
++	ret = readl_poll_timeout(t->base + ZX279131_TEMP_DATA, data,
++				 FIELD_GET(ZX279131_TEMP_DATA_CODE, data), 1000, 100000);
++	code = FIELD_GET(ZX279131_TEMP_DATA_CODE, data);
++	if (ret)
++		dev_info(dev, "工作时钟 %lu Hz，校准码 %u/%u，100 ms 内还没有读数\n",
++			 clk_get_rate(clk), t->cal_a, t->cal_b);
++	else
++		dev_info(dev, "工作时钟 %lu Hz，校准码 %u/%u，码 %u = %ld m°C\n",
++			 clk_get_rate(clk), t->cal_a, t->cal_b, code, zx279131_temp_mc(t, code));
++	return 0;
++}
++
++static const struct of_device_id zx279131_temp_of_match[] = {
++	{ .compatible = "zte,zx279131-temp" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, zx279131_temp_of_match);
++
++static struct platform_driver zx279131_temp_driver = {
++	.probe = zx279131_temp_probe,
++	.driver = {
++		.name = "zx279131-temp",
++		.of_match_table = zx279131_temp_of_match,
++	},
++};
++module_platform_driver(zx279131_temp_driver);
++
++MODULE_DESCRIPTION("ZTE ZX279131 temperature sensor");
++MODULE_LICENSE("GPL");
