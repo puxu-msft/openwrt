@@ -3,8 +3,7 @@ Subject: [PATCH] net: phy: add ZTE ZX279131 internal GEPHY driver
 
 ZX279131 GEPHY 专用 phylib 驱动；0x1a 读链路，DT 取 IDO bin。
 
-当前 netfabric 未注册 netdev：probe 只做绑定与 config_intr。
-IDO 写入、状态机与 IRQ 等 MAC attach 后才发生。
+以太网驱动（614）注册 eth0、经 MDIO 直接读写四个 PHY，不 attach：probe 只做绑定与 config_intr（写 0x18 = 0），IDO 写入、状态机与 IRQ 申请都不跑；链路中断由 614 每次 open 写回 0x18 = 5，按 netfabric 节点的 gephy0–3 自己申请。
 绑定依赖 C22 PHYID 可读；首机先读 reg2/3。
 全 F 时实测后把真实 ID 放 compatible 首位，禁用 0xffffffff。
 
@@ -36,7 +35,7 @@ Signed-off-by: ZCode <noreply@localhost>
 +obj-$(CONFIG_ZTE_ZX279131_GEPHY) += zx279131-gephy.o
 --- /dev/null
 +++ b/drivers/net/phy/zx279131-gephy.c
-@@ -0,0 +1,252 @@
+@@ -0,0 +1,251 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * 中兴微 ZX279131 内部 GEPHY（10/100/1000）的 phylib 驱动。
@@ -54,8 +53,7 @@ Signed-off-by: ZCode <noreply@localhost>
 + * bin 由 DT 属性 zte,gephy-ido-bin 给出（本机实测 1），不写死在驱动里。
 + *
 + * link up 后原厂还会配置 SMAC，那一部分属于 netfabric 数据面，不在本驱动。
-+ * 当前 netfabric 尚未注册 netdev：probe 阶段只做绑定与 config_intr；
-+ * IDO 写入、状态机与 IRQ 要等 MAC attach（phy_init_hw / phy_start）后才发生。
++ * 以太网驱动（补丁 614）注册 eth0、经 MDIO 直接读写四个 PHY，不 attach：probe 阶段只做绑定，phylib 的 phy_probe 经 config_intr 写 0x18 = 0；IDO 写入、状态机与 IRQ 申请都不跑（phylib 只在 phy_connect_direct() 与 phylink_bringup_phy() 里申请 PHY 中断，两处都走不到）。链路中断由 614 每次 open 写回 0x18 = 5、按 netfabric 节点的 gephy0–3 申请，本驱动的 handle_interrupt 不会被调到；重新绑定本驱动、或系统挂起再恢复（没 attach 的 PHY 也会被 MDIO 总线挂起，恢复时 phy_init_hw() 经 config_intr 再写 0x18 = 0）之后，eth0 要关了再开。
 + *
 + * of_mdiobus_child_is_phy 对无 compatible 的节点按 PHY 处理；加了厂商
 + * compatible 后必须同时带 ethernet-phy-ieee802.3-c22 才仍被识别。

@@ -137,7 +137,7 @@
  * 4 个 GEPHY 都在 mdio0 上（MDIO 地址 0x0a–0x0d，plat 模块 .data 亲验），mdio1 本机不用。
  * 专用 phylib 驱动（补丁 610）按 compatible zte,zx279131-gephy 匹配；无 compatible 的节点本来就会被 of_mdio 当 PHY，加了厂商 compatible 后必须同时带 ethernet-phy-ieee802.3-c22 才仍被识别（6.18 的 phylib 不允许 phy_driver 带 of_match_table）。
  * 以太网驱动（补丁 614）经 netfabric 的 ports 找到这四个 PHY、经 MDIO 总线直接读写，不 attach：PHY 驱动只做绑定，它的 IDO 写入、状态机与 IRQ 不跑；IDO 配置由以太网驱动照自研 U-Boot 写。
- * zte,gephy-ido-bin 是 IDO 配置用的 efuse bin，本机实测 1（驱动据此给 0x11 写 0x1c）；中断逐口按原厂 DTS 给 SPI 79–82，level high。
+ * zte,gephy-ido-bin 是 IDO 配置用的 efuse bin，本机实测 1（驱动据此给 0x11 写 0x1c）；中断逐口按原厂 DTS 给 SPI 79–82，level high：以太网驱动用的是 netfabric 上同号的 gephy0–3，这里的不 attach、不经 phylib 申请。
  */
 &mdio0 {
 	status = "okay";
