@@ -1,0 +1,573 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] pinctrl: zx279133: I2C 与 PON 突发使能（pon_ben）的复用、焊盘配置（pinconf），debugfs 里的复用与焊盘现值
+
+叠在 110 与 462（pcie0、pcie1）之上，加 i2c0（p0-6、p0-7）、i2c1（p0-8、p0-9）两个功能，复用值都是 0；加 pon_ben（p2-2，复用值 0 交给 PON MAC，GPIO 是 1），XG-PON MAC 驱动（组补丁候选 489）放行发射时切过去、收回时切回 GPIO；加焊盘配置（pinconf：bias-disable、bias-pull-up、bias-pull-down、input-schmitt-enable/disable、drive-strength），每脚 6 位（bit0 上拉、bit1 下拉、bit2 施密特、[5:3] 驱动码），脚到字与位的换算照原厂内核 zx_pinconf_reg()（反汇编亲验）加原厂运行时设备树 pinctrl-zx,pinconf-bank 的五组 <寄存器 位偏移 首脚 脚数>；p0 的两组（位偏移 11、17）不照原厂的整除截断：p0-2..p0-13 从 0x54 [5:0] 起按 6 位格对齐（代码里把偏移当 12、18 用）——p0-11 上机亲测（verifyflow 业务 pinpad，2026-12-09，四次启动复现：截断算出的 0x58 [23:18] 原本就是上拉、脚读 0；对齐的 [29:24] 原为下拉，改成上拉读 1、写回读 0，脚跟着 [29:24] 走），p0-6..p0-9 有原厂 S45 给别的板型写的 i2c0、i2c1 焊盘值作旁证（按对齐成对相符，截断错开一个脚），其余各脚按同组线性换算推断；0x50 这一字里的 p0-14、p0-0、p0-1 有两种切分（同样对齐，或按位偏移原样放），实证还分不出，返回 -ENOTSUPP（现值按“原样放”拆是三个 0x22、按对齐拆是三个 0x11，倾向前者，推断）；bias-pull-up/down 参数为 0 时只清本位；binding 加上这些属性与驱动码的说明；驱动强度用原厂设备树里的 3 位码（不是毫安）；debugfs 的 pins 文件逐脚打出复用字段与焊盘配置的现值（寄存器偏移、位置与该脚的 GPIO 复用值），没被认领的脚的固件复用也看得到；debugfs 另有 pad-regs（0600）给 p0 两组的上机实证用：读出 0x50–0x88 各焊盘字的现值，写一行“偏移 掩码 值”在锁内读改写、写后读回，只收这段范围内对齐的偏移（复用字与块外寄存器写错会丢控制台与 NAND）。另有 pin-mux（0200）：写一行“脚名 复用值”，只改这一脚的复用字段并读回，给实验在旧 sysfs 导出（会把脚切到 GPIO 复用、撤导出不切回）之后写回原复用用。
+
+pon_ben 的 0 取自原厂 zte_xgpon.ko 的 fi_Configure_Init（MAC 进 O1 后清 0x10e20008 bit4），原厂开机日志 PIN_MUX_REG3:(0xfc17ef) 是写后的值（zte-f7615mv3 的 docs/15-PON-XGPON.md §4.8）；换算核对：p2-2 落在 0x10e2006c [5:0]，与原厂 S45 写的 0x228a2890（p2-2 字段 0x10，p2-3..p2-6 各 0x22）的切分一致；真机（试验 pon-e6）p2-2 读回 0x10。
+复用值的依据：i2c1 的 0 有两条直接证据——原厂内核内建的 zte_gpio_init 按板级表 vid 29 整字写 pinmux，0x10e20000 的字 0x2e06b6db 里 p0-8、p0-9 都是 0（原厂 kernel-Image 反汇编与板级表数据），本补丁上机读到的现值也是 0（captures/20261208-pon-i2c/probe.txt）；i2c0 的 0 只有原厂运行时设备树 i2c0-pins 的 configs [00 00] 一条（同一份设备树里 pwm_pins 的 configs 01 01 02 02 与本驱动 PWM 的复用值逐脚相同，可知 configs 就是复用值）。实测里 p0-12 = 3、p0-13 = 1，四个 PWM 候选脚都不在 PWM 功能上，核电压 PWM 从哪个脚出另行登记待查。
+
+类别：长远可用方案；适用范围：范围内通用（中兴微 ZX279133 的 pinctrl）。
+验证层级：真机（F7615MV3，试验 pon-i2c，2026-12-08）：debugfs 的复用现值读出；选 i2c1 复用（与现值相同）在试验 pon-bosa 起用；i2c0 未验证；pon_ben 与 p2-2 的焊盘配置上过真机（试验 pon-e6，只读核对）；p0-2..p0-13 的焊盘读数在试验 pon-e11 的 debugfs pins 里与 0x54–0x5c 按对齐拆出的值逐格相同（只证明读路径按这个换算实现）；p0-11 的字段位置经 pinpad 实测，那次经 debugfs pad-regs 直接读改写焊盘字，不经 pinconf；pinconf 的写路径（pinctrl 状态里的焊盘属性）只在 p2-2 上走过，其余脚只过了内核编译。
+
+
+--- a/Documentation/devicetree/bindings/pinctrl/zte,zx279133-pinctrl.yaml
++++ b/Documentation/devicetree/bindings/pinctrl/zte,zx279133-pinctrl.yaml
+@@ -25,12 +25,63 @@
+ patternProperties:
+   '-pins$':
+     type: object
+-    $ref: pinmux-node.yaml#
++    allOf:
++      - $ref: pinmux-node.yaml#
++      - $ref: pincfg-node.yaml#
++      - if:
++          properties:
++            function:
++              const: spifc
++        then:
++          properties:
++            pins:
++              items:
++                enum: [p3-9, p3-10, p3-11, p3-12, p4-0, p4-1]
++      - if:
++          properties:
++            function:
++              const: pwm
++        then:
++          properties:
++            pins:
++              items:
++                enum: [p0-8, p0-9, p0-12, p0-13]
++      - if:
++          properties:
++            function:
++              const: pcie0
++        then:
++          properties:
++            pins:
++              items:
++                enum: [p4-2, p4-3]
++      - if:
++          properties:
++            function:
++              const: pcie1
++        then:
++          properties:
++            pins:
++              items:
++                enum: [p4-4, p4-5]
+     additionalProperties: false
+ 
+     properties:
++      bias-disable: true
++      bias-pull-up: true
++      bias-pull-down: true
++      input-schmitt-enable: true
++      input-schmitt-disable: true
++
++      drive-strength:
++        description: |
++          焊盘驱动强度的 3 位码（原厂设备树里的写法，不是毫安）。焊盘配置开放 p0-2..p0-13 与脚 15–69（p1-0 起）；
++          0x50 这一字里的 p0-14、p0-0、p0-1 字段位置未核实，驱动对它们返回 -ENOTSUPP。
++        minimum: 0
++        maximum: 7
++
+       function:
+-        enum: [gpio, pcie0, pcie1, pwm, spifc]
++        enum: [gpio, i2c0, i2c1, pcie0, pcie1, pon_ben, pwm, spifc]
+ 
+       pins:
+         minItems: 1
+@@ -108,43 +159,6 @@
+             - p5-2
+             - p5-3
+ 
+-    allOf:
+-      - if:
+-          properties:
+-            function:
+-              const: spifc
+-        then:
+-          properties:
+-            pins:
+-              items:
+-                enum: [p3-9, p3-10, p3-11, p3-12, p4-0, p4-1]
+-      - if:
+-          properties:
+-            function:
+-              const: pwm
+-        then:
+-          properties:
+-            pins:
+-              items:
+-                enum: [p0-8, p0-9, p0-12, p0-13]
+-      - if:
+-          properties:
+-            function:
+-              const: pcie0
+-        then:
+-          properties:
+-            pins:
+-              items:
+-                enum: [p4-2, p4-3]
+-      - if:
+-          properties:
+-            function:
+-              const: pcie1
+-        then:
+-          properties:
+-            pins:
+-              items:
+-                enum: [p4-4, p4-5]
+ 
+     required:
+       - function
+--- a/drivers/pinctrl/pinctrl-zx279133.c
++++ b/drivers/pinctrl/pinctrl-zx279133.c
+@@ -1,15 +1,22 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ 
++#include <linux/bitfield.h>
+ #include <linux/bitops.h>
++#include <linux/debugfs.h>
+ #include <linux/io.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
++#include <linux/pinctrl/pinconf.h>
+ #include <linux/pinctrl/pinconf-generic.h>
+ #include <linux/pinctrl/pinctrl.h>
+ #include <linux/pinctrl/pinmux.h>
+ #include <linux/platform_device.h>
++#include <linux/seq_file.h>
+ #include <linux/spinlock.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
+ 
++#include "core.h"
+ #include "pinctrl-utils.h"
+ 
+ #define ZX279133_NUM_PINS	70
+@@ -78,12 +85,36 @@ static const char * const zx279133_pcie1_groups[] = {
+ 	"p4-4", "p4-5",
+ };
+ 
++/*
++ * I2C 的复用值取自原厂运行时设备树（captures/20261126-runtime-facts/f7615mv3-runtime.dts）：
++ * i2c0-pins、i2c1-pins 的 configs 都是 [00 00]，即复用值 0；同一份设备树里 pwm_pins 的
++ * configs 是 01 01 02 02，与本驱动 PWM 的复用值逐脚相同，可知 configs 就是复用值。
++ */
++static const char * const zx279133_i2c0_groups[] = {
++	"p0-6", "p0-7",
++};
++
++static const char * const zx279133_i2c1_groups[] = {
++	"p0-8", "p0-9",
++};
++
++/*
++ * PON 突发使能 BEN（p2-2，GPIO31）：复用值 0 交给 PON MAC，1 是 GPIO。取自原厂 zte_xgpon.ko 的 fi_Configure_Init（MAC 进 O1 后清 0x10e20008 bit4），
++ * 原厂开机日志 PIN_MUX_REG3:(0xfc17ef) 是写后的值；zte-f7615mv3 的 docs/15-PON-XGPON.md §4.8。
++ */
++static const char * const zx279133_pon_ben_groups[] = {
++	"p2-2",
++};
++
+ enum zx279133_mux_function {
+ 	ZX279133_MUX_GPIO,
+ 	ZX279133_MUX_SPIFC,
+ 	ZX279133_MUX_PWM,
+ 	ZX279133_MUX_PCIE0,
+ 	ZX279133_MUX_PCIE1,
++	ZX279133_MUX_I2C0,
++	ZX279133_MUX_I2C1,
++	ZX279133_MUX_PON_BEN,
+ };
+ 
+ static const struct pinfunction zx279133_functions[] = {
+@@ -97,6 +128,12 @@ static const struct pinfunction zx279133_functions[] = {
+ 			    ARRAY_SIZE(zx279133_pcie0_groups)),
+ 	PINCTRL_PINFUNCTION("pcie1", zx279133_pcie1_groups,
+ 			    ARRAY_SIZE(zx279133_pcie1_groups)),
++	PINCTRL_PINFUNCTION("i2c0", zx279133_i2c0_groups,
++			    ARRAY_SIZE(zx279133_i2c0_groups)),
++	PINCTRL_PINFUNCTION("i2c1", zx279133_i2c1_groups,
++			    ARRAY_SIZE(zx279133_i2c1_groups)),
++	PINCTRL_PINFUNCTION("pon_ben", zx279133_pon_ben_groups,
++			    ARRAY_SIZE(zx279133_pon_ben_groups)),
+ };
+ 
+ static const struct zx279133_mux_range zx279133_mux_ranges[][6] = {
+@@ -151,10 +188,33 @@ static int zx279133_get_group_pins(struct pinctrl_dev *pctldev,
+ 	return 0;
+ }
+ 
++static int zx279133_pad_read(struct zx279133_pinctrl *pinctrl, unsigned int pin, u32 *pad);
++
++/* debugfs 的 pins 文件逐脚打出复用字段与焊盘配置的现值：没有消费者认领的脚（固件留下的复用）也看得到。 */
++static void zx279133_pin_dbg_show(struct pinctrl_dev *pctldev,
++				  struct seq_file *s, unsigned int offset)
++{
++	struct zx279133_pinctrl *pinctrl = pinctrl_dev_get_drvdata(pctldev);
++	const struct zx279133_pin_data *data;
++	u32 value;
++
++	if (offset >= ZX279133_NUM_PINS)
++		return;
++
++	data = &pinctrl->pin_data[offset];
++	value = readl(pinctrl->base + data->offset);
++	seq_printf(s, "mux %lu (reg 0x%02x bit %u, gpio %u)",
++		   (value >> data->shift) & (BIT(data->width) - 1),
++		   data->offset, data->shift, pinctrl->gpio_mux[offset]);
++	if (!zx279133_pad_read(pinctrl, offset, &value))
++		seq_printf(s, " pad 0x%02x", value);
++}
++
+ static const struct pinctrl_ops zx279133_pinctrl_ops = {
+ 	.get_groups_count = zx279133_get_groups_count,
+ 	.get_group_name = zx279133_get_group_name,
+ 	.get_group_pins = zx279133_get_group_pins,
++	.pin_dbg_show = zx279133_pin_dbg_show,
+ 	.dt_node_to_map = pinconf_generic_dt_node_to_map_pin,
+ 	.dt_free_map = pinctrl_utils_free_map,
+ };
+@@ -253,6 +313,18 @@ static int zx279133_set_mux(struct pinctrl_dev *pctldev,
+ 		if (group != 60 && group != 61)
+ 			return -EINVAL;
+ 		return zx279133_set_pin_mux(pctldev, group, 0);
++	case ZX279133_MUX_I2C0:
++		if (group == 6 || group == 7)
++			return zx279133_set_pin_mux(pctldev, group, 0);
++		return -EINVAL;
++	case ZX279133_MUX_I2C1:
++		if (group == 8 || group == 9)
++			return zx279133_set_pin_mux(pctldev, group, 0);
++		return -EINVAL;
++	case ZX279133_MUX_PON_BEN:
++		if (group == 27)
++			return zx279133_set_pin_mux(pctldev, group, 0);
++		return -EINVAL;
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -280,11 +352,188 @@ static const struct pinmux_ops zx279133_pinmux_ops = {
+ 	.strict = true,
+ };
+ 
++/*
++ * 焊盘配置（pinconf）：每脚 6 位，bit0 上拉、bit1 下拉、bit2 施密特、[5:3] 驱动强度码（原厂运行时设备树 pinctrl-zx,pinconf-names/pinconfs/bits-per-conf），
++ * 每字 5 脚。脚到字与位的换算照原厂内核 zx_pinconf_reg()（反汇编亲验）：按下表找到 start <= pin < start + npins 的那组，
++ * idx = pin - start + field_offset / 6，寄存器 = reg + 4 * (idx / 5)，位移 = (idx % 5) * 6。表取自原厂运行时设备树 pinctrl-zx,pinconf-bank 的五组 <reg field_offset start npins>。
++ * p0 的两组（0x50 起，偏移 11、17）不照原厂的整除截断。p0-2 起各脚的位置是：从 0x54 [5:0] 起每字 5 格、按 6 位格对齐（以 0x50 [5:0] 为第 0 格，GPIO3..GPIO24 即 p0-2..p1-9 的格号是 GPIO 号加 2），代码里把偏移当 12、18 用（向上取整）得出；
++ * 证据：p0-11 亲手实测（zte-f7615mv3 的 verifyflow 业务 pinpad，2026-12-09，四次启动复现）——切成 GPIO 输入后读 0，此时截断算出的 0x58 [23:18] 本来就是 0x21（上拉）；对齐的 [29:24] 原为 0x22（下拉），改成上拉读 1、写回后读 0：脚跟着 [29:24] 走，按截断它只能是被外部拉低、改 [29:24] 不会让它读 1，所以截断不成立。
++ * p0-6..p0-9 有原厂 S45 脚本给别的板型写的 i2c0、i2c1 焊盘值作旁证（按对齐成对落在这四脚上，截断会错开一个脚）；p0-2..p0-5、p0-10、p0-12、p0-13 是按同组线性换算推断的。原厂内核只对 p3 的脚用焊盘配置，截断从没在原厂运行中生效过。
++ * 0x50 这一字里的 p0-14、p0-0、p0-1 返回 -ENOTSUPP：这一字有两种切分——同样按 6 位格对齐（格 2–4），或按位偏移原样放（[16:11]、[22:17]、[28:23]）——两者在 p0-2 起一致，实证还分不出；
++ * 现值 0x1145104f 按“原样放”拆是三个 0x22（与 0x54..0x88 多数格的值相同），按对齐拆是三个 0x11（别处一格也没有），是倾向“原样放”的旁证（推断）。
++ * 已核对的一处：p2-2 落在 0x6c [5:0]，与原厂 S45 写的 0x228a2890 的切分一致。
++ * 驱动强度用原厂设备树的 3 位码（原厂各组写 drive-strength = <7> 一类的码，不是毫安），bias-disable 清上下拉；bias-pull-up/down 参数为 0 时只清本位。
++ */
++struct zx279133_pinconf_bank {
++	u8 reg;
++	u8 field_offset;
++	u8 start;
++	u8 npins;
++};
++
++static const struct zx279133_pinconf_bank zx279133_pinconf_banks[] = {
++	{ 0x50, 11, 14, 1 },
++	{ 0x50, 17, 0, 14 },
++	{ 0x5c, 12, 15, 10 },
++	{ 0x64, 24, 66, 4 },
++	{ 0x68, 18, 25, 41 },
++};
++
++#define ZX279133_PAD_PU		BIT(0)
++#define ZX279133_PAD_PD		BIT(1)
++#define ZX279133_PAD_ST		BIT(2)
++#define ZX279133_PAD_DS		GENMASK(5, 3)
++#define ZX279133_PAD_BITS	6
++#define ZX279133_PAD_PER_WORD	5
++
++static int zx279133_pad_locate(unsigned int pin, u32 *reg, u32 *shift)
++{
++	const struct zx279133_pinconf_bank *b;
++	unsigned int i, idx;
++
++	for (i = 0; i < ARRAY_SIZE(zx279133_pinconf_banks); i++) {
++		b = &zx279133_pinconf_banks[i];
++		if (pin < b->start || pin >= b->start + b->npins)
++			continue;
++		idx = pin - b->start + DIV_ROUND_UP(b->field_offset, ZX279133_PAD_BITS);
++		if (b->field_offset % ZX279133_PAD_BITS && idx < ZX279133_PAD_PER_WORD)
++			return -ENOTSUPP;	/* p0 两组落在第一个字里的脚，见上 */
++		*reg = b->reg + 4 * (idx / ZX279133_PAD_PER_WORD);
++		*shift = (idx % ZX279133_PAD_PER_WORD) * ZX279133_PAD_BITS;
++		return 0;
++	}
++	return -EINVAL;
++}
++
++static int zx279133_pad_read(struct zx279133_pinctrl *pinctrl, unsigned int pin, u32 *pad)
++{
++	u32 reg, shift;
++	int ret = zx279133_pad_locate(pin, &reg, &shift);
++
++	if (ret)
++		return ret;
++	*pad = (readl(pinctrl->base + reg) >> shift) & GENMASK(ZX279133_PAD_BITS - 1, 0);
++	return 0;
++}
++
++static int zx279133_pin_config_get(struct pinctrl_dev *pctldev, unsigned int pin,
++				   unsigned long *config)
++{
++	struct zx279133_pinctrl *pinctrl = pinctrl_dev_get_drvdata(pctldev);
++	enum pin_config_param param = pinconf_to_config_param(*config);
++	u32 pad, arg;
++	int ret = zx279133_pad_read(pinctrl, pin, &pad);
++
++	if (ret)
++		return ret;
++	switch (param) {
++	case PIN_CONFIG_BIAS_DISABLE:
++		if (pad & (ZX279133_PAD_PU | ZX279133_PAD_PD))
++			return -EINVAL;
++		arg = 1;
++		break;
++	case PIN_CONFIG_BIAS_PULL_UP:
++		if (!(pad & ZX279133_PAD_PU))
++			return -EINVAL;
++		arg = 1;
++		break;
++	case PIN_CONFIG_BIAS_PULL_DOWN:
++		if (!(pad & ZX279133_PAD_PD))
++			return -EINVAL;
++		arg = 1;
++		break;
++	case PIN_CONFIG_INPUT_SCHMITT_ENABLE:
++		if (!(pad & ZX279133_PAD_ST))
++			return -EINVAL;
++		arg = 1;
++		break;
++	case PIN_CONFIG_DRIVE_STRENGTH:
++		arg = FIELD_GET(ZX279133_PAD_DS, pad);
++		break;
++	default:
++		return -ENOTSUPP;
++	}
++	*config = pinconf_to_config_packed(param, arg);
++	return 0;
++}
++
++static int zx279133_pin_config_set(struct pinctrl_dev *pctldev, unsigned int pin,
++				   unsigned long *configs, unsigned int num_configs)
++{
++	struct zx279133_pinctrl *pinctrl = pinctrl_dev_get_drvdata(pctldev);
++	unsigned long flags;
++	u32 reg, shift, pad, value;
++	unsigned int i;
++	int ret = zx279133_pad_locate(pin, &reg, &shift);
++
++	if (ret)
++		return ret;
++	spin_lock_irqsave(&pinctrl->lock, flags);
++	value = readl(pinctrl->base + reg);
++	pad = (value >> shift) & GENMASK(ZX279133_PAD_BITS - 1, 0);
++	for (i = 0; i < num_configs && !ret; i++) {
++		u32 arg = pinconf_to_config_argument(configs[i]);
++
++		switch (pinconf_to_config_param(configs[i])) {
++		case PIN_CONFIG_BIAS_DISABLE:
++			pad &= ~(ZX279133_PAD_PU | ZX279133_PAD_PD);
++			break;
++		case PIN_CONFIG_BIAS_PULL_UP:
++			pad = arg ? (pad & ~ZX279133_PAD_PD) | ZX279133_PAD_PU : pad & ~ZX279133_PAD_PU;
++			break;
++		case PIN_CONFIG_BIAS_PULL_DOWN:
++			pad = arg ? (pad & ~ZX279133_PAD_PU) | ZX279133_PAD_PD : pad & ~ZX279133_PAD_PD;
++			break;
++		case PIN_CONFIG_INPUT_SCHMITT_ENABLE:
++			pad = arg ? pad | ZX279133_PAD_ST : pad & ~ZX279133_PAD_ST;
++			break;
++		case PIN_CONFIG_DRIVE_STRENGTH:
++			if (arg > FIELD_MAX(ZX279133_PAD_DS)) {
++				ret = -EINVAL;
++				break;
++			}
++			pad = (pad & ~ZX279133_PAD_DS) | FIELD_PREP(ZX279133_PAD_DS, arg);
++			break;
++		default:
++			ret = -ENOTSUPP;
++			break;
++		}
++	}
++	if (!ret) {
++		value &= ~(GENMASK(ZX279133_PAD_BITS - 1, 0) << shift);
++		writel(value | pad << shift, pinctrl->base + reg);
++	}
++	spin_unlock_irqrestore(&pinctrl->lock, flags);
++	return ret;
++}
++
++/* 组就是单个脚（组名与脚名相同） */
++static int zx279133_pin_config_group_get(struct pinctrl_dev *pctldev, unsigned int group,
++					 unsigned long *config)
++{
++	return zx279133_pin_config_get(pctldev, group, config);
++}
++
++static int zx279133_pin_config_group_set(struct pinctrl_dev *pctldev, unsigned int group,
++					 unsigned long *configs, unsigned int num_configs)
++{
++	return zx279133_pin_config_set(pctldev, group, configs, num_configs);
++}
++
++static const struct pinconf_ops zx279133_pinconf_ops = {
++	.is_generic = true,
++	.pin_config_get = zx279133_pin_config_get,
++	.pin_config_set = zx279133_pin_config_set,
++	.pin_config_group_get = zx279133_pin_config_group_get,
++	.pin_config_group_set = zx279133_pin_config_group_set,
++};
++
+ static const struct pinctrl_desc zx279133_pinctrl_desc = {
+ 	.name = "zx279133-pinctrl",
+ 	.owner = THIS_MODULE,
+ 	.pctlops = &zx279133_pinctrl_ops,
+ 	.pmxops = &zx279133_pinmux_ops,
++	.confops = &zx279133_pinconf_ops,
+ };
+ 
+ static int zx279133_build_pin_data(struct zx279133_pinctrl *pinctrl)
+@@ -342,6 +591,123 @@ static int zx279133_build_pin_data(struct zx279133_pinctrl *pinctrl)
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_DEBUG_FS
++/*
++ * 焊盘字的原始读写（debugfs pad-regs，0600）：五组 pinconf-bank 覆盖 0x50–0x88，p0 两组（位偏移 11、17）的字段位置靠上机实证定
++ * （docs/15 §5.7），pinconf 对还没定的 0x50 一字返回 -ENOTSUPP，实证直接读写字。读出每字的现值；写一行 "<偏移> <掩码> <值>"（十六进制），
++ * 在 lock 下读改写、写后读回，读回与写入不符返回 -EIO。只收这段范围内 4 字节对齐的偏移：复用字与块外寄存器写错会丢控制台、NAND。
++ */
++#define ZX279133_PAD_REG_FIRST	0x50
++#define ZX279133_PAD_REG_LAST	0x88
++
++static int zx279133_pad_regs_show(struct seq_file *s, void *unused)
++{
++	struct zx279133_pinctrl *pinctrl = s->private;
++	u32 off;
++
++	for (off = ZX279133_PAD_REG_FIRST; off <= ZX279133_PAD_REG_LAST; off += 4)
++		seq_printf(s, "0x%02x 0x%08x\n", off, readl(pinctrl->base + off));
++	return 0;
++}
++
++static ssize_t zx279133_pad_regs_write(struct file *file, const char __user *ubuf,
++				       size_t count, loff_t *ppos)
++{
++	struct zx279133_pinctrl *pinctrl = ((struct seq_file *)file->private_data)->private;
++	u32 off, mask, val, old, new, now;
++	unsigned long flags;
++	char buf[64];
++
++	if (count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++	if (sscanf(buf, "%x %x %x", &off, &mask, &val) != 3)
++		return -EINVAL;
++	if (off < ZX279133_PAD_REG_FIRST || off > ZX279133_PAD_REG_LAST || off % 4 || (val & ~mask))
++		return -EINVAL;
++
++	spin_lock_irqsave(&pinctrl->lock, flags);
++	old = readl(pinctrl->base + off);
++	new = (old & ~mask) | val;
++	writel(new, pinctrl->base + off);
++	now = readl(pinctrl->base + off);
++	spin_unlock_irqrestore(&pinctrl->lock, flags);
++
++	dev_info(pinctrl->pctldev->dev, "pad-regs 0x%02x: 0x%08x -> 0x%08x (mask 0x%08x), read back 0x%08x\n",
++		 off, old, new, mask, now);
++	return now == new ? count : -EIO;
++}
++
++static int zx279133_pad_regs_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, zx279133_pad_regs_show, inode->i_private);
++}
++
++static const struct file_operations zx279133_pad_regs_fops = {
++	.owner = THIS_MODULE,
++	.open = zx279133_pad_regs_open,
++	.read = seq_read,
++	.llseek = seq_lseek,
++	.write = zx279133_pad_regs_write,
++	.release = single_release,
++};
++
++/*
++ * 单脚复用的写（debugfs pin-mux，0200）：写一行 "<脚名> <复用值>"，经 set_pin_mux 只改这一脚的复用字段并读回，读回不符返回 -EIO。
++ * 给 pinpad 实验用：旧 sysfs 导出会经 gpio_request_enable 把脚切到 GPIO 复用、撤导出不切回，实验完要把原来的复用写回去。
++ * 绕过 pinmux 的占用登记，只在没有消费者认领的脚上用。
++ */
++static ssize_t zx279133_pin_mux_write(struct file *file, const char __user *ubuf,
++				      size_t count, loff_t *ppos)
++{
++	struct zx279133_pinctrl *pinctrl = file->private_data;
++	const struct zx279133_pin_data *data;
++	unsigned int pin, mux, got;
++	char buf[32], name[16];
++	int ret;
++
++	if (count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++	if (sscanf(buf, "%15s %u", name, &mux) != 2)
++		return -EINVAL;
++	for (pin = 0; pin < ZX279133_NUM_PINS; pin++)
++		if (!strcmp(zx279133_group_names[pin], name))
++			break;
++	if (pin == ZX279133_NUM_PINS || mux > U8_MAX)
++		return -EINVAL;
++
++	ret = zx279133_set_pin_mux(pinctrl->pctldev, pin, mux);
++	if (ret)
++		return ret;
++	data = &pinctrl->pin_data[pin];
++	got = (readl(pinctrl->base + data->offset) >> data->shift) & (BIT(data->width) - 1);
++	dev_info(pinctrl->pctldev->dev, "pin-mux %s: %u, read back %u\n", name, mux, got);
++	return got == mux ? count : -EIO;
++}
++
++static const struct file_operations zx279133_pin_mux_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.write = zx279133_pin_mux_write,
++	.llseek = noop_llseek,
++};
++
++static void zx279133_pad_regs_debugfs(struct zx279133_pinctrl *pinctrl)
++{
++	debugfs_create_file("pad-regs", 0600, pinctrl->pctldev->device_root, pinctrl,
++			    &zx279133_pad_regs_fops);
++	debugfs_create_file("pin-mux", 0200, pinctrl->pctldev->device_root, pinctrl,
++			    &zx279133_pin_mux_fops);
++}
++#else
++static void zx279133_pad_regs_debugfs(struct zx279133_pinctrl *pinctrl) { }
++#endif
++
+ static int zx279133_pinctrl_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -380,6 +746,7 @@ static int zx279133_pinctrl_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, ret,
+ 				     "failed to enable pin controller\n");
+ 
++	zx279133_pad_regs_debugfs(pinctrl);
+ 	dev_info(dev, "registered %u pins\n", ZX279133_NUM_PINS);
+ 
+ 	return 0;

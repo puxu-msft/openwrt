@@ -289,6 +289,16 @@
 				function = "pcie1";
 				pins = "p4-4", "p4-5";
 			};
+
+			i2c0_pins: i2c0-pins {
+				function = "i2c0";
+				pins = "p0-6", "p0-7";
+			};
+
+			i2c1_pins: i2c1-pins {
+				function = "i2c1";
+				pins = "p0-8", "p0-9";
+			};
 		};
 
 		gpio0: gpio@10d10000 {
