@@ -19,19 +19,24 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 
-		/* vendor-dts:75–95；原厂的 cpu-idle-states 两档都是 disabled，不带 */
-		cpu@0 {
+		/*
+		 * vendor-dts:75–95；原厂的 cpu-idle-states 两档都是 disabled，不带。
+		 * 两个核共用 a53_cpu_clk_sel（TOPCRM +0x0c bits[10:9]），开机选第 3 路 CPU PLL（clk_900m）；原厂设备树的 cpu 节点不带时钟。调频档位（operating-points-v2）由板级给。
+		 */
+		cpu0: cpu@0 {
 			compatible = "arm,cortex-a53";
 			device_type = "cpu";
 			reg = <0x0 0x0>;
 			enable-method = "psci";
+			clocks = <&topcrm ZX279131_TOP_A53_CPU_CLK_SEL>;
 		};
 
-		cpu@1 {
+		cpu1: cpu@1 {
 			compatible = "arm,cortex-a53";
 			device_type = "cpu";
 			reg = <0x0 0x1>;
 			enable-method = "psci";
+			clocks = <&topcrm ZX279131_TOP_A53_CPU_CLK_SEL>;
 		};
 	};
 
@@ -86,6 +91,28 @@
 			compatible = "zte,zx279131-lsp1crpm";
 			reg = <0x0 0x14f00000 0x0 0x1000>;
 			#clock-cells = <1>;
+		};
+
+		/*
+		 * vendor-dts:224–228 的 efuse@14f0d000（原厂 compatible zte,zx-efuse，没有驱动认领）。控制字 +0x000 置 bit0 之后读数据窗口 0x200–0x23f，字段见设备 docs/02-SOC-EFUSE.md；本内核只有温度传感器驱动经 zte,efuse 映射它、读两个校准码（读完恢复控制字、解除映射），不占用这个区间。
+		 */
+		efuse: efuse@14f0d000 {
+			compatible = "zte,zx279131-efuse";
+			reg = <0x0 0x14f0d000 0x0 0x1000>;
+		};
+
+		/*
+		 * vendor-dts:230–237：片上温度传感器（原厂 compatible zxic,tempsensor，驱动 drivers/tempsensor/temp_zx.c），驱动 hwmon/zx279131-temp（补丁 530）。三个字落在 pon_reg0 的区间里，pon_reg0 没有驱动占用。时钟是 temp_sensor_clk_sel（原厂 <top 0x44>），驱动照原厂设 4 MHz；三路门限中断（SPI 83–85）驱动不用。
+		 */
+		tsensor: temperature-sensor@10e00028 {
+			compatible = "zte,zx279131-temp";
+			reg = <0x0 0x10e00028 0x0 0xc>;
+			interrupts = <GIC_SPI 83 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 84 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 85 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&topcrm ZX279131_TOP_TEMP_SENSOR_CLK_SEL>;
+			zte,efuse = <&efuse>;
+			status = "disabled";
 		};
 
 		/*

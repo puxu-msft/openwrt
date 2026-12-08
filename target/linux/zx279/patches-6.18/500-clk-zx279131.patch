@@ -5,9 +5,11 @@ Subject: [PATCH] clk: add ZX279131 clock controllers
 
 依据：本机原厂 4.1.25 内核（build/vendor-kernel/vmlinux.elf，带符号）zx279131_top_clocks_init、zx279131_lsp0_clocks_init、zx279131_lsp1_clocks_init 的全部 clk_register_* 调用，用跟踪寄存器的反汇编脚本还原出名字、父时钟、寄存器、位、宽度、分频表与存放槽位，描述表与序号头由同一脚本从还原结果机械生成、不手抄（F7610M 设备目录的 tools/vendor-clk-tree.py：extract 还原、gen-tables 生成，输入是由原厂归档解出的 build/vendor-kernel/vmlinux.elf 与 vmlinux.syms）。槽位即 onecell 序号，与原厂设备树的 clocks 引用逐个对上：UART0 <lsp0 0x30> = uart0_wclk_sel、UART1 <lsp0 0x33> = uart1_wclk_sel、WDT0/1 <lsp1 0x22>/<lsp1 0x26> = wdt0/1_wclk_sel、I2C0/1 <lsp1 7>/<lsp1 0xa> = i2c0/1_wclk_sel、SSP <lsp1 0x11> = ssp0_wclk_div、TDM <lsp1 0x1e> = tdm_aclk、温度传感器 <top 0x44> = temp_sensor_clk_sel、USB <top 0x3f/0x40/0x41/0x43> = usb1 的 bus/suspend/ref/apb。
 
-做法照原厂：PLL 输出当作固定频率（main_clk 25 MHz 与 clk_32k768…clk_1200m 共 29 个），不建模 PLL；门控全带 CLK_IGNORE_UNUSED（原厂注册门控时 flags 都是 4.1 的 CLK_IGNORE_UNUSED），从原厂系统交接进来时不会关掉没人认领的门控；分频与选择器只在使用者要求时改。与原厂不同处：原厂各分频器共用的那张表没有结尾的 {0, 0}，这里补上；原厂注册的固定频率根时钟带 4.1 的 CLK_IS_ROOT，6.18 没有这个标志，不带。原厂 LSP0 的 gpio_pclk 父时钟写的是不存在的 lsp2_apb_pclk，照抄成孤儿时钟。未与原厂核对：各固定频率是否就是 PLL 的实际输出（原厂也没有读 PLL）。
+做法照原厂：PLL 输出当作固定频率（main_clk 25 MHz 与 clk_32k768…clk_1200m 共 29 个），CPU PLL（clk_900m）除外；门控全带 CLK_IGNORE_UNUSED（原厂注册门控时 flags 都是 4.1 的 CLK_IGNORE_UNUSED），从原厂系统交接进来时不会关掉没人认领的门控；分频与选择器只在使用者要求时改。与原厂不同处：原厂各分频器共用的那张表没有结尾的 {0, 0}，这里补上；原厂注册的固定频率根时钟带 4.1 的 CLK_IS_ROOT，6.18 没有这个标志，不带。原厂 LSP0 的 gpio_pclk 父时钟写的是不存在的 lsp2_apb_pclk，照抄成孤儿时钟。未与原厂核对：clk_900m 以外的固定频率是否就是 PLL 的实际输出（原厂也没有读 PLL）。
 
-层：芯片层（ZX279131）。验证：主机侧编译；未上机。
+CPU PLL：原厂把 a53_cpu_clk_sel 第 3 路注册成固定 900 MHz 的 clk_900m，不读也不写 PLL；这里名字与序号照旧，按 TOPCRM +0x18（PLL0）的 refdiv、fbdiv、postdiv1、postdiv2 算频率（式子出自原厂 U-Boot 打印 CPU 频率的函数，F7610M 设备 docs/08-DDR-INIT.md §2.2；原厂 Linux 运行期读到 0x08041211 即 900 MHz，设备 captures/20261208-cpu-clock/），能照原厂 plat-zxylzb_9131.ko 的 core_clk_change_131（.text+0x9520，反汇编亲读；原厂只在 Wi-Fi 性能脚本里调它切到 1200 MHz，不调电压）改写：CPU 先挪到 main_clk，PLL0 置 bit31、bit27，分频改成 refdiv 1、fbdiv f/25、postdiv 1/1，PLL1 清 bit27、置 bit26、清 bit25、bit24 与 bits[23:0]，PLL0 清 bit31，等 PLL1 bit28 锁定，再等 200 µs，CPU 切回原来那一路。接受原厂的 800–1600 MHz、50 MHz 一档；900 MHz 写原厂 U-Boot 的那组分频（refdiv 1、fbdiv 72、postdiv 2/1，VCO 1800 MHz 二分频），不用原厂公式的 VCO 900 MHz；等锁定 10 ms 为限（原厂无限等），锁不上退回原厂 U-Boot 的那组，再锁不上 CPU 留在 main_clk、记下原来那一路、频率记 0（cpuinfo_cur_freq 显示未知），之后任何请求都会重试，锁上时切回。锁不上时 clk_set_rate() 照样返回 0（clk_change_rate() 不看 set_rate 的返回值），cpufreq 与 OPP 仍记请求的频率，以 cpuinfo_cur_freq 或 clk_summary 为准。a53_cpu_clk_sel 带 CLK_SET_RATE_PARENT | CLK_SET_RATE_NO_REPARENT，cpufreq-dt 对 CPU 时钟要的频率只经它转给 PLL、不换父时钟。开机打一行 CPU 频率与 +0x0c、+0x18、+0x1c 的原值（PLL 不是原厂 U-Boot 那组分频时另打一行警告），每次改频打一行新旧频率。
+
+层：芯片层（ZX279131）。验证：时钟树随 F7610M 的自研 OpenWrt 内核上过真机（verifyflow 各轮）；CPU PLL 的读数与改写只验到主机侧编译与 checkpatch，未上机。
 
 --- /dev/null
 +++ b/Documentation/devicetree/bindings/clock/zte,zx279131-clk.yaml
@@ -64,7 +66,7 @@ Subject: [PATCH] clk: add ZX279131 clock controllers
 +	depends on ARM64 || COMPILE_TEST
 +	depends on OF
 +	help
-+	  Support the TOPCRM, LSP0 and LSP1 clocks of the ZTE ZX279131 SoC, modelled after the vendor kernel: fixed PLL outputs, and the muxes, dividers and gates of the three clock register blocks.
++	  Support the TOPCRM, LSP0 and LSP1 clocks of the ZTE ZX279131 SoC, modelled after the vendor kernel: fixed PLL outputs except the programmable CPU PLL, and the muxes, dividers and gates of the three clock register blocks.
 +
  config ZTE_ZX279133_CPUFREQ_PROBE
  	bool "Allow ZX279133 CPU PLL frequency scaling"
@@ -81,18 +83,23 @@ Subject: [PATCH] clk: add ZX279131 clock controllers
  # please keep this section sorted lexicographically by directory path name
 --- /dev/null
 +++ b/drivers/clk/clk-zx279131.c
-@@ -0,0 +1,361 @@
+@@ -0,0 +1,632 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * 中兴微 ZX279131 的时钟：TOPCRM（0x10e10000）、LSP0 CRPM（0x10d00000）、LSP1 CRPM（0x14f00000）。
 + *
-+ * 时钟树照本机原厂 4.1.25 内核的 zx279131_top_clocks_init、zx279131_lsp0_clocks_init、zx279131_lsp1_clocks_init 逐项搬：名字、父时钟、寄存器偏移、位、分频表与注册次序都来自它们的clk_register_* 调用（反汇编还原，F7610M 设备目录的 tools/vendor-clk-tree.py），onecell 序号就是原厂存放的槽位（include/dt-bindings/clock/zte,zx279131-clk.h）。
-+ * 和原厂一样：PLL 输出当作固定频率（不建模 PLL）；门控全带 CLK_IGNORE_UNUSED（原厂注册门控时的 flags 都是4.1 的 CLK_IGNORE_UNUSED），所以没有使用者的门控不会在启动后被关掉——本内核从原厂系统交接进来，关掉一个还在用的门控就是 F7615MV3 上 0099/0104 修过的那类问题；分频与选择器只在有人要求时才改。
++ * 时钟树照本机原厂 4.1.25 内核的 zx279131_top_clocks_init、zx279131_lsp0_clocks_init、zx279131_lsp1_clocks_init 逐项搬：名字、父时钟、寄存器偏移、位、分频表与注册次序都来自它们的 clk_register_* 调用（反汇编还原，F7610M 设备目录的 tools/vendor-clk-tree.py），onecell 序号就是原厂存放的槽位（include/dt-bindings/clock/zte,zx279131-clk.h）。
++ * 和原厂一样：PLL 输出当作固定频率；门控全带 CLK_IGNORE_UNUSED（原厂注册门控时的 flags 都是 4.1 的 CLK_IGNORE_UNUSED），所以没有使用者的门控不会在启动后被关掉——本内核从原厂系统交接进来，关掉一个还在用的门控就是 F7615MV3 上 0099/0104 修过的那类问题；分频与选择器只在有人要求时才改。
++ * 与原厂不同的一处是 CPU PLL：原厂注册成固定 900 MHz 的 clk_900m，这里按 PLL 寄存器算频率、能照原厂的序列改写，CPU 的选择器 a53_cpu_clk_sel 把调频请求转给它（见 zx279131_cpu_pll_set_rate() 前的说明）；开机打一行 CPU 频率与这几个寄存器的原值，每次改频打一行。
 + * LSP0 的 gpio_pclk 原厂的父时钟写的是不存在的 lsp2_apb_pclk，照抄（孤儿时钟，只登记不使用）。
 + */
 +
++#include <linux/bitfield.h>
 +#include <linux/clk-provider.h>
++#include <linux/delay.h>
 +#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/math64.h>
 +#include <linux/of.h>
 +#include <linux/of_address.h>
 +#include <linux/slab.h>
@@ -350,9 +357,266 @@ Subject: [PATCH] clk: add ZX279131 clock controllers
 +	ZX_GATE(ZX279131_LSP1_WDT1_PCLK, "wdt1_pclk", "lsp1_apb_pclk", 0x30, 0),
 +};
 +
++/*
++ * CPU PLL：TOPCRM +0x18（PLL0）与 +0x1c（PLL1），经 a53_cpu_clk_sel（+0x0c bits[10:9]）的第 3 路给两个 A53 核。clk_900m 是原厂给这一路起的名字（按开机频率），名字与序号沿用以便与原厂设备树、注册表对照，频率按寄存器算、随调频变。
++ * 频率 = 父时钟 main_clk（25 MHz）× fbdiv / (refdiv × postdiv1 × postdiv2)，PLL0 bits[23:18] refdiv、[17:6] fbdiv、[5:3] postdiv1、[2:0] postdiv2：字段与式子出自原厂 U-Boot 打印 CPU 频率的函数（设备 docs/08-DDR-INIT.md §2.2）；原厂 Linux 运行期读到 PLL0 = 0x08041211，即 1、72、2、1，900 MHz（设备 captures/20261208-cpu-clock/）。PLL1 bit28 是锁定。
++ */
++#define ZX279131_TOP_CPU_SEL		0x0c
++#define ZX279131_TOP_CPU_SEL_MASK	GENMASK(10, 9)
++#define ZX279131_CPU_SEL_PLL		3	/* a53_cpu_clk_sel 的第 3 路 clk_900m；第 0 路 main_clk */
++#define ZX279131_CPU_PLL0		0x18
++#define ZX279131_CPU_PLL0_HOLD		BIT(31)	/* 原厂改写期间置位、写完清零，含义推断是复位或掉电 */
++#define ZX279131_CPU_PLL0_B27		BIT(27)	/* 原厂改写时置位，开机值也是 1，含义不明 */
++#define ZX279131_CPU_PLL0_REFDIV	GENMASK(23, 18)
++#define ZX279131_CPU_PLL0_FBDIV		GENMASK(17, 6)
++#define ZX279131_CPU_PLL0_POSTDIV1	GENMASK(5, 3)
++#define ZX279131_CPU_PLL0_POSTDIV2	GENMASK(2, 0)
++#define ZX279131_CPU_PLL0_CFG		GENMASK(23, 0)
++#define ZX279131_CPU_PLL1		0x1c
++#define ZX279131_CPU_PLL1_LOCK		BIT(28)
++/* 原厂改写时对 PLL1 依次清 bit27、置 bit26、清 bit25、清 bit24、清 bits[23:0]，含义都不明；开机值 0x14000000 已是这个状态（bit28 是锁定） */
++#define ZX279131_CPU_PLL1_B27		BIT(27)
++#define ZX279131_CPU_PLL1_B26		BIT(26)
++#define ZX279131_CPU_PLL1_B25		BIT(25)
++#define ZX279131_CPU_PLL1_B24		BIT(24)
++#define ZX279131_CPU_PLL1_LOW		GENMASK(23, 0)
++/* 原厂 core_clk_change_131 接受的频率：800–1600 MHz、50 MHz 的整数倍 */
++#define ZX279131_CPU_PLL_MIN_RATE	800000000UL
++#define ZX279131_CPU_PLL_MAX_RATE	1600000000UL
++#define ZX279131_CPU_PLL_STEP		50000000UL
++#define ZX279131_CPU_PLL_LOCK_TIMEOUT_US	10000
++#define ZX279131_CPU_PLL_SETTLE_US	200	/* 原厂锁定后 __const_udelay(0xd1b78)，即 200 µs */
++
++struct zx279131_cpu_pll {
++	struct clk_hw hw;
++	void __iomem *base;	/* TOPCRM */
++	spinlock_t *lock;	/* TOPCRM 各时钟共用，+0x0c 上还有别的选择器 */
++	u32 stranded_route;	/* 非 0：上次改频锁不上，CPU 从这一路挪到 main_clk 后没能切回 */
++	bool unlocked;		/* 上次改频两次都没锁上：频率记 0，之后任何请求都会进 set_rate 重试 */
++};
++
++#define to_zx279131_cpu_pll(_hw) container_of(_hw, struct zx279131_cpu_pll, hw)
++
++static unsigned long zx279131_cpu_pll_rate(unsigned long parent_rate, u32 cfg)
++{
++	u32 div = FIELD_GET(ZX279131_CPU_PLL0_REFDIV, cfg) *
++		  FIELD_GET(ZX279131_CPU_PLL0_POSTDIV1, cfg) *
++		  FIELD_GET(ZX279131_CPU_PLL0_POSTDIV2, cfg);
++
++	if (!div)
++		return 0;
++	return div_u64((u64)parent_rate * FIELD_GET(ZX279131_CPU_PLL0_FBDIV, cfg), div);
++}
++
++/* 原厂 U-Boot 设的分频（原厂 Linux 平时就跑它）：refdiv 1、fbdiv 72、postdiv 2/1，VCO 1800 MHz 二分频，main_clk 25 MHz 时是 900 MHz；也是锁不上时退回的分频 */
++static u32 zx279131_cpu_pll_uboot_cfg(void)
++{
++	return FIELD_PREP(ZX279131_CPU_PLL0_REFDIV, 1) |
++	       FIELD_PREP(ZX279131_CPU_PLL0_FBDIV, 72) |
++	       FIELD_PREP(ZX279131_CPU_PLL0_POSTDIV1, 2) |
++	       FIELD_PREP(ZX279131_CPU_PLL0_POSTDIV2, 1);
++}
++
++/* 频率对应的分频：等于原厂 U-Boot 那组的频率（900 MHz）用那组，不用原厂公式的 fbdiv 36、postdiv 1/1（VCO 900 MHz，原厂没跑过）；其余照原厂公式 refdiv 1、fbdiv f/25、postdiv 1/1；给不出返回 0 */
++static u32 zx279131_cpu_pll_cfg(unsigned long rate, unsigned long parent_rate)
++{
++	if (rate == zx279131_cpu_pll_rate(parent_rate, zx279131_cpu_pll_uboot_cfg()))
++		return zx279131_cpu_pll_uboot_cfg();
++	if (rate < ZX279131_CPU_PLL_MIN_RATE || rate > ZX279131_CPU_PLL_MAX_RATE ||
++	    rate % ZX279131_CPU_PLL_STEP || !parent_rate || rate % parent_rate)
++		return 0;
++	return FIELD_PREP(ZX279131_CPU_PLL0_REFDIV, 1) |
++	       FIELD_PREP(ZX279131_CPU_PLL0_FBDIV, rate / parent_rate) |
++	       FIELD_PREP(ZX279131_CPU_PLL0_POSTDIV1, 1) |
++	       FIELD_PREP(ZX279131_CPU_PLL0_POSTDIV2, 1);
++}
++
++static unsigned long zx279131_cpu_pll_recalc_rate(struct clk_hw *hw, unsigned long parent_rate)
++{
++	struct zx279131_cpu_pll *pll = to_zx279131_cpu_pll(hw);
++
++	if (pll->unlocked)
++		return 0;
++	return zx279131_cpu_pll_rate(parent_rate, readl(pll->base + ZX279131_CPU_PLL0));
++}
++
++/* 原厂公式能给的频率（800–1600 MHz、50 MHz 一档）：别的请求取不高于它的一档，低于 800 MHz 的取 800 MHz */
++static int zx279131_cpu_pll_determine_rate(struct clk_hw *hw, struct clk_rate_request *req)
++{
++	unsigned long rate = clamp(req->rate, ZX279131_CPU_PLL_MIN_RATE, ZX279131_CPU_PLL_MAX_RATE);
++
++	req->rate = rate - rate % ZX279131_CPU_PLL_STEP;
++	return 0;
++}
++
++static void zx279131_rmw(void __iomem *reg, u32 clr, u32 set)
++{
++	writel((readl(reg) & ~clr) | set, reg);
++}
++
++/* CPU 不在 main_clk（第 0 路）上就挪过去（原厂不管原来在哪一路，都把 +0x0c 的 bits[10:9] 写 0；第 1、2 路 clk_225m、clk_450m 是否也出自这个 VCO 未核），返回原来那一路 */
++static u32 zx279131_cpu_leave(struct zx279131_cpu_pll *pll)
++{
++	void __iomem *reg = pll->base + ZX279131_TOP_CPU_SEL;
++	unsigned long flags;
++	u32 sel, route;
++
++	spin_lock_irqsave(pll->lock, flags);
++	sel = readl(reg);
++	route = FIELD_GET(ZX279131_TOP_CPU_SEL_MASK, sel);
++	if (route)
++		writel(sel & ~ZX279131_TOP_CPU_SEL_MASK, reg);
++	spin_unlock_irqrestore(pll->lock, flags);
++	return route;
++}
++
++static void zx279131_cpu_return(struct zx279131_cpu_pll *pll, u32 route)
++{
++	unsigned long flags;
++
++	if (!route)
++		return;
++	spin_lock_irqsave(pll->lock, flags);
++	zx279131_rmw(pll->base + ZX279131_TOP_CPU_SEL, ZX279131_TOP_CPU_SEL_MASK,
++		     FIELD_PREP(ZX279131_TOP_CPU_SEL_MASK, route));
++	spin_unlock_irqrestore(pll->lock, flags);
++}
++
++/* 照原厂的写序改 PLL0 的四个分频字段并等锁定；PLL0、PLL1 只有本驱动写，并发由时钟框架的 prepare_lock 排开 */
++static int zx279131_cpu_pll_write(struct zx279131_cpu_pll *pll, u32 cfg)
++{
++	void __iomem *pll0 = pll->base + ZX279131_CPU_PLL0;
++	void __iomem *pll1 = pll->base + ZX279131_CPU_PLL1;
++	u32 val;
++
++	zx279131_rmw(pll0, 0, ZX279131_CPU_PLL0_HOLD);
++	zx279131_rmw(pll0, 0, ZX279131_CPU_PLL0_B27);
++	zx279131_rmw(pll0, ZX279131_CPU_PLL0_REFDIV, cfg & ZX279131_CPU_PLL0_REFDIV);
++	zx279131_rmw(pll0, ZX279131_CPU_PLL0_FBDIV, cfg & ZX279131_CPU_PLL0_FBDIV);
++	zx279131_rmw(pll0, ZX279131_CPU_PLL0_POSTDIV1, cfg & ZX279131_CPU_PLL0_POSTDIV1);
++	zx279131_rmw(pll0, ZX279131_CPU_PLL0_POSTDIV2, cfg & ZX279131_CPU_PLL0_POSTDIV2);
++	zx279131_rmw(pll1, ZX279131_CPU_PLL1_B27, 0);
++	zx279131_rmw(pll1, 0, ZX279131_CPU_PLL1_B26);
++	zx279131_rmw(pll1, ZX279131_CPU_PLL1_B25, 0);
++	zx279131_rmw(pll1, ZX279131_CPU_PLL1_B24, 0);
++	zx279131_rmw(pll1, ZX279131_CPU_PLL1_LOW, 0);
++	zx279131_rmw(pll0, ZX279131_CPU_PLL0_HOLD, 0);
++	return readl_poll_timeout_atomic(pll1, val, val & ZX279131_CPU_PLL1_LOCK, 1,
++					 ZX279131_CPU_PLL_LOCK_TIMEOUT_US);
++}
++
++/*
++ * 改 CPU PLL 的频率，照原厂 plat-zxylzb_9131.ko 的 core_clk_change_131（.text+0x9520，反汇编亲读；原厂只在 Wi-Fi 性能脚本 /etc/wireless/wifi_script.sh 里经 /proc/tm/shell 调它切到 1200 MHz，不调电压）：
++ * CPU 挪到 main_clk（25 MHz）→ PLL0 置 bit31、置 bit27、refdiv = 1、fbdiv = f/25、postdiv1 = 1、postdiv2 = 1（每步一次读改写）→ PLL1 照上面的五步 → PLL0 清 bit31 → 等 PLL1 bit28 → 再等 200 µs → CPU 切回 PLL。
++ * 与原厂不同处：900 MHz 写原厂 U-Boot 的那组分频（见 zx279131_cpu_pll_cfg()）；等锁定有 10 ms 上限（原厂无限等），锁不上就退回原厂 U-Boot 的那组再锁一次；CPU 切回原来那一路（原厂无条件切到 PLL）；每次改完打一行。
++ * 两次都锁不上时 CPU 留在 main_clk、记下原来那一路，recalc_rate 返回 0（时钟框架与 cpuinfo_cur_freq 显示频率未知），之后任何请求都与 0 不同、会进来重试，锁上时切回原来那一路。
++ * 锁不上时这里返回错误，但 clk_change_rate() 不看返回值、clk_set_rate() 照样返回 0：时钟框架随后按 recalc_rate 重算，cpufreq 与 OPP 却仍记着请求的频率，scaling_cur_freq、stats/time_in_state 不可信（以 cpuinfo_cur_freq 或 debugfs 的 clk/clk_summary 为准）；同一档位再请求一次在 cpufreq 与 OPP 那层就是空操作，要先请求别的档位再请求回来。
++ */
++static int zx279131_cpu_pll_set_rate(struct clk_hw *hw, unsigned long rate,
++				     unsigned long parent_rate)
++{
++	struct zx279131_cpu_pll *pll = to_zx279131_cpu_pll(hw);
++	u32 cfg = zx279131_cpu_pll_cfg(rate, parent_rate);
++	u32 safe = zx279131_cpu_pll_uboot_cfg();
++	unsigned long old = clk_hw_get_rate(hw);
++	u32 route;
++	int ret;
++
++	if (!cfg)
++		return -EINVAL;
++
++	route = zx279131_cpu_leave(pll);
++	if (!route)
++		route = pll->stranded_route;
++	ret = zx279131_cpu_pll_write(pll, cfg);
++	if (ret && cfg != safe) {
++		pr_err("clk-zx279131: CPU PLL 改到 %lu Hz 锁不上，退回原厂 U-Boot 的分频（PLL0 bits[23:0] = %#x）\n",
++		       rate, safe);
++		if (!zx279131_cpu_pll_write(pll, safe))
++			ret = -EAGAIN;	/* 锁上了，但不是请求的频率 */
++	}
++	if (ret && ret != -EAGAIN) {
++		pll->stranded_route = route;
++		pll->unlocked = true;
++		pr_crit("clk-zx279131: CPU PLL 锁不上（PLL0 %#010x、PLL1 %#010x）\n",
++			readl(pll->base + ZX279131_CPU_PLL0), readl(pll->base + ZX279131_CPU_PLL1));
++		if (route)
++			pr_crit("clk-zx279131: CPU 留在 main_clk（25 MHz），时钟框架仍记在第 %u 路上\n",
++				route);
++		return ret;
++	}
++	udelay(ZX279131_CPU_PLL_SETTLE_US);
++	zx279131_cpu_return(pll, route);
++	pll->stranded_route = 0;
++	pll->unlocked = false;
++	pr_info("clk-zx279131: CPU PLL %lu → %lu Hz（PLL0 %#010x），CPU 在第 %u 路\n", old,
++		zx279131_cpu_pll_rate(parent_rate, readl(pll->base + ZX279131_CPU_PLL0)),
++		readl(pll->base + ZX279131_CPU_PLL0), route);
++	return ret;
++}
++
++static const struct clk_ops zx279131_cpu_pll_ops = {
++	.recalc_rate = zx279131_cpu_pll_recalc_rate,
++	.determine_rate = zx279131_cpu_pll_determine_rate,
++	.set_rate = zx279131_cpu_pll_set_rate,
++};
++
++static struct clk_hw * __init zx279131_cpu_pll_register(void __iomem *base, spinlock_t *lock,
++							const char *name, const char *parent)
++{
++	struct clk_init_data init = {
++		.name = name,
++		.ops = &zx279131_cpu_pll_ops,
++		.parent_names = &parent,
++		.num_parents = 1,
++	};
++	struct zx279131_cpu_pll *pll;
++	int ret;
++
++	pll = kzalloc(sizeof(*pll), GFP_KERNEL);
++	if (!pll)
++		return ERR_PTR(-ENOMEM);
++	pll->base = base;
++	pll->lock = lock;
++	pll->hw.init = &init;
++	ret = clk_hw_register(NULL, &pll->hw);
++	if (ret) {
++		kfree(pll);
++		return ERR_PTR(ret);
++	}
++	return &pll->hw;
++}
++
++/* 开机直接读数：CPU 实际频率与 +0x0c、+0x18、+0x1c 的原值，每次起机日志里都有；PLL 不是原厂 U-Boot 那组分频时另打一行警告（交接前原厂已改过频，开机频率就是交接时的频率） */
++static void __init zx279131_cpu_clk_report(struct device_node *np, void __iomem *base,
++					   struct clk_hw_onecell_data *data)
++{
++	struct clk_hw *cpu = data->hws[ZX279131_TOP_A53_CPU_CLK_SEL];
++	struct clk_hw *pll = data->hws[ZX279131_TOP_CLK_900M];
++	u32 sel = readl(base + ZX279131_TOP_CPU_SEL);
++	u32 pll0 = readl(base + ZX279131_CPU_PLL0);
++	u32 pll1 = readl(base + ZX279131_CPU_PLL1);
++	u32 refdiv = FIELD_GET(ZX279131_CPU_PLL0_REFDIV, pll0);
++	u32 fbdiv = FIELD_GET(ZX279131_CPU_PLL0_FBDIV, pll0);
++	u32 postdiv1 = FIELD_GET(ZX279131_CPU_PLL0_POSTDIV1, pll0);
++	u32 postdiv2 = FIELD_GET(ZX279131_CPU_PLL0_POSTDIV2, pll0);
++	struct clk_hw *parent;
++
++	if (IS_ERR(cpu) || IS_ERR(pll))
++		return;
++	parent = clk_hw_get_parent(cpu);
++	pr_info("%pOF: CPU %lu Hz，a53_cpu_clk_sel 选 %s（+0x0c=%#010x）；CPU PLL %lu Hz（+0x18=%#010x：refdiv %u、fbdiv %u、postdiv %u/%u；+0x1c=%#010x，%s）\n",
++		np, clk_hw_get_rate(cpu), parent ? clk_hw_get_name(parent) : "?", sel,
++		clk_hw_get_rate(pll), pll0, refdiv, fbdiv, postdiv1, postdiv2,
++		pll1, pll1 & ZX279131_CPU_PLL1_LOCK ? "已锁定" : "未锁定");
++	if ((pll0 & ZX279131_CPU_PLL0_CFG) != zx279131_cpu_pll_uboot_cfg())
++		pr_warn("%pOF: CPU PLL 不是原厂 U-Boot 的那组分频（bits[23:0] 应为 %#x），交接前改过频\n",
++			np, zx279131_cpu_pll_uboot_cfg());
++}
++
 +static void __init zx279131_clk_init(struct device_node *np,
 +				     const struct zx279131_clk_desc *descs,
-+				     unsigned int ndescs, unsigned int nr_clks)
++				     unsigned int ndescs, unsigned int nr_clks, bool top)
 +{
 +	struct clk_hw_onecell_data *data;
 +	void __iomem *base;
@@ -381,14 +645,21 @@ Subject: [PATCH] clk: add ZX279131 clock controllers
 +
 +		switch (d->type) {
 +		case ZX_CLK_FIXED:
-+			hw = clk_hw_register_fixed_rate(NULL, d->name, d->parent, 0, d->rate);
++			if (top && d->id == ZX279131_TOP_CLK_900M)
++				hw = zx279131_cpu_pll_register(base, lock, d->name, d->parent);
++			else
++				hw = clk_hw_register_fixed_rate(NULL, d->name, d->parent, 0,
++								d->rate);
 +			break;
 +		case ZX_CLK_FACTOR:
 +			hw = clk_hw_register_fixed_factor(NULL, d->name, d->parent, 0,
 +							  d->mult, d->div);
 +			break;
 +		case ZX_CLK_MUX:
-+			hw = clk_hw_register_mux(NULL, d->name, d->parents, d->num_parents, 0,
++			/* CPU 的选择器把调频请求转给当前的父时钟（CPU PLL），不换父时钟 */
++			hw = clk_hw_register_mux(NULL, d->name, d->parents, d->num_parents,
++						 top && d->id == ZX279131_TOP_A53_CPU_CLK_SEL ?
++						 CLK_SET_RATE_PARENT | CLK_SET_RATE_NO_REPARENT : 0,
 +						 base + d->reg, d->shift, d->width, 0, lock);
 +			break;
 +		case ZX_CLK_DIV:
@@ -412,6 +683,8 @@ Subject: [PATCH] clk: add ZX279131 clock controllers
 +			data->hws[d->id] = hw;
 +	}
 +
++	if (top)
++		zx279131_cpu_clk_report(np, base, data);
 +	ret = of_clk_add_hw_provider(np, of_clk_hw_onecell_get, data);
 +	if (ret)
 +		pr_err("%pOF: cannot add clock provider: %d\n", np, ret);
@@ -426,21 +699,21 @@ Subject: [PATCH] clk: add ZX279131 clock controllers
 +static void __init zx279131_top_init(struct device_node *np)
 +{
 +	zx279131_clk_init(np, zx279131_top_clks, ARRAY_SIZE(zx279131_top_clks),
-+			  ZX279131_TOP_NR_CLKS);
++			  ZX279131_TOP_NR_CLKS, true);
 +}
 +CLK_OF_DECLARE(zx279131_top, "zte,zx279131-topcrm", zx279131_top_init);
 +
 +static void __init zx279131_lsp0_init(struct device_node *np)
 +{
 +	zx279131_clk_init(np, zx279131_lsp0_clks, ARRAY_SIZE(zx279131_lsp0_clks),
-+			  ZX279131_LSP0_NR_CLKS);
++			  ZX279131_LSP0_NR_CLKS, false);
 +}
 +CLK_OF_DECLARE(zx279131_lsp0, "zte,zx279131-lsp0crpm", zx279131_lsp0_init);
 +
 +static void __init zx279131_lsp1_init(struct device_node *np)
 +{
 +	zx279131_clk_init(np, zx279131_lsp1_clks, ARRAY_SIZE(zx279131_lsp1_clks),
-+			  ZX279131_LSP1_NR_CLKS);
++			  ZX279131_LSP1_NR_CLKS, false);
 +}
 +CLK_OF_DECLARE(zx279131_lsp1, "zte,zx279131-lsp1crpm", zx279131_lsp1_init);
 --- /dev/null
