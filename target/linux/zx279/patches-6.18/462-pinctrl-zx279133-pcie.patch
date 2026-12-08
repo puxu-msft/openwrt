@@ -1,0 +1,99 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] pinctrl: zx279133: add pcie0 and pcie1 functions
+
+在补丁 110（cnjn 的 ZX279133 pinctrl 驱动，原样）之上加 pcie0（p4-2、p4-3）与 pcie1（p4-4、p4-5）两个功能，复用值都是 0，取自原厂运行时设备树 pcie0-pins、pcie1-pins 的 configs；绑定的 function 枚举与按功能的引脚约束一并补上。原厂 PCIe 驱动在两路共用的 PHY 初始化里、清两路使能字之后选这两组；这四脚是 GPIO62–65，其中 GPIO63、65 又是原厂 U-Boot 开机读的 VID0、VID1 拨码。使用者是 PCIe PHY 节点（补丁 460 的驱动，default 状态）。我方改动叠成独立补丁、不原地改 110，照原样重新导入 110 时这两个功能不丢。
+
+起因：自研 U-Boot 交给内核时 0x10e20010 = 0xa5，p4-2、p4-4 已是 PCIe 功能，p4-3、p4-5 停在 GPIO（F7615MV3 的 U-Boot 提示符下读到）；不选这两组时内核里四脚一直停在开机后的复用，与原厂运行期不同。
+
+类别：长远可用方案。适用范围：范围内通用（ZX279133 的引脚复用表）；复用值只有原厂运行时设备树一份依据，四脚各是 PERST#、CLKREQ# 中的哪个没核。证据等级：原厂运行时设备树（只读取证）与原厂内核反汇编里 PCIe 驱动选组的先后，亲验。
+验证层级：真机端到端（F7615MV3，2026-12-08，试验件 wifi-pcie4 至 wifi-pcie8）：debugfs pinmux-pins 里 p4-2..p4-5 归 15204000.phy 的 pcie0、pcie1，两路链路与 MT7916 照常；5G 吞吐的 A/B/A（不选、选、不选，各 3 轮）看不出这两组对吞吐有影响。
+
+--- a/Documentation/devicetree/bindings/pinctrl/zte,zx279133-pinctrl.yaml
++++ b/Documentation/devicetree/bindings/pinctrl/zte,zx279133-pinctrl.yaml
+@@ -30,7 +30,7 @@
+ 
+     properties:
+       function:
+-        enum: [gpio, pwm, spifc]
++        enum: [gpio, pcie0, pcie1, pwm, spifc]
+ 
+       pins:
+         minItems: 1
+@@ -127,6 +127,24 @@
+             pins:
+               items:
+                 enum: [p0-8, p0-9, p0-12, p0-13]
++      - if:
++          properties:
++            function:
++              const: pcie0
++        then:
++          properties:
++            pins:
++              items:
++                enum: [p4-2, p4-3]
++      - if:
++          properties:
++            function:
++              const: pcie1
++        then:
++          properties:
++            pins:
++              items:
++                enum: [p4-4, p4-5]
+ 
+     required:
+       - function
+--- a/drivers/pinctrl/pinctrl-zx279133.c
++++ b/drivers/pinctrl/pinctrl-zx279133.c
+@@ -66,10 +66,24 @@
+ 	"p0-8", "p0-9", "p0-12", "p0-13",
+ };
+ 
++/*
++ * PCIe 两路的引脚（原厂运行时设备树 pcie0-pins、pcie1-pins：configs 都是 0，即复用值 0；这四脚的 GPIO 复用值是 1）。
++ * 原厂 PCIe 驱动在两路共用的 PHY 初始化里、清两路使能字之后选这两组；四脚是 GPIO62–65，其中 GPIO63、65 又是原厂 U-Boot 开机读的 VID 拨码。
++ */
++static const char * const zx279133_pcie0_groups[] = {
++	"p4-2", "p4-3",
++};
++
++static const char * const zx279133_pcie1_groups[] = {
++	"p4-4", "p4-5",
++};
++
+ enum zx279133_mux_function {
+ 	ZX279133_MUX_GPIO,
+ 	ZX279133_MUX_SPIFC,
+ 	ZX279133_MUX_PWM,
++	ZX279133_MUX_PCIE0,
++	ZX279133_MUX_PCIE1,
+ };
+ 
+ static const struct pinfunction zx279133_functions[] = {
+@@ -79,6 +93,10 @@
+ 			    ARRAY_SIZE(zx279133_spifc_groups)),
+ 	PINCTRL_PINFUNCTION("pwm", zx279133_pwm_groups,
+ 			    ARRAY_SIZE(zx279133_pwm_groups)),
++	PINCTRL_PINFUNCTION("pcie0", zx279133_pcie0_groups,
++			    ARRAY_SIZE(zx279133_pcie0_groups)),
++	PINCTRL_PINFUNCTION("pcie1", zx279133_pcie1_groups,
++			    ARRAY_SIZE(zx279133_pcie1_groups)),
+ };
+ 
+ static const struct zx279133_mux_range zx279133_mux_ranges[][6] = {
+@@ -227,6 +245,14 @@
+ 		if (group == 12 || group == 13)
+ 			return zx279133_set_pin_mux(pctldev, group, 2);
+ 		return -EINVAL;
++	case ZX279133_MUX_PCIE0:
++		if (group != 58 && group != 59)
++			return -EINVAL;
++		return zx279133_set_pin_mux(pctldev, group, 0);
++	case ZX279133_MUX_PCIE1:
++		if (group != 60 && group != 61)
++			return -EINVAL;
++		return zx279133_set_pin_mux(pctldev, group, 0);
+ 	default:
+ 		return -EINVAL;
+ 	}
