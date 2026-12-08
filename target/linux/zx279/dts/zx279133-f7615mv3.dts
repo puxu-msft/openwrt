@@ -154,6 +154,19 @@
 	pinctrl-names = "default";
 	pinctrl-0 = <&i2c1_pins>;
 	status = "okay";
+
+	/*
+	 * 光前端 GN28L97 的 A2 页（本板没有 A0 器件，A0 页由驱动从配置表提供）；docs/15-PON-XGPON.md §5。
+	 * tx-disable：GPIO34（gpio2 第 2 条线，p2-5），原厂板级 GPIO 表的 OP_TXPOWER_ON，高电平 = 发射关（原厂 U-Boot 与内核开机都置 1）。
+	 * 配置表：parameter tags 分区里 bob_GN28L96_gpon.bin 的现存版本（JFFS2 ino 6 第 3 版，原厂 run_iic_to_flash 存回的芯片状态快照，与 /etc 的 vid 29 缺省表差 253 字节）加 CRC32。
+	 */
+	bosa: bosa@51 {
+		compatible = "semtech,gn28l97";
+		reg = <0x51>;
+		tx-disable-gpios = <&gpio2 2 GPIO_ACTIVE_HIGH>;
+		nvmem-cells = <&bosa_table>;
+		nvmem-cell-names = "calibration";
+	};
 };
 
 /* 温度传感器（PVT）：原厂运行时设备树 pvt@10e70000（runtime-dts:1065–1075）okay；温度按 eFuse 0x44 的 ttrim 校准（dtsi 的 efuse 节点）。 */
@@ -338,6 +351,11 @@
 					/* 5G（MT7916 band 1）用第二个 MAC：原厂 wlan4 是 80:88:00:c0:73:23（facts:1764） */
 					macaddr_paramtag_101: mac-address@101 {
 						reg = <0x101>;
+					};
+
+					/* 光模块配置表（原厂 GN28L96.ko 从 /tagparam 读的那份），由 bosa@51 的驱动取 */
+					bosa_table: bosa-table-file {
+						zte,file-name = "bob_GN28L96_gpon.bin";
 					};
 				};
 			};

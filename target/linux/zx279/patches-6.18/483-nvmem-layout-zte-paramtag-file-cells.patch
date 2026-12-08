@@ -1,0 +1,217 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] nvmem: layouts: zte-paramtag 整份导出同一分区里的别的文件
+
+一个分区只能挂一个布局。中兴光猫的 parameter tags 分区（JFFS2）根目录下除了 TAGH0201 表 paramtag，还有光模块的校准表 bob_GN28L96_gpon.bin（1028 字节：1024 字节表加小端 CRC32），由光模块驱动从 nvmem 单元取。布局的子节点名以 -file 结尾、写 zte,file-name 时，把那个文件整份导出成一个只读单元；整份导出的文件与标签表互不牵连，哪个还原不出只影响它自己的单元。还原与读后处理复用原有的 JFFS2 查找与 zlib 还原。
+
+文件单元的原始读取从分区开头读同样长的一段（与 zte,jffs2-file 同一口径），读后处理换成还原出的文件；日志打 inode 与第一个数据节点的位置，不打整份文件的 CRC32（自带 CRC32 的文件整份算出来恒为余式常数 2144df1c，认不出是哪一版）。加进去过单元之后的任何失败（标签表坏、内存不足）都按成功返回并记日志：返回错误会让布局注册失败、单元的 devm 内存被释放，而单元仍挂在 nvmem 上，消费者读时会用到已释放的内存；这一条同时修了原有 TAGH0201 路径的同型问题。
+
+类别：长远可用方案；根因归属：不适用（新增能力），错误路径一条是根因在我方（443 的缺陷）。适用范围：格式通用（JFFS2 根目录的文件），F7615MV3 的设备树首先用。验证层级：内核编译（-Werror）；上机（试验 pon-bosa2）核过单元内容与原厂归档 nand/parameter_tags 里 bob_GN28L96_gpon.bin 的现存版本逐字节相同：JFFS2 ino 6 第 3 版（节点 @0x2a800），前 1024 字节的 CRC32 0x479796c9，是原厂 run_iic_to_flash 存回的芯片状态快照，与 /etc 的 vid 29 缺省表差 253 字节。错误路径与偏移的改动只过了内核编译。
+
+--- a/Documentation/devicetree/bindings/nvmem/layouts/zte,paramtag-jffs2.yaml
++++ b/Documentation/devicetree/bindings/nvmem/layouts/zte,paramtag-jffs2.yaml
+@@ -12,6 +12,7 @@
+ description: |
+   中兴光猫（如 ZXHN F7615MV3）把出厂值放在 JFFS2 分区根目录下的一个文件里（本机叫 paramtag），文件内容是一张 TAGH0201 表：8 字节魔数 "TAGH0201"、一个 le32、对偏移 16 起 len 字节的 IEEE CRC32、le32 len，之后是一条条“le16 标签、le16 槽长、le16 值长、值”的记录，每条补齐到 4 字节。标签 0x0100..0x0107 是 8 个 MAC 地址。
+   布局只读：读整个分区、不挂载就还原出文件，核对 JFFS2 各节点的 CRC 与整张表的 CRC，再按子节点的 reg 导出对应标签的值。
++  同一分区根目录下的别的文件可以整份导出：子节点名以 -file 结尾、写 zte,file-name（如光模块校准表 bob_GN28L96_gpon.bin）。
+ 
+ select: false
+ 
+@@ -41,6 +42,16 @@
+       - reg
+     additionalProperties: false
+ 
++  "^[a-z][a-z0-9-]*-file$":
++    type: object
++    description: 整份导出 JFFS2 根目录里的一个文件，单元的长度是文件长度。
++    properties:
++      zte,file-name:
++        $ref: /schemas/types.yaml#/definitions/string
++    required:
++      - zte,file-name
++    additionalProperties: false
++
+ required:
+   - compatible
+ 
+@@ -61,5 +72,9 @@
+             mac-address@100 {
+                 reg = <0x100>;
+             };
++
++            bosa-table-file {
++                zte,file-name = "bob_GN28L96_gpon.bin";
++            };
+         };
+     };
+--- a/drivers/nvmem/layouts/zte-paramtag.c
++++ b/drivers/nvmem/layouts/zte-paramtag.c
+@@ -4,6 +4,8 @@
+  *
+  * 值在 JFFS2 数据节点里经 zlib 压缩，分区里没有原样的字节可让单元直接指过去。布局一次读完整个分区，还原出文件、核对整张表，把点名的每个值复制一份；单元的偏移指向表所在的 JFFS2 节点，读的后处理交出解出的值。布局的每个子节点用 reg 点名一个标签（标签 0x0100 写 mac-address@100）。
+  *
++ * 同一个分区根目录下的别的文件也可以整份导出：子节点不写 reg、写 zte,file-name，单元就是那个文件的全部字节（如光模块的校准表 bob_GN28L96_gpon.bin）。一个分区只能挂一个布局，所以放在这里，不另起一个布局。
++ *
+  * 只读：布局除 nvmem_device_read() 外不发任何操作，所用的分区本身也应当是只读的。
+  */
+ 
+@@ -73,6 +75,78 @@
+ 	return 0;
+ }
+ 
++/* 还原 JFFS2 根目录里名为 name 的文件到 file（容量 cap），返回长度；ino、node_pos 交出它的 inode 号与第一个数据节点的位置 */
++static long zpt_rebuild(struct device *dev, const u8 *img, size_t size,
++			const char *name, u8 *file, size_t cap,
++			struct z_stream_s *strm, long *inop, size_t *node_pos)
++{
++	long ino, flen;
++
++	ino = zpt_jffs2_lookup(img, size, name, strlen(name));
++	if (ino <= 0) {
++		flen = ino ? ino : -ENOENT;
++		dev_err(dev, "no JFFS2 file \"%s\" in the root directory: %ld\n",
++			name, flen);
++		return flen;
++	}
++	*inop = ino;
++	*node_pos = 0;
++	flen = zpt_jffs2_read_file(img, size, ino, file, cap, zpt_inflate, strm,
++				   node_pos);
++	if (flen < 0)
++		dev_err(dev, "cannot rebuild \"%s\" (inode %ld): %ld\n", name,
++			ino, flen);
++	return flen;
++}
++
++/* 子节点 zte,file-name 点名的文件整份导出成一个单元 */
++static int zpt_add_file_cell(struct nvmem_layout *layout,
++			     struct device_node *child, const u8 *img,
++			     size_t size, u8 *buf, struct z_stream_s *strm)
++{
++	struct nvmem_device *nvmem = layout->nvmem;
++	struct device *dev = &layout->dev;
++	struct nvmem_cell_info cell = {};
++	struct zpt_value *v;
++	const char *fname;
++	size_t pos = 0;
++	long ino, flen;
++	int ret;
++
++	if (of_property_read_string(child, "zte,file-name", &fname))
++		return -EINVAL;
++	flen = zpt_rebuild(dev, img, size, fname, buf, ZPT_FILE_MAX, strm, &ino,
++			   &pos);
++	if (flen < 0)
++		return flen;
++	if (!flen)
++		return -ENODATA;
++
++	v = devm_kzalloc(dev, struct_size(v, data, flen), GFP_KERNEL);
++	if (!v)
++		return -ENOMEM;
++	v->len = flen;
++	memcpy(v->data, buf, flen);
++
++	cell.name = devm_kasprintf(dev, GFP_KERNEL, "%pOFn", child);
++	if (!cell.name)
++		return -ENOMEM;
++	/* 单元读的是分区开头同样长的一段原始字节（与 zte,jffs2-file 同一口径；节点靠近分区尾时按节点位置读会越界），读后处理换成还原出的那份 */
++	cell.offset = 0;
++	cell.bytes = flen;
++	cell.np = of_node_get(child);
++	cell.read_post_process = zpt_read_post_process;
++	cell.priv = v;
++	ret = nvmem_add_one_cell(nvmem, &cell);
++	if (ret) {
++		of_node_put(cell.np);
++		return ret;
++	}
++	dev_info(dev, "\"%s\": %ld bytes (JFFS2 inode %ld, first data node at 0x%zx)\n",
++		 fname, flen, ino, pos);
++	return 0;
++}
++
+ static int zpt_add_cells(struct nvmem_layout *layout)
+ {
+ 	struct nvmem_device *nvmem = layout->nvmem;
+@@ -82,7 +156,7 @@
+ 	const char *name = "paramtag";
+ 	size_t size = nvmem_dev_size(nvmem);
+ 	size_t pos, chunk, node_pos = 0;
+-	unsigned int unreadable = 0;
++	unsigned int unreadable = 0, added = 0;
+ 	ktime_t start = ktime_get();
+ 	u8 *img = NULL, *file = NULL;
+ 	long ino, flen;
+@@ -115,19 +189,26 @@
+ 		}
+ 	}
+ 
+-	ino = zpt_jffs2_lookup(img, size, name, strlen(name));
+-	if (ino <= 0) {
+-		ret = ino ? ino : -ENOENT;
+-		dev_err(dev, "no JFFS2 file \"%s\" in the root directory: %d\n",
+-			name, ret);
+-		goto fail;
++	/* 整份导出的文件与标签表互不牵连：哪个还原不出只影响它自己的单元 */
++	for_each_available_child_of_node(container, child) {
++		if (!of_property_present(child, "zte,file-name"))
++			continue;
++		ret = zpt_add_file_cell(layout, child, img, size, file, &strm);
++		if (ret == -ENOMEM) {
++			of_node_put(child);
++			goto out;
++		}
++		if (ret)
++			dev_err(dev, "%pOF: file cell unavailable: %d\n", child,
++				ret);
++		else
++			added++;
+ 	}
+-	flen = zpt_jffs2_read_file(img, size, ino, file, ZPT_FILE_MAX,
+-				   zpt_inflate, &strm, &node_pos);
++
++	flen = zpt_rebuild(dev, img, size, name, file, ZPT_FILE_MAX, &strm,
++			   &ino, &node_pos);
+ 	if (flen < 0) {
+ 		ret = flen;
+-		dev_err(dev, "cannot rebuild \"%s\" (inode %ld): %d\n", name,
+-			ino, ret);
+ 		goto fail;
+ 	}
+ 
+@@ -138,6 +219,8 @@
+ 		long off;
+ 		u32 tag;
+ 
++		if (of_property_present(child, "zte,file-name"))
++			continue;
+ 		if (of_property_read_u32(child, "reg", &tag) || tag > 0xffff) {
+ 			dev_err(dev, "%pOF: reg must be a 16-bit tag\n", child);
+ 			continue;
+@@ -180,6 +263,7 @@
+ 			of_node_put(child);
+ 			goto out;
+ 		}
++		added++;
+ 	}
+ 
+ 	dev_info(dev,
+@@ -194,8 +278,16 @@
+ 	dev_err(dev, "\"%s\" is not a valid TAGH0201 table: %d\n", name, ret);
+ fail:
+ 	dev_err(dev,
+-		"cells stay unavailable and their consumers deferred; to use a fixed address instead, give the consumer node a mac-address or local-mac-address property\n");
++		"tag cells stay unavailable; to use a fixed address instead, give the consumer node a mac-address or local-mac-address property\n");
+ out:
++	/*
++	 * 已经加进去的单元的 priv 是本布局设备的 devm 内存：这里返回错误会让布局注册失败、devm 内存释放，而单元还挂在 nvmem 上（读时用已释放的内存）。
++	 * 所以加进去过单元就按成功返回，缺的单元由各自的日志交代。
++	 */
++	if (ret && added) {
++		dev_err(dev, "keeping the %u cells already added (error %d)\n", added, ret);
++		ret = 0;
++	}
+ 	vfree(strm.workspace);
+ 	kfree(file);
+ 	vfree(img);
