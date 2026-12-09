@@ -7,6 +7,7 @@
 #   sysupgrade.bin 是 tar 形式（只换这三个卷，不重格式化 UBI），不出 ubinized 的 factory 镜像：整片 ubiformat 会冲掉 UBI 里将来别的卷，平台层也拒绝它（base-files 的 platform.sh）。
 #   安装由测试系统里的 tools/onboard-install.py 做（设备目录），sysupgrade 只给已在服役的板载系统自己升级用。
 # Wi-Fi：MT7916 走 mt76 的 mt7915e 与 mt76 包的 mt7916 固件；hostapd 取完整版 wpad-mbedtls（11k/11v/11r、MBO、SAE 都要），iw 供现场查看。
+# XG-PON：OMCI 引擎 airoha-pond（组级本地 feed homeiot 的包，在 homeiot 仓库的 devices/openwrt/feeds/homeiot/airoha-pond；构建主树经 feeds.conf 的 src-cpy 行装进 package/feeds/homeiot），在 pon%d/omci%d（补丁 490）上跑；开机由它的 init 拉起 omci0、写线路身份，不拉起 PON 一侧、不放行发射。
 define Device/zte_f7615mv3
   DEVICE_VENDOR := ZTE
   DEVICE_MODEL := ZXHN F7615MV3
@@ -20,6 +21,6 @@ define Device/zte_f7615mv3
   FILESYSTEMS := squashfs
   IMAGES := sysupgrade.bin
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
-  DEVICE_PACKAGES := kmod-mt7915e kmod-mt7916-firmware wpad-mbedtls iw
+  DEVICE_PACKAGES := kmod-mt7915e kmod-mt7916-firmware wpad-mbedtls iw airoha-pond
 endef
 TARGET_DEVICES += zte_f7615mv3

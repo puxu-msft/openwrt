@@ -353,6 +353,24 @@
 						reg = <0x101>;
 					};
 
+					/*
+					 * PON 线路身份（docs/15 §7.1、docs/TASKS.md「PON 上行（XG-PON）移植」ⓗ）：SN = Vendor-ID（标签 0x0880，4 个大写字母）+ VSSN（0x0881，8 位十六进制），
+					 * LOID 是 0x0884（24 字节槽、NUL 补齐；与原厂登录页显示的 LOID 相同）。内核里没有消费者，只经 sysfs 的 cells（0400，只 root 可读）给 airoha-pond 的 init 开机读，
+					 * 写进 pon0/xpon/serial_number 与 /etc/config/pon。标签含义按原厂归档的字节判定（只核长度、格式与相等关系）。
+					 * 0x0883（36 字节槽，内容与 LOID 相同，推断是原厂下发的 Registration_ID）用途未核（TASKS ⓙ），先不导出。
+					 */
+					pon-vendor-id@880 {
+						reg = <0x880>;
+					};
+
+					pon-vssn@881 {
+						reg = <0x881>;
+					};
+
+					loid@884 {
+						reg = <0x884>;
+					};
+
 					/* 光模块配置表（原厂 GN28L96.ko 从 /tagparam 读的那份），由 bosa@51 的驱动取 */
 					bosa_table: bosa-table-file {
 						zte,file-name = "bob_GN28L96_gpon.bin";
