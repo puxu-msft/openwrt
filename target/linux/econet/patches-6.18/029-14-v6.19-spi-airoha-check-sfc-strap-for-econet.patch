@@ -20,7 +20,7 @@ Signed-off-by: ZCode <zcode@local>
 ---
 --- a/drivers/spi/spi-airoha-snfi.c
 +++ b/drivers/spi/spi-airoha-snfi.c
-@@ -1099,10 +1099,13 @@ static int airoha_snand_probe(struct platform_device *pdev)
+@@ -1099,12 +1099,15 @@ static int airoha_snand_probe(struct pla
  		return dev_err_probe(dev, PTR_ERR(as_ctrl->spi_clk),
  				     "unable to get spi clk\n");
  
