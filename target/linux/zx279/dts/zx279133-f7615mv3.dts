@@ -428,7 +428,7 @@
 };
 
 &nppt {
-	/* PON 侧 MAC（XMAC1 + PON SerDes + XPCS1）跑 SGMII，取值照 SK-D840N：Uni SerDes 与 XPCS0 归 9132 交换驱动（它的 CPU 口车道），NPPT 用 PON SerDes（驱动收 SGMII/2.5GBASE-X）；本机原厂把 PON SerDes 配成 XG-PON（facts `mode_xgpon_nsyn_cfg`），这里不接 PON，未与原厂核对 */
+	/* PON 侧 MAC（XMAC1 + PON SerDes + XPCS1）跑 SGMII，取值照 SK-D840N：Uni SerDes 与 XPCS0 归交换驱动（2.5G 口 lan1 的车道，原厂的 mac 4），NPPT 用 PON SerDes（驱动收 SGMII/2.5GBASE-X）；本机原厂把 PON SerDes 配成 XG-PON（facts `mode_xgpon_nsyn_cfg`），这里不接 PON，未与原厂核对 */
 	phy-mode = "sgmii";
 	memory-region = <&bmu_reserved>, <&se_hash_reserved>, <&idm_reserved>;
 	memory-region-names = "bmu", "se-hash", "idm";
@@ -583,7 +583,7 @@
 				};
 			};
 
-			/* 2.5G 口：9132 的第五个用户口（原厂的 outerphy、uni4，PPU 口 5），2500BASE-X 到外置 PHY；速率与链路由驱动从 PHY 的 1f.0xa434 读出后覆盖这里的上限 */
+			/* 2.5G 口：9132 的第五个用户口（原厂的 mac 4、outerphy，PPU 口 5），XMAC0 + XPCS0 + Uni SerDes 接外置 RTL8221B，车道随 PHY 的 SerDes 模式跑 SGMII 或 2500BASE-X；链路与速率由交换驱动照原厂 phy_rlt8226_check() 的流程判出后覆盖这里的 fixed-link */
 			port@8 {
 				reg = <8>;
 				label = "lan1";
@@ -595,7 +595,7 @@
 				};
 			};
 
-			/* CPU 口：XMAC0 车道上 1G SGMII，接 conduit */
+			/* CPU 口：IDM（DMA）这条路，不经任何 MAC；fixed-link 只是描述，接 conduit */
 			port@9 {
 				reg = <9>;
 				ethernet = <&lan_cpu>;
