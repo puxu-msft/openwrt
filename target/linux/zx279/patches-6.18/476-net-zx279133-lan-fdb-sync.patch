@@ -1,0 +1,1801 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] net: ethernet: zte: zx279133: 网桥 FDB 同步进 NP 的 MAC 表（SDT 9），LAN 口之间的已知单播由 NP 转
+
+475 给网桥里的 LAN 口置了原厂的学习、目的 MAC 查表与口隔离，但真机（2026-12-08，captures/20261208-wired-l2/）已知单播仍全部上 CPU：据此推断 NP 不自己学地址、查表从不命中（SE 学习计数未读；若入口程序先按源 MAC 查表、没命中就上 CPU，源、目的两端的地址也都要在表里，本补丁两端都装）。原厂的做法是把网桥的 FDB 同步进 SE 哈希表 SDT 9：原厂内核的网桥在地址加、删、换口、到期时调 switch.ko 的 br_add/del/flap/age_fdb_mac()，它们经 np.ko 的 zte_api_sw_mac_add_port_macaddress_hashnode()、zte_api_sw_mac_del_port_macaddress_by_hashnode()、zte_api_sw_mac_get_age_by_hashnode() 写、删表项与读命中位（VID 一律 0）。
+
+SDT 9 的写法在模拟器里跑本机 np.ko 取得（tools/kmod-trace 的 --np-se，原厂 SE 初始化之后照调用点调这几个函数）：表项 128 位，字 3 = 0xa0000000 | VID << 8 | MAC[0]，字 2 = MAC[1..4]，字 1 = MAC[5] << 24 | 老化号 << 5（老化号 18 位，与流表共用一个池），字 0 = PPU 口 << 27 | VID << 15；一行 zcam 512 位放 4 项，第 q 项的数据写在 +0x50008 + 16q 起、命令字的写掩码是 bit 16 + q；候选行与流表同一套 CRC16（选择字 0，键按 MAC 低字节在前、VID 小端），同一行填满 4 格才换下一个候选；删项是把那一格写成全 0、命令字不变；命中位是老化号对应的 SMMU0 项，读清两次、看第一个读数字的 bit 31，与驱动已有的 zx279133_fast_age_read_clear() 相同。
+
+本补丁：
+
+- offload.c 的 SE 哈希层加 SDT 9 一层（zx279133_l2_*()）：同一个 (MAC, VID) 在硬件里只有一项，网桥 FDB 同步与流卸载各记引用；zcam 的占用按格记（SDT 9 的行只放 SDT 9 的项，流表的项照旧占整行）；对外是 zx279133_l2_fdb_add/del/hit()，经 LAN 服务的 fdb_add/fdb_del/fdb_hit 交给交换驱动。流卸载原来给出口主机写的 SDT 9 项（出自 SK-D840N：口号放在 bit 33:28、取传输 VID 59..63、不带老化号，全部挤在老化号 0 上）改走这一层、照本机原厂的格式写（口号是 PPU 1..5、在 bit 32:27，各有自己的老化号）。清流（zx279133_flow_offload_reset()）只撤为流装的项，网桥同步的项连硬件里的一起留着；网桥撤掉一个地址而流还引用着时，那一项也从硬件撤掉（网桥的判断优先），流的源 MAC 查不中、走 CPU。硬件撤项不成（zcam 写超时）时那一格照旧占着，下一次 SDT 9 操作（含流卸载加流）时重试，zx279133_l2_fdb_del() 把清不掉的错误交回交换驱动（不再答“已撤”），交换驱动的记录留着、由老化扫描再撤。debugfs zx279133-flows 的 mac 行加印 hw（硬件里那一格当前是不是这一项）与 dropped（网桥撤了、流还引用着），只为流装、已被网桥撤出硬件的项与真在硬件里的项分得开。硬件流卸载在本补丁这一层缺省关（新模块参数 hw_flow_offload；补丁 478 按本机原厂改了流表写法、多流实测之后缺省改开，绑定 FT/BLOCK 时返回 -EOPNOTSUPP 并提示一次；解绑时找不到自己的回调同样答 -EOPNOTSUPP，tc 才把共享块的 nooffloaddevcnt 减回去）：本机原厂的 SDT 14 是多表哈希，offload.c 的 FULL/MULTI 是 SK-D840N 的单表格式，推断开着时流大概率一条也命中不了、conntrack 却显示已卸载（依据是 docs/TASKS.md「NP 一段未与本机原厂核对的项」⑥ 的分析，未实测；评审 P2-6）。zcam 写把 AGCLK 的读改写放到 np_ind_lock 下，与 SMMU0 访问对同一个寄存器另一位的读改写互斥（原来两边交错时会把对方的位写丢）。
+- 交换驱动：网桥对 DSA 口上动态学到的地址不调 port_fdb_add（net/dsa/user.c 的 dsa_user_fdb_event() 当它是硬件自己学的），所以另挂 switchdev 通知接 FDB_ADD/DEL_TO_DEVICE，经有序队列在 rtnl 下处理：只同步 VID 0、在 NP 里转发着的口（475 的 zx279133_switch_fwd_port_active()，且 hw_fwd 开）上的地址；写进硬件后以 SWITCHDEV_FDB_ADD_TO_BRIDGE 交还网桥、标成外部学习且已卸载（已知单播不再经过网桥，网桥的老化看不到它的流量），改由驱动按命中位老化：每半个网桥老化时间（set_ageing_time，缺省 300 s）扫一遍，连续两次没命中就撤掉并 SWITCHDEV_FDB_DEL_TO_BRIDGE；地址换口（含换到 Wi-Fi 这类外来口）时，只要网桥看到这台主机在新口上的帧，网桥就先通知旧口删、再通知新口加，旧项随删通知撤掉，之后发往它的帧目的 MAC 查不中、上 CPU（实测有例外，见下面的已知边界）；主机藏在非网管交换机后面在两个 LAN 口之间换口、帧被 NP 直接转走时网桥看不到，NP 对源 MAC 命中而口不符的帧上不上 CPU 未核（上机测恢复时间）。口不再转发（含挂了 8021q 上层口：NP 查表的键带不带 VID 未定）时先撤它的项再改隔离表，动态的交还网桥删掉；新进入转发的口先改隔离表，再对它发 FDB_FLUSH_TO_BRIDGE，网桥删掉此前学到的动态项、随主机下一帧重学并发加通知（否则一直活跃的主机永远进不了硬件，评审 P1）。通知按网桥此刻的表处理、不照通知的内容：两个 CPU 同时从不同口收到同一台主机的帧时，网桥的删、加通知可以乱序、重复（OpenWrt pending 补丁 643 的说明），过期的加通知遇到与网桥一致的记录时不动（否则会不通知网桥就撤掉有效的硬件项，留下没人老化的外部学习项）。同一个 MAC 出现在本交换的口所在的两个网桥里时不进硬件（硬件里一个 MAC 只能有一项，别的网桥的口查中它时隔离表不许转）：装之前核对别的网桥，有就不装，已装的撤掉并让原网桥删外部学习项，留一条冲突记录；网桥删地址时与老化扫描时重新核对，只剩一个网桥记着、且在转发着的口上时装回，主机从一个网桥搬到另一个网桥能回到硬件，真在两个网桥里的不会来回翻；冲突记录只在没有口转发（hw_fwd 关或全部口停止转发）时清（记录里的口只是最先学到它的口，那个口停止转发不说明别的网桥里不再记着它）。外来口（Wi-Fi 等）上加的地址（不论动态学到还是用户加的）与以网桥为设备的加通知（local 项），所在网桥也有本交换的口时排一次核对：bridge fdb replace 把我们交还的项改到外来口或改成 local 项时，网桥只改项的口与标记、不给旧口发删通知（net/bridge/br_fdb.c 的 fdb_add_entry()）。发 DEL_TO_BRIDGE 之前一律核网桥仍把它记在原口上：网桥的 br_fdb_external_learn_del() 不核口、fdb_add_entry() 也不清外部学习标记，用户刚 replace 走、核对还没跑时删下去就是删用户的项。硬件撤不成的项标 stale、记录留着，老化扫描与下一次重算时重试（转发着的口上的静态项重装覆盖，其余的撤）；“硬件项待撤”与“记录该不该留”分开（静态记录留到 port_fdb_del，动态记录撤出硬件才释放）。网桥删地址时若它仍记在这个口上，可能是核对口与发 ADD_TO_BRIDGE 之间主机换了口、网桥被改回来，也可能是 P→Q→P 合法换回、删通知来得晚：一并发 DEL_TO_BRIDGE，前一种让网桥重学，后一种那一项已不是外部学习项、删不动，随后的加通知照常装回。hw_fwd 关着时不处理网桥的 FDB 通知；通知里分配失败不截断后面的通知者，改排一次核对（交换实例里内嵌的 work，不再分配）：撤掉网桥已不记在原口上的记录，丢的是删通知时硬件项不会一直指向旧口。按命中位老化的扫描只在有装着的动态记录、待撤的项或冲突记录时排，读命中位只持 fdb_lock，有要撤的才拿 rtnl。用户加的静态地址走新的 port_fdb_add/del（VID 非 0 的不装；CPU 口不装：发往本机 MAC 的 IP 帧走三层，流表查不中按入口口协议动作表的原因 84 上 CPU，原厂同样不把本机地址写成指向 CPU 的 SDT 9 项），口不转发时撤出硬件、恢复后再装；装新口失败时连原有的项一起撤掉；接管已交还网桥的动态记录时，旧口若在另一个网桥里，它的外部学习项交给有序队列在 rtnl 下删（同一个网桥时那一项已被用户的静态项顶替）。port_fast_age 撤掉口上的动态项。解绑时先置 stopping 挡住 port_fdb_add 与老化重排，再摘通知、排空队列，撤全部项；注销 DSA 之后不再碰网桥（DSA 的口与交换树可能已释放），只核对记录表已空。
+
+类别：长远可用方案（原厂的 FDB 同步，命中位老化对应原厂 br_age_fdb_mac()）。根因归属：我方（475 只开了查表，没有原厂的 FDB 同步）。确定度：表项格式、候选行与格的次序、删项写法、命中位读法亲验字节（独立评审另用原厂网桥实际走的 _hashnode 增删 API 跑了含删除、删后复用、跨块溢出的 41 步，逐笔相同）——主机桩测试把驱动的 zx279133_l2_slot_alloc()、zx279133_l2_write() 与原厂 zte_api_sw_mac_add_port_macaddress() 在模拟器里按同一串 47 个键（45 个两种 CRC16 都撞上的 MAC 填满块 0、1 后落到块 2，另加 VID 5、4095 与别的口）逐笔比对命令字与 4 个数据字，完全相同；硬件按命中转发只在 PCS 环回的模拟条件下见过（captures/20261209-wired-lan1/），两个物理 LAN 口之间未测。适用范围：板型专用的取值（ZX279133 的 SDT 9 格式），做法范围内通用（中兴微 ZX279 家族的 NP 与 Linux 网桥的 switchdev）。验证：主机侧编译（内核 -Werror，W=1）、主机桩测试；模块参数 hw_fwd 缺省 0（上机时 echo 1 > /sys/module/zx279133_switch/parameters/hw_fwd）：两个物理 LAN 口之间的转发还没测，测过之前不改缺省。真机三轮，都只接 iTV 口一根线（zte-f7615mv3 的 captures/）：① 第一版（试验 wired-lan1 04d95aec80c，2026-12-09，2.5G 口用 PCS 环回模拟第二口，模拟条件；20261209-wired-lan1/）：hw_fwd 0→1 时已在通信的主机 1 s 内装进 SDT 9、网桥项带 extern_learn 与 offload；老化时间 20 s 时空闲主机约 27 s 撤；挂 8021q 上层口、口离开网桥、down、掉链路时项撤掉，恢复后重装；环回下 NP 直接转 LAN 口之间的已知单播；查出一处缺陷（下面已知边界的第一条），由 477 修。② 第二轮复核的修订加 477（试验 wired-lan2 0073d8ea40b，02:55–03:01，主机与同一根线上命名空间里的 macvlan 作两台主机；20261209-wired-lan2/）：hw_fwd=1、两台主机装进 SDT 9 之后千兆口到本机的 ping 20/20、ssh 通；8021q 上层口建时项撤、删后 4 s 内重装；离开网桥与 down 时 mac 行消失、恢复后重装（软件状态与清项写，硬件侧未核）；老化时间 20 s 时空闲主机 29–31 s 撤，一直在发的不撤。③ 第三轮评审的修订（外来口与 local 项的加通知一律排核对、发 DEL_TO_BRIDGE 前核网桥仍记在原口上、冲突记录只在没有口转发时清、转发着的口上 stale 静态记录重装）与 470–479 合栈（试验 wired3 8b89b328f0d，2026-12-09 11:38–11:50；20261209-wired3/）：同 ② 的单线项全过；hw_fwd=1 与流卸载同开时网桥撤地址、流还引用着，那一项撤出硬件（mac 行 dropped 1）、上行改走 CPU，主机下一个经网桥的帧之后重学、回硬件，流撤完、hw_fwd 回 0 之后 SDT 9 的项与老化号全部放回（试验 wired3caps 16f37d60502，同一份 captures）。还没测的判据：两个物理 LAN 口之间的已知单播不经 CPU（CPU 收包计数不涨、对端收得到）、客户端换到 Wi-Fi 后从别的 LAN 口仍通、非网管交换机后的主机换口的恢复时间；bridge fdb replace 到外来口与 local 项、冲突记录的跨网桥搬迁只有代码与网桥源码的推演、没有上机。
+
+已知边界：只有本补丁时（没有 477），源 MAC 已装进 SDT 9 的主机从千兆口发往设备本机（网桥 MAC）的 IPv4/IPv6 实测被 NP 吞掉、不上 CPU（ARP 与别的以太类型照常；2.5G 口进来的 ICMP 不吞），主机还在发时源 MAC 查表一直置命中位、表项不老化，断网一直持续。根因是千兆口没写入口口的协议动作表（SE ERAM SDT 4）：驱动只给口 0、5、10 与逻辑口 59..63 写了这张表，千兆口 1..4 是空表，原厂给 LAN 方向的每个口写同一张表；补丁 477 补写，写表前后的单线上机 A/B 核对了缺表是根因（captures/20261209-wired-lan1/ 读回口 1..4 全 0 且吞，20261209-wired-lan2/ 读回等于 LAN 表且不吞）。起作用的是原因 84：发往本机 MAC 的 IP 帧走三层、查流表不中记原因 84 LOOKUP_MISS，空表下不上 CPU（captures/20261209-wired-lan1/ 的根因核对：单改口 2 的表项，只补原因 84 LOOKUP_MISS 就恢复，只补 81 L3_LOCAL 无效）（更正：先前把整条因果链写成“待上机核对”）。键里只有 MAC 与 VID 0，硬件里一个 MAC 只能有一项（两个网桥里都有时走 CPU；按 VLAN 过滤的网桥的项带 VID，两网桥核对只看 VID 0；用户加的静态项不做这一核对）；漏掉加通知时这台主机留在 CPU 路径上，直到它在网桥里重学；源 MAC 查中也置命中位（实测），目的 MAC 查中置不置未单独核；口变了是原地改写，原厂是写到同行下一格、换老化号再清旧格，终态相同，硬件上原地改写是否原子未上机；一个网桥的口查中另一个网桥的口上的地址时隔离表不许转，帧的去向（丢还是上 CPU）未实测；流卸载同开（hw_fwd=1）时网桥撤了地址、流还引用着，上行经软件 flowtable 的 ingress 快路径走 CPU，网桥看不到这些帧，要等主机发一个不在流表里的帧（ARP、ping、新连接）才重学、回硬件（captures/20261209-wired3/raw/c7*.txt）；用户把 replace 成 dynamic 的项留在外来口上之后，外部学习标记 fdb_add_entry() 不清，网桥不再老化它（br_fdb_cleanup() 跳过外部学习项），要等主机换口，这是内核的行为；用户把我们交还的项 replace 成同一个口上的 permanent 或 static 项时（只在 hw_fwd=1 时），网桥只改标记、口不变，核对认不出这一项已归用户，硬件项留着、命中位空闲后老化扫描发的 DEL_TO_BRIDGE 会删掉用户的项（static 只在 DSA 的 port_fdb_add 排到之前的窗口里），登记在 zte-f7615mv3 的 docs/TASKS.md「LAN 口之间的转发由谁做」。按 VLAN 过滤的网桥、硬件泛洪仍走 CPU（docs/TASKS.md「LAN 口之间的转发由谁做」③④）。
+---
+diff --git a/drivers/net/ethernet/zte/zx279133-lan.h b/drivers/net/ethernet/zte/zx279133-lan.h
+index 66b5c86..156eb20 100644
+--- a/drivers/net/ethernet/zte/zx279133-lan.h
++++ b/drivers/net/ethernet/zte/zx279133-lan.h
+@@ -71,6 +71,12 @@ struct zx279133_lan_service_ops {
+ 			    bool wan);
+ 	int (*port_fwd_set)(struct zx279133_lan_service *service, u32 ppu,
+ 			    u32 fwd_mask);
++	int (*fdb_add)(struct zx279133_lan_service *service, u32 ppu,
++		       const u8 *mac, u16 vid);
++	int (*fdb_del)(struct zx279133_lan_service *service, const u8 *mac,
++		       u16 vid);
++	int (*fdb_hit)(struct zx279133_lan_service *service, const u8 *mac,
++		       u16 vid, bool *hit);
+ };
+ 
+ struct zx279133_lan_service {
+@@ -157,6 +163,34 @@ zx279133_lan_service_port_fwd_set(struct zx279133_lan_service *service,
+ 	       service->ops->port_fwd_set(service, ppu, fwd_mask) : -EOPNOTSUPP;
+ }
+ 
++/*
++ * NP 的 MAC 表（SDT 9）：(mac, vid) 在 PPU 口 ppu 上，开了目的 MAC 查表的口收到查表命中的帧由 NP 直接转去；
++ * 已有的项原地改口。fdb_hit 读出自上次读以来 NP 有没有查中过这一项并清零。调用方在 control 区段里。
++ */
++static inline int
++zx279133_lan_service_fdb_add(struct zx279133_lan_service *service, u32 ppu,
++			     const u8 *mac, u16 vid)
++{
++	return service->ops->fdb_add ?
++	       service->ops->fdb_add(service, ppu, mac, vid) : -EOPNOTSUPP;
++}
++
++static inline int
++zx279133_lan_service_fdb_del(struct zx279133_lan_service *service,
++			     const u8 *mac, u16 vid)
++{
++	return service->ops->fdb_del ?
++	       service->ops->fdb_del(service, mac, vid) : -EOPNOTSUPP;
++}
++
++static inline int
++zx279133_lan_service_fdb_hit(struct zx279133_lan_service *service,
++			     const u8 *mac, u16 vid, bool *hit)
++{
++	return service->ops->fdb_hit ?
++	       service->ops->fdb_hit(service, mac, vid, hit) : -EOPNOTSUPP;
++}
++
+ static inline int
+ zx279133_lan_service_datapath_get(struct zx279133_lan_service *service)
+ {
+diff --git a/drivers/net/ethernet/zte/zx279133-netdev.c b/drivers/net/ethernet/zte/zx279133-netdev.c
+index 5a8be51..b5e5a4f 100644
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -2663,6 +2663,27 @@ static int zx279133_lan_port_fwd_set(struct zx279133_lan_service *service,
+ 				       ppu, fwd_mask);
+ }
+ 
++static int zx279133_lan_fdb_add(struct zx279133_lan_service *service, u32 ppu,
++				const u8 *mac, u16 vid)
++{
++	return zx279133_l2_fdb_add(zx279133_lan_service_to_eth(service), ppu,
++				   mac, vid);
++}
++
++static int zx279133_lan_fdb_del(struct zx279133_lan_service *service,
++				const u8 *mac, u16 vid)
++{
++	return zx279133_l2_fdb_del(zx279133_lan_service_to_eth(service), mac,
++				   vid);
++}
++
++static int zx279133_lan_fdb_hit(struct zx279133_lan_service *service,
++				const u8 *mac, u16 vid, bool *hit)
++{
++	return zx279133_l2_fdb_hit(zx279133_lan_service_to_eth(service), mac,
++				   vid, hit);
++}
++
+ const struct zx279133_lan_service_ops zx279133_lan_service_ops = {
+ 	.control_begin = zx279133_lan_control_begin,
+ 	.control_end = zx279133_lan_control_end,
+@@ -2689,4 +2710,7 @@ const struct zx279133_lan_service_ops zx279133_lan_service_ops = {
+ 	.netdev_setup_tc = zx279133_lan_netdev_setup_tc,
+ 	.port_wan_set = zx279133_lan_port_wan_set,
+ 	.port_fwd_set = zx279133_lan_port_fwd_set,
++	.fdb_add = zx279133_lan_fdb_add,
++	.fdb_del = zx279133_lan_fdb_del,
++	.fdb_hit = zx279133_lan_fdb_hit,
+ };
+diff --git a/drivers/net/ethernet/zte/zx279133-offload.c b/drivers/net/ethernet/zte/zx279133-offload.c
+index 6443d6a..5fa468e 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -51,9 +51,11 @@
+ #define ZX279133_FAST_FULL_SELECTOR	0x00
+ #define ZX279133_FAST_FULL_FOOTER	0xe0
+ 
+-/* SDT 9 host entries: CRC selector and the valid/type bits of word 3. */
+-#define ZX279133_HOST_SELECTOR		0x00
+-#define ZX279133_HOST_FLAGS		0xa0000000
++/* 一行 zcam 512 位分成 4 个 128 位的格，SDT 9 的一项占一格 */
++#define ZX279133_ZCAM_QUARTERS		4
++/* SDT 9：CRC 的选择字与字 3 的有效、类型位 */
++#define ZX279133_L2_SELECTOR		0x00
++#define ZX279133_L2_FLAGS		0xa0000000
+ 
+ enum zx279133_flow_port {
+ 	ZX279133_FLOW_PORT_NONE,
+@@ -76,20 +78,44 @@ struct zx279133_flow_data {
+ };
+ 
+ /*
+- * The LAN entry program (PC 10) first looks the source MAC of every frame up
+- * in the SDT 9 MAC table, and takes only a hit on to the flow table; a miss
+- * goes to the CPU. np.ko keeps that table in step with the bridge. Here a LAN
+- * host gets an entry while it has an offloaded downstream flow: the flow's
+- * destination MAC is the host, and its egress VID is the host's logical port.
++ * SDT 9：MAC 表，键是 MAC + VID，应答是出口的 PPU 口号与老化号。两处用它，同一个键在硬件里只有一项、两处各记引用：网桥 FDB 同步（交换驱动经 zx279133_l2_fdb_add/del/hit()，对应原厂 switch.ko 的 br_add/del/age_fdb_mac() → np.ko zte_api_sw_mac_add_port_macaddress_hashnode()），开了目的 MAC 查表的口收到查表命中的已知单播由 NP 直接转出；流卸载：LAN 入口程序（PC 10）先按源 MAC 查它，命中才进流表、没命中上 CPU（出自 SK-D840N 的分析；本机实测源 MAC 没查中的帧即使目的 MAC 查中也上 CPU）；流表查不中时按入口口协议动作表（SDT 4）的原因 84 LOOKUP_MISS 处理，原厂上 CPU（千兆口的表由补丁 477 补写；没写时源 MAC 已在表里的主机从千兆口发往本机的 IP 帧实测被吞，补写后单线上机不再吞，zte-f7615mv3 的 captures/20261209-wired-lan2/，起作用的是原因 84（captures/20261209-wired-lan1/ 的根因核对：单改口 2 的表项，只补原因 84 LOOKUP_MISS 就恢复，只补 81 L3_LOCAL 无效）；更正：先前把缺表这一根因写成“推断，待上机核对”），流的出口是 LAN 口时给目的主机装一项。网桥的判断优先：网桥撤掉一个地址时，流还引用着的那一项也从硬件撤掉（bridge_dropped），流的源 MAC 查不中、走 CPU，免得把漫游走的主机钉在旧口。
++ *
++ * 表项 128 位，写法取自本机 np.ko（kmod-trace 的 --np-se 跑 zte_api_sw_mac_add_port_macaddress()、换键换口跑出的
++ * 寄存器序列，见 tools/kmod-trace/README.md）：字 3 = 0xa0000000 | VID << 8 | MAC[0]，字 2 = MAC[1..4]，
++ * 字 1 = MAC[5] << 24 | 老化号 << 5，字 0 = PPU 口 << 27 | VID << 15。一行 zcam 放 4 项，同一行先填满再换下一个
++ * 候选；桶号与流表同一套算法（zx279133_zcam_crc()），键按 MAC 低字节在前、VID 小端。删项是把那一格写成全 0。
++ * 命中位在老化号对应的 SMMU0 项上，读法与原厂 se_hash_table_age_info_get() 相同（zx279133_fast_age_read_clear()）。
+  */
+-struct zx279133_flow_host {
+-	struct list_head node;
++struct zx279133_l2_key {
+ 	u8 mac[ETH_ALEN];
+-	u16 port;
++	u16 vid;
++};
++
++struct zx279133_l2_entry {
++	struct rhash_head node;
++	struct list_head list;
++	struct zx279133_l2_key key;
++	u8 ppu;
+ 	u8 zblock;
+ 	u8 zcell;
+ 	u8 zaddr;
+-	unsigned int users;
++	u8 quarter;
++	u32 age;
++	/* 网桥 FDB 同步装的（PPU 口以网桥为准） */
++	bool fdb;
++	/* 网桥撤掉了、流还引用着：不进硬件 */
++	bool bridge_dropped;
++	/* 硬件里那一格当前是这一项 */
++	bool in_hw;
++	/* 出口是这个 MAC 的流数 */
++	unsigned int flows;
++};
++
++static const struct rhashtable_params zx279133_l2_ht_params = {
++	.head_offset = offsetof(struct zx279133_l2_entry, node),
++	.key_offset = offsetof(struct zx279133_l2_entry, key),
++	.key_len = sizeof(struct zx279133_l2_key),
++	.automatic_shrinking = true,
+ };
+ 
+ struct zx279133_flow_entry {
+@@ -106,7 +132,7 @@ struct zx279133_flow_entry {
+ 	u16 ikey;
+ 	u16 stat;
+ 	u8 wanid;
+-	struct zx279133_flow_host *host;
++	struct zx279133_l2_entry *host;
+ 	/* The flowtable the entry came from. */
+ 	const struct flow_block *fblock;
+ 	u64 packets;
+@@ -138,8 +164,13 @@ struct zx279133_flow_offload {
+ 	struct rhashtable key_flows;
+ 	struct rhashtable reply_flows;
+ 	struct list_head block_cb_list;
+-	struct list_head hosts;
++	struct rhashtable l2_entries;
++	struct list_head l2_list;
+ 	DECLARE_BITMAP(zcam_used, ZX279133_ZCAM_SLOTS);
++	/* 每行哪几格放着 SDT 9 的项；非 0 的行在 zcam_used 里也置位，流表的项占整行、不与它们合用一行 */
++	u8 zcam_l2_quarters[ZX279133_ZCAM_SLOTS];
++	/* 有 SDT 9 的项该撤没撤成（zcam 写超时），下一次 SDT 9 操作时重试 */
++	bool l2_unsettled;
+ 	unsigned long *ddr_used;
+ 	DECLARE_BITMAP(ikey_used, ZX279133_FAST_IKEY_DEPTH);
+ 	DECLARE_BITMAP(age_used, ZX279133_FAST_AGE_DEPTH);
+@@ -231,21 +262,31 @@ static u32 zx279133_crc32(u32 poly, const u8 *data, size_t len)
+ 	return crc;
+ }
+ 
++/*
++ * zcam 第 block 块的桶号来源：选择字、键与全 0 的尾部做 CRC16，偶数块 0x1021、奇数块 0x8005；第 cell 格候选行是
++ * crc >> cell 的低 8 位。SDT 9 经本机 np.ko 在模拟器里核过（4 个键、首选位；填满块 0 的 5 个候选行后落到块 1，
++ * 两种 CRC 都撞上的键填满块 0、1 后落到块 2），流表的取法出自 SK-D840N 的 np.ko。
++ */
++static u16 zx279133_zcam_crc(int block, u8 selector, const u8 *key)
++{
++	u8 hash_input[49] = {};
++
++	hash_input[0] = selector;
++	memcpy(hash_input + 1, key, ZX279133_FAST_KEY_SIZE);
++	return zx279133_crc16(block & 1 ? 0x8005 : 0x1021, hash_input,
++			      sizeof(hash_input));
++}
++
+ static int zx279133_zcam_alloc(struct zx279133_flow_offload *offload,
+ 			       const u8 *key, u8 selector, u8 *zblock,
+ 			       u8 *zcell, u8 *zaddr)
+ {
+-	u8 hash_input[49] = {};
+ 	unsigned int slot;
+ 	u16 crc;
+ 	int block, cell;
+ 
+-	/* np.ko hashes the SDT selector, key, and zero response tail. */
+-	hash_input[0] = selector;
+-	memcpy(hash_input + 1, key, ZX279133_FAST_KEY_SIZE);
+ 	for (block = 0; block < ZX279133_ZCAM_BLOCKS; block++) {
+-		crc = zx279133_crc16(block & 1 ? 0x8005 : 0x1021,
+-				     hash_input, sizeof(hash_input));
++		crc = zx279133_zcam_crc(block, selector, key);
+ 		for (cell = 0; cell < ZX279133_ZCAM_CELLS; cell++) {
+ 			*zaddr = crc >> cell;
+ 			slot = zx279133_zcam_slot(block, cell, *zaddr);
+@@ -363,14 +404,19 @@ static int zx279133_flow_storage_alloc(struct zx279133_flow_offload *offload,
+ 					ZX279133_FAST_FULL_SELECTOR);
+ }
+ 
++/*
++ * 从 quarter 格起写 words 个字（4 的倍数）。AGCLK 的读改写与 SMMU0 的访问（它改同一个寄存器的 bit 0）同在
++ * np_ind_lock 下，免得两边交错时把对方的位写丢。
++ */
+ static int zx279133_zcam_write(struct zx279133_flow_offload *offload,
+-			       u8 zblock, u8 zcell, u8 zaddr,
++			       u8 zblock, u8 zcell, u8 zaddr, u8 quarter,
+ 			       const u32 *table, unsigned int words)
+ {
+ 	struct zx279133_eth *eth = offload->eth;
+ 	u32 agclk, cmd, status;
+ 	int i, ret;
+ 
++	mutex_lock(&eth->np_ind_lock);
+ 	agclk = readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG);
+ 	if (agclk & ZX279133_SE_HASH_AGCLK)
+ 		writel(agclk & ~ZX279133_SE_HASH_AGCLK,
+@@ -382,103 +428,339 @@ static int zx279133_zcam_write(struct zx279133_flow_offload *offload,
+ 		goto out_restore_clock;
+ 
+ 	for (i = 0; i < words; i++)
+-		writel(table[i], eth->pps_base + ZX279133_SE_ALG_WR_DATA + 4 * i);
++		writel(table[i], eth->pps_base + ZX279133_SE_ALG_WR_DATA +
++		       16 * quarter + 4 * i);
+ 
+ 	cmd = zaddr | (zblock >> 1) << 12 | (zblock & 1) << 11 |
+-		zcell << 8 | ((BIT(words / 4) - 1) & 0xf) << 16;
++		zcell << 8 | ((BIT(words / 4) - 1) << quarter & 0xf) << 16;
+ 	writel(cmd, eth->pps_base + ZX279133_SE_ALG_WR_CMD);
+ 
+ out_restore_clock:
+ 	if (agclk & ZX279133_SE_HASH_AGCLK)
+ 		writel(agclk, eth->pps_base + ZX279133_PPU_AGCLK_CFG);
++	mutex_unlock(&eth->np_ind_lock);
+ 
+ 	return ret;
+ }
+ 
+-static void zx279133_host_entry_build(u32 *w, const u8 *mac, u16 port)
++static void zx279133_l2_entry_build(u32 *w, const struct zx279133_l2_entry *l2)
+ {
+-	/* Response: logical port in bits 33:28; VID and rate-limit slot 0. */
+-	w[0] = (port & 0xf) << 28;
+-	/* Key: the MAC least-significant byte first, then VID 0. */
+-	w[1] = (port >> 4 & 0x3) | (u32)mac[5] << 24;
+-	w[2] = mac[4] | mac[3] << 8 | mac[2] << 16 | (u32)mac[1] << 24;
+-	w[3] = mac[0] | ZX279133_HOST_FLAGS;
++	const u8 *mac = l2->key.mac;
++	u32 vid = l2->key.vid;
++
++	w[0] = (u32)l2->ppu << 27 | vid << 15;
++	w[1] = (u32)mac[5] << 24 | l2->age << 5;
++	w[2] = (u32)mac[1] << 24 | mac[2] << 16 | mac[3] << 8 | mac[4];
++	w[3] = ZX279133_L2_FLAGS | vid << 8 | mac[0];
+ }
+ 
+-static struct zx279133_flow_host *
+-zx279133_host_get(struct zx279133_flow_offload *offload, const u8 *mac,
+-		  u16 port)
++static int zx279133_l2_write(struct zx279133_flow_offload *offload,
++			     struct zx279133_l2_entry *l2, bool clear)
++{
++	u32 w[4] = {};
++	int ret;
++
++	if (!clear)
++		zx279133_l2_entry_build(w, l2);
++	ret = zx279133_zcam_write(offload, l2->zblock, l2->zcell, l2->zaddr,
++				  l2->quarter, w, ARRAY_SIZE(w));
++	if (!ret)
++		l2->in_hw = !clear;
++	return ret;
++}
++
++/* 候选行里第一个空格，行已被流表的项占了的跳过；次序同原厂（块、格、行内的格依次） */
++static int zx279133_l2_slot_alloc(struct zx279133_flow_offload *offload,
++				  struct zx279133_l2_entry *l2)
+ {
+-	struct zx279133_flow_host *host;
+ 	u8 key[ZX279133_FAST_KEY_SIZE] = {};
+-	u32 w[4];
+-	int i;
++	unsigned int slot, q;
++	int block, cell, i;
++	u16 crc;
+ 
+-	list_for_each_entry(host, &offload->hosts, node) {
+-		if (!ether_addr_equal(host->mac, mac))
+-			continue;
+-		/* The host has moved to another LAN port. */
+-		if (host->port != port) {
+-			zx279133_host_entry_build(w, mac, port);
+-			if (zx279133_zcam_write(offload, host->zblock,
+-						host->zcell, host->zaddr, w,
+-						ARRAY_SIZE(w)))
+-				return NULL;
+-			host->port = port;
++	for (i = 0; i < ETH_ALEN; i++)
++		key[i] = l2->key.mac[ETH_ALEN - 1 - i];
++	put_unaligned_le16(l2->key.vid, key + ETH_ALEN);
++	for (block = 0; block < ZX279133_ZCAM_BLOCKS; block++) {
++		crc = zx279133_zcam_crc(block, ZX279133_L2_SELECTOR, key);
++		for (cell = 0; cell < ZX279133_ZCAM_CELLS; cell++) {
++			u8 zaddr = crc >> cell;
++			u8 *quarters;
++
++			slot = zx279133_zcam_slot(block, cell, zaddr);
++			quarters = &offload->zcam_l2_quarters[slot];
++			if (!*quarters && test_bit(slot, offload->zcam_used))
++				continue;
++			q = ffz(*quarters);
++			if (q >= ZX279133_ZCAM_QUARTERS)
++				continue;
++			*quarters |= BIT(q);
++			set_bit(slot, offload->zcam_used);
++			l2->zblock = block;
++			l2->zcell = cell;
++			l2->zaddr = zaddr;
++			l2->quarter = q;
++			return 0;
+ 		}
+-		host->users++;
+-		return host;
+ 	}
+ 
+-	host = kzalloc(sizeof(*host), GFP_KERNEL);
+-	if (!host)
+-		return NULL;
+-	/* The hash input is the selector, then the key: MAC LSB first, VID. */
+-	for (i = 0; i < ETH_ALEN; i++)
+-		key[i] = mac[ETH_ALEN - 1 - i];
+-	if (zx279133_zcam_alloc(offload, key, ZX279133_HOST_SELECTOR,
+-				&host->zblock, &host->zcell, &host->zaddr))
++	return -ENOSPC;
++}
++
++static void zx279133_l2_slot_release(struct zx279133_flow_offload *offload,
++				      const struct zx279133_l2_entry *l2)
++{
++	unsigned int slot = zx279133_zcam_slot(l2->zblock, l2->zcell,
++					       l2->zaddr);
++
++	offload->zcam_l2_quarters[slot] &= ~BIT(l2->quarter);
++	if (!offload->zcam_l2_quarters[slot])
++		clear_bit(slot, offload->zcam_used);
++}
++
++static void zx279133_l2_free(struct zx279133_flow_offload *offload,
++			     struct zx279133_l2_entry *l2)
++{
++	rhashtable_remove_fast(&offload->l2_entries, &l2->node,
++			       zx279133_l2_ht_params);
++	list_del(&l2->list);
++	zx279133_l2_slot_release(offload, l2);
++	__clear_bit(l2->age, offload->age_used);
++	kfree(l2);
++}
++
++/*
++ * 按引用对齐硬件：没人要它在硬件里时撤掉，没有引用了就释放。撤不成时那一格照旧占着、记 l2_unsettled，下一次 SDT 9 操作时重试（zx279133_l2_settle_all()），并返回错误交给调用方，免得硬件里留下没人跟踪、指向旧口的项。调用方持 offload->lock。
++ */
++static int zx279133_l2_settle(struct zx279133_flow_offload *offload,
++			      struct zx279133_l2_entry *l2)
++{
++	bool want = l2->fdb || (l2->flows && !l2->bridge_dropped);
++	int ret;
++
++	if (!want && l2->in_hw) {
++		ret = zx279133_l2_write(offload, l2, true);
++		if (ret) {
++			offload->l2_unsettled = true;
++			dev_warn_ratelimited(offload->eth->dev,
++					     "MAC table entry of %pM vid %u not cleared yet (%d); retrying later\n",
++					     l2->key.mac, l2->key.vid, ret);
++			return ret;
++		}
++	}
++	if (!l2->fdb && !l2->flows)
++		zx279133_l2_free(offload, l2);
++	return 0;
++}
++
++static void zx279133_l2_settle_all(struct zx279133_flow_offload *offload)
++{
++	struct zx279133_l2_entry *l2, *next;
++
++	if (!offload->l2_unsettled)
++		return;
++	offload->l2_unsettled = false;
++	list_for_each_entry_safe(l2, next, &offload->l2_list, list)
++		zx279133_l2_settle(offload, l2);
++}
++
++static struct zx279133_l2_entry *
++zx279133_l2_lookup(struct zx279133_flow_offload *offload, const u8 *mac,
++		   u16 vid)
++{
++	struct zx279133_l2_key key = { .vid = vid };
++
++	ether_addr_copy(key.mac, mac);
++	return rhashtable_lookup_fast(&offload->l2_entries, &key,
++				      zx279133_l2_ht_params);
++}
++
++/*
++ * 找到 (mac, vid) 那一项，没有就以 ppu 为口装一项。调用方随后记上自己的引用（fdb 或 flows），失败或不再要时调
++ * zx279133_l2_settle()。调用方持 offload->lock。
++ */
++static struct zx279133_l2_entry *
++zx279133_l2_get(struct zx279133_flow_offload *offload, const u8 *mac, u16 vid,
++		u8 ppu)
++{
++	struct zx279133_l2_entry *l2;
++	int ret;
++
++	l2 = zx279133_l2_lookup(offload, mac, vid);
++	if (l2)
++		return l2;
++
++	l2 = kzalloc(sizeof(*l2), GFP_KERNEL);
++	if (!l2)
++		return ERR_PTR(-ENOMEM);
++	ether_addr_copy(l2->key.mac, mac);
++	l2->key.vid = vid;
++	l2->ppu = ppu;
++	ret = zx279133_fast_age_alloc(offload, &l2->age);
++	if (ret)
+ 		goto err_free;
+-	zx279133_host_entry_build(w, mac, port);
+-	if (zx279133_zcam_write(offload, host->zblock, host->zcell,
+-				host->zaddr, w, ARRAY_SIZE(w)))
+-		goto err_release;
+-	ether_addr_copy(host->mac, mac);
+-	host->port = port;
+-	host->users = 1;
+-	list_add(&host->node, &offload->hosts);
+-	return host;
+-
+-err_release:
+-	clear_bit(zx279133_zcam_slot(host->zblock, host->zcell, host->zaddr),
+-		  offload->zcam_used);
++	ret = zx279133_l2_slot_alloc(offload, l2);
++	if (ret)
++		goto err_age;
++	ret = rhashtable_insert_fast(&offload->l2_entries, &l2->node,
++				     zx279133_l2_ht_params);
++	if (ret)
++		goto err_slot;
++	list_add(&l2->list, &offload->l2_list);
++	ret = zx279133_l2_write(offload, l2, false);
++	if (ret) {
++		zx279133_l2_free(offload, l2);
++		return ERR_PTR(ret);
++	}
++	return l2;
++
++err_slot:
++	zx279133_l2_slot_release(offload, l2);
++err_age:
++	__clear_bit(l2->age, offload->age_used);
+ err_free:
+-	kfree(host);
+-	return NULL;
++	kfree(l2);
++	return ERR_PTR(ret);
++}
++
++/*
++ * 让硬件里那一格是口 ppu 的这一项（口变了原地改写，原厂是写到同行下一格、换老化号再清旧格，终态相同）；写不进去时
++ * 口留原值
++ */
++static int zx279133_l2_place(struct zx279133_flow_offload *offload,
++			     struct zx279133_l2_entry *l2, u8 ppu)
++{
++	u8 old = l2->ppu;
++	int ret;
++
++	if (old == ppu && l2->in_hw)
++		return 0;
++	l2->ppu = ppu;
++	ret = zx279133_l2_write(offload, l2, false);
++	if (ret)
++		l2->ppu = old;
++	return ret;
+ }
+ 
+-static void zx279133_host_free(struct zx279133_flow_offload *offload,
+-			       struct zx279133_flow_host *host,
+-			       bool clear_hardware)
++/*
++ * 流的出口是 LAN 口（gemport 是它的传输 VID）时给目的主机一项 VID 0 的表项。网桥 FDB 同步已装的项口以网桥为准，
++ * 只为流装的项跟着流的出口走。
++ */
++static struct zx279133_l2_entry *
++zx279133_host_get(struct zx279133_flow_offload *offload, const u8 *mac,
++		  u16 gemport)
+ {
+-	u32 w[4] = {};
++	u8 ppu = gemport - ZX279133_LAN_TRANSPORT_VID_MIN +
++		 ZX279133_9132_UNI_PPU_FIRST;
++	struct zx279133_l2_entry *l2;
+ 
+-	if (clear_hardware &&
+-	    zx279133_zcam_write(offload, host->zblock, host->zcell,
+-				host->zaddr, w, ARRAY_SIZE(w)))
+-		dev_warn(offload->eth->dev, "failed to clear host %pM\n",
+-			 host->mac);
+-	clear_bit(zx279133_zcam_slot(host->zblock, host->zcell, host->zaddr),
+-		  offload->zcam_used);
+-	list_del(&host->node);
+-	kfree(host);
++	zx279133_l2_settle_all(offload);
++	l2 = zx279133_l2_get(offload, mac, 0, ppu);
++	if (IS_ERR(l2))
++		return NULL;
++	if (!l2->fdb && !l2->bridge_dropped &&
++	    zx279133_l2_place(offload, l2, ppu)) {
++		zx279133_l2_settle(offload, l2);
++		return NULL;
++	}
++	l2->flows++;
++	return l2;
+ }
+ 
+ static void zx279133_host_put(struct zx279133_flow_offload *offload,
+-			      struct zx279133_flow_host *host)
++			      struct zx279133_l2_entry *l2)
++{
++	if (l2 && !--l2->flows)
++		zx279133_l2_settle(offload, l2);
++}
++
++/*
++ * 网桥 FDB 同步（交换驱动经 LAN 服务调用）：(mac, vid) 在 PPU 口 ppu 上。已有的项原地改口。
++ */
++int zx279133_l2_fdb_add(struct zx279133_eth *eth, u32 ppu, const u8 *mac,
++			u16 vid)
++{
++	struct zx279133_flow_offload *offload = eth->flow_offload;
++	struct zx279133_l2_entry *l2;
++	int ret;
++
++	if (!offload)
++		return -ENODEV;
++	if (ppu < ZX279133_9132_UNI_PPU_FIRST || ppu > ZX279133_9132_OUTERPHY_PPU ||
++	    vid >= VLAN_N_VID)
++		return -EINVAL;
++
++	mutex_lock(&offload->lock);
++	zx279133_l2_settle_all(offload);
++	l2 = zx279133_l2_get(offload, mac, vid, ppu);
++	if (IS_ERR(l2)) {
++		ret = PTR_ERR(l2);
++		goto out_unlock;
++	}
++	ret = zx279133_l2_place(offload, l2, ppu);
++	if (!ret) {
++		l2->fdb = true;
++		l2->bridge_dropped = false;
++	}
++	zx279133_l2_settle(offload, l2);
++out_unlock:
++	mutex_unlock(&offload->lock);
++	return ret;
++}
++
++/*
++ * 网桥 FDB 同步撤掉 (mac, vid)。硬件里那一格清不掉时返回错误（不是 -ENOENT），交换驱动据此留着记录、过后再撤；再撤时这里先重试上次没清掉的，清掉了才答 -ENOENT（已经没有了）。
++ */
++int zx279133_l2_fdb_del(struct zx279133_eth *eth, const u8 *mac, u16 vid)
++{
++	struct zx279133_flow_offload *offload = eth->flow_offload;
++	struct zx279133_l2_entry *l2;
++	bool was_fdb;
++	int ret;
++
++	if (!offload)
++		return -ENODEV;
++
++	mutex_lock(&offload->lock);
++	zx279133_l2_settle_all(offload);
++	l2 = zx279133_l2_lookup(offload, mac, vid);
++	if (!l2) {
++		ret = -ENOENT;
++		goto out_unlock;
++	}
++	was_fdb = l2->fdb;
++	if (was_fdb) {
++		l2->fdb = false;
++		l2->bridge_dropped = l2->flows != 0;
++	}
++	ret = zx279133_l2_settle(offload, l2);
++	if (!ret && !was_fdb)
++		ret = -ENOENT;
++out_unlock:
++	mutex_unlock(&offload->lock);
++	return ret;
++}
++
++/* 自上次读以来 NP 有没有查中过这一项，读后清零（源 MAC 查中会置，实测见 zte-f7615mv3 的 captures/20261209-wired-lan1/；目的 MAC 查中置不置未单独核） */
++int zx279133_l2_fdb_hit(struct zx279133_eth *eth, const u8 *mac, u16 vid,
++			bool *hit)
+ {
+-	if (host && !--host->users)
+-		zx279133_host_free(offload, host, true);
++	struct zx279133_flow_offload *offload = eth->flow_offload;
++	struct zx279133_l2_entry *l2;
++	int ret;
++
++	if (!offload)
++		return -ENODEV;
++
++	mutex_lock(&offload->lock);
++	zx279133_l2_settle_all(offload);
++	l2 = zx279133_l2_lookup(offload, mac, vid);
++	if (l2 && l2->fdb)
++		ret = zx279133_fast_age_read_clear(eth, l2->age, hit);
++	else
++		ret = -ENOENT;
++	mutex_unlock(&offload->lock);
++	return ret;
+ }
+ 
+ static void zx279133_ddr_write(struct zx279133_flow_offload *offload,
+@@ -525,7 +807,7 @@ static int zx279133_flow_table_write(struct zx279133_flow_offload *offload,
+ 	}
+ 
+ 	return zx279133_zcam_write(offload, entry->zblock, entry->zcell,
+-				    entry->zaddr, table, words);
++				    entry->zaddr, 0, table, words);
+ }
+ 
+ static void zx279133_put_ipv4(u8 *dst, __be32 addr)
+@@ -1236,7 +1518,7 @@ zx279133_flow_entry_hw_clear(struct zx279133_flow_offload *offload,
+ 		ret = 0;
+ 	} else {
+ 		ret = zx279133_zcam_write(offload, entry->zblock, entry->zcell,
+-					  entry->zaddr, table,
++					  entry->zaddr, 0, table,
+ 					  entry->full ? ARRAY_SIZE(table) :
+ 							 ARRAY_SIZE(ikey) * 2);
+ 	}
+@@ -1410,9 +1692,10 @@ static void
+ zx279133_flow_entries_clear(struct zx279133_flow_offload *offload,
+ 			    bool clear_hardware)
+ {
+-	struct zx279133_flow_host *host, *next;
++	struct zx279133_l2_entry *l2, *next;
+ 	struct zx279133_flow_entry *entry;
+ 	unsigned long index;
++	unsigned int slot;
+ 
+ 	mutex_lock(&offload->lock);
+ 	xa_for_each(&offload->flows, index, entry) {
+@@ -1431,14 +1714,28 @@ zx279133_flow_entries_clear(struct zx279133_flow_offload *offload,
+ 		zx279133_flow_entry_unindex(offload, entry);
+ 		kfree(entry);
+ 	}
+-	list_for_each_entry_safe(host, next, &offload->hosts, node)
+-		zx279133_host_free(offload, host, clear_hardware);
++	/*
++	 * 只为流装的 SDT 9 项随流撤掉；网桥 FDB 同步的项与流无关，清流时（clear_hardware）连硬件里的一起留着，
++	 * 交换驱动那边的记录仍然成立，只在解绑时（!clear_hardware）一并释放。
++	 */
++	list_for_each_entry_safe(l2, next, &offload->l2_list, list) {
++		l2->flows = 0;
++		if (!clear_hardware)
++			zx279133_l2_free(offload, l2);
++		else
++			zx279133_l2_settle(offload, l2);
++	}
+ 	xa_destroy(&offload->flows);
+ 	xa_init(&offload->flows);
+ 	bitmap_zero(offload->zcam_used, ZX279133_ZCAM_SLOTS);
++	for (slot = 0; slot < ZX279133_ZCAM_SLOTS; slot++)
++		if (offload->zcam_l2_quarters[slot])
++			__set_bit(slot, offload->zcam_used);
+ 	bitmap_zero(offload->ddr_used, ZX279133_DDR_BUCKETS);
+ 	bitmap_zero(offload->ikey_used, ZX279133_FAST_IKEY_DEPTH);
+ 	bitmap_zero(offload->age_used, ZX279133_FAST_AGE_DEPTH);
++	list_for_each_entry(l2, &offload->l2_list, list)
++		__set_bit(l2->age, offload->age_used);
+ 	bitmap_zero(offload->stat_used, ZX279133_FAST_STAT_DEPTH);
+ 	offload->fast_full_zcam_used = 0;
+ 	offload->ddr_entries = 0;
+@@ -1498,8 +1795,9 @@ static int zx279133_flow_setup_block(struct zx279133_flow_offload *offload,
+ 		return 0;
+ 	case FLOW_BLOCK_UNBIND:
+ 		block_cb = flow_block_cb_lookup(f->block, cb, ndev);
++		/* 绑定时拒绝了（hw_flow_offload 关着）：tc 当时给共享块的 nooffloaddevcnt 加了一，只有这里答 -EOPNOTSUPP 才减回去（net/sched/cls_api.c 的 tcf_block_offload_unbind()） */
+ 		if (!block_cb)
+-			return -ENOENT;
++			return -EOPNOTSUPP;
+ 		if (!flow_block_cb_decref(block_cb)) {
+ 			flow_block_cb_remove(block_cb, f);
+ 			list_del(&block_cb->driver_list);
+@@ -1513,12 +1811,31 @@ static int zx279133_flow_setup_block(struct zx279133_flow_offload *offload,
+ 	}
+ }
+ 
++/*
++ * 硬件流卸载缺省关：本机原厂的 SDT 14 是多表哈希（np.ko 的 fast_table_write() 走 se_hash_multi_table_set()，
++ * 对它调 se_hash_table_set() 报 “multi_hash is enable”），这里的 FULL/MULTI 写法出自 SK-D840N 的单表格式，
++ * 流大概率一条也命中不了，conntrack 却显示已卸载，还占 SDT 9 与 zcam。对齐之前（zte-f7615mv3 的 docs/TASKS.md
++ * 「NP 一段未与本机原厂核对的项」⑥）只供试验时打开。
++ */
++static bool zx279133_hw_flow_offload;
++module_param_named(hw_flow_offload, zx279133_hw_flow_offload, bool, 0644);
++MODULE_PARM_DESC(hw_flow_offload,
++		 "1: accept nftables flowtable / tc flower hardware offload (experimental: the SDT 14 layout is not yet the ZX279133 vendor's); 0: refuse it (default)");
++
+ int zx279133_flow_offload_setup_tc(struct zx279133_eth *eth,
+ 				   struct net_device *ndev,
+ 				    enum tc_setup_type type, void *type_data)
+ {
++	struct flow_block_offload *f = type_data;
++
+ 	if (type != TC_SETUP_BLOCK && type != TC_SETUP_FT)
+ 		return -EOPNOTSUPP;
++	if (!READ_ONCE(zx279133_hw_flow_offload) &&
++	    f->command == FLOW_BLOCK_BIND) {
++		dev_info_once(eth->dev,
++			      "hardware flow offload refused: the SDT 14 flow table is not aligned with the vendor's yet (module parameter hw_flow_offload)\n");
++		return -EOPNOTSUPP;
++	}
+ 	return zx279133_flow_setup_block(eth->flow_offload, ndev, type_data);
+ }
+ 
+@@ -1621,6 +1938,7 @@ static void zx279133_flow_offload_cleanup(void *data)
+ 	struct zx279133_flow_offload *offload = data;
+ 
+ 	zx279133_flow_entries_clear(offload, false);
++	rhashtable_destroy(&offload->l2_entries);
+ 	rhashtable_destroy(&offload->reply_flows);
+ 	rhashtable_destroy(&offload->key_flows);
+ 	offload->eth->flow_offload = NULL;
+@@ -1632,7 +1950,7 @@ static int zx279133_flows_show(struct seq_file *s, void *unused)
+ {
+ 	struct zx279133_flow_offload *offload = s->private;
+ 	struct zx279133_flow_entry *entry;
+-	struct zx279133_flow_host *host;
++	struct zx279133_l2_entry *l2;
+ 	unsigned long index;
+ 	u64 packets, bytes;
+ 
+@@ -1659,10 +1977,11 @@ static int zx279133_flows_show(struct seq_file *s, void *unused)
+ 				   entry->stat, packets, bytes);
+ 		seq_putc(s, '\n');
+ 	}
+-	list_for_each_entry(host, &offload->hosts, node)
+-		seq_printf(s, "host %pM port %u zcam %u/%u/%u flows %u\n",
+-			   host->mac, host->port, host->zblock, host->zcell,
+-			   host->zaddr, host->users);
++	list_for_each_entry(l2, &offload->l2_list, list)
++		seq_printf(s, "mac %pM vid %u ppu %u zcam %u/%u/%u/%u age %u fdb %d flows %u hw %d dropped %d\n",
++			   l2->key.mac, l2->key.vid, l2->ppu, l2->zblock,
++			   l2->zcell, l2->zaddr, l2->quarter, l2->age, l2->fdb,
++			   l2->flows, l2->in_hw, l2->bridge_dropped);
+ 	mutex_unlock(&offload->lock);
+ 
+ 	return 0;
+@@ -1715,8 +2034,14 @@ int zx279133_flow_offload_init(struct zx279133_eth *eth)
+ 		rhashtable_destroy(&offload->key_flows);
+ 		return ret;
+ 	}
++	ret = rhashtable_init(&offload->l2_entries, &zx279133_l2_ht_params);
++	if (ret) {
++		rhashtable_destroy(&offload->reply_flows);
++		rhashtable_destroy(&offload->key_flows);
++		return ret;
++	}
+ 	INIT_LIST_HEAD(&offload->block_cb_list);
+-	INIT_LIST_HEAD(&offload->hosts);
++	INIT_LIST_HEAD(&offload->l2_list);
+ 	eth->flow_offload = offload;
+ 
+ 	ret = devm_add_action_or_reset(eth->dev,
+diff --git a/drivers/net/ethernet/zte/zx279133-switch.c b/drivers/net/ethernet/zte/zx279133-switch.c
+index df7505e..014db8f 100644
+--- a/drivers/net/ethernet/zte/zx279133-switch.c
++++ b/drivers/net/ethernet/zte/zx279133-switch.c
+@@ -28,6 +28,7 @@
+ #include <linux/etherdevice.h>
+ #include <linux/ethtool.h>
+ #include <linux/if_bridge.h>
++#include <linux/if_vlan.h>
+ #include <linux/iopoll.h>
+ #include <linux/mdio.h>
+ #include <linux/mii.h>
+@@ -229,6 +230,26 @@ struct zx279133_switch {
+ 	bool vlan_filtering[ZX279133_SWITCH_DSA_NUM_PORTS];
+ 	u32 fwd_mask[ZX279133_SWITCH_DSA_NUM_PORTS];
+ 	bool fwd_valid[ZX279133_SWITCH_DSA_NUM_PORTS];
++
++	/*
++	 * 网桥 FDB 同步进 NP 的 MAC 表（zx279133_switch_fdb_*()）：每个 MAC 一条记录（fdb_lock 下），网桥的 FDB 通知经 fdb_nb 进有序队列 fdb_wq；按命中位老化的 fdb_age_work 只在有要老化、要重试或要重新核对的记录时排，每半个老化时间一次；fdb_resync_work 在通知丢了或别的网桥学到地址时核对一遍。
++	 */
++	struct mutex fdb_lock;
++	struct list_head fdb_list;
++	struct workqueue_struct *fdb_wq;
++	struct notifier_block fdb_nb;
++	bool fdb_nb_registered;
++	struct notifier_block upper_nb;
++	bool upper_nb_registered;
++	/* 解绑中：不再加记录、不再排老化 */
++	bool fdb_stopping;
++	struct delayed_work fdb_age_work;
++	struct work_struct fdb_resync_work;
++	unsigned int ageing_time_ms;
++	/* 在 NP 里转发着、可以装地址的口（bit 是 DSA 口号），zx279133_switch_fdb_follow_ports() 在 fdb_lock 下更新 */
++	unsigned long fdb_ports;
++	/* 这一次重算新进入转发的口，改完隔离表之后对它们清一次网桥的动态项 */
++	unsigned long fdb_ports_added;
+ };
+ 
+ static u32 zx279133_switch_nppt_read(struct zx279133_switch *priv, u32 offset)
+@@ -1529,10 +1550,7 @@ module_param_named(wan_type, zx279133_9132_wan_type, bool, 0644);
+  * 泛洪全关，同原厂；标签驱动不置 offload_fwd_mark）。不在网桥里、不在转发态的口，以及按 VLAN 过滤的网桥，口的帧全部
+  * 上 CPU（NP 的 VLAN 表不按网桥的 VLAN 写，硬件转发会越过网桥的 VLAN 隔离）。
+  *
+- * 查表要命中，SE 哈希表 SDT 9 里得有目的地址（原厂经网桥的 FDB 通知链写）。真机 2026-12-08 只置这几位时两个方向的
+- * 已知单播仍全部上 CPU，据此推断 NP 不自己学（SDT 9 与 SE 的学习计数 PPS +0x401d4/+0x401d8 未读；也可能是入口程序
+- * 先按源 MAC 查表、没命中就直接上 CPU）。这一步还没有同步，缺省关：开着只有风险——流卸载给出口主机写的 SDT 9 项
+- * 口号编码与原厂不同，查中了会转错口（评审 P1）。
++ * 查表要命中，SE 哈希表 SDT 9 里得有目的地址，靠网桥的 FDB 同步（下面的 zx279133_switch_fdb_*()，原厂经网桥的 FDB 通知链写）。真机 2026-12-08 只置这几位时两个方向的已知单播仍全部上 CPU，据此推断 NP 不自己学（SE 的学习计数 PPS +0x401d4/+0x401d8 在 2026-12-09 的上机里全程读 0；也可能是入口程序先按源 MAC 查表、没命中就直接上 CPU，两种解释下源、目的两端的地址都要在表里）。真机 2026-12-09 查出过源 MAC 装进表的主机从千兆口发往设备本机的 IP 帧被 NP 吞掉、不上 CPU，根因是千兆口没写协议动作表，补丁 477 补写（zx279133-np.c 的 zx279133_lan_pro_ports），写表前后的 A/B 已在真机核对；起作用的是流表查不中的原因 84（captures/20261209-wired-lan1/ 的根因核对：单改口 2 的表项，只补原因 84 LOOKUP_MISS 就恢复，只补 81 L3_LOCAL 无效）。缺省关：单线已过（只接 iTV 口一根线，主机与同一根线上命名空间里的 macvlan 作两台主机，zte-f7615mv3 的 captures/20261209-wired-lan2/：hw_fwd=1 时千兆口到本机的 ping、ssh 照常，8021q 上层口、老化过，离开网桥与 down 的软件状态与清项过、硬件侧未核），两个物理 LAN 口之间的转发待测，测过之前不开。（更正：先前写缺表这一根因“推断、待上机核对”。）
+  *
+  * hw_fwd 可在运行时改，写下去立即对全部口重算：
+  *
+@@ -1542,12 +1560,630 @@ static bool zx279133_switch_hw_fwd;
+ /* 参数回调要找到交换实例：本机只有一个，注册 DSA 之后填、解绑时清，都在 rtnl 下 */
+ static struct zx279133_switch *zx279133_switch_instance;
+ 
++/*
++ * 口上挂了 8021q 上层口（lanX.10）时不交给 NP：NP 查表的键带不带 VID 未定，不带的话 lanX.10 的帧会被 NP 按目的 MAC
++ * 转进网桥的别的口。看邻接表而不是 vlan_uses_dev()：建上层口时 NETDEV_CHANGEUPPER 早于 nr_vlan_devs 加一。调用方持 rtnl。
++ */
++static bool zx279133_switch_port_has_vlan_upper(struct zx279133_switch *priv,
++						int port)
++{
++	struct net_device *user = dsa_to_port(priv->ds, port)->user;
++	struct net_device *upper;
++	struct list_head *iter;
++
++	if (!user)
++		return false;
++	netdev_for_each_upper_dev_rcu(user, upper, iter)
++		if (is_vlan_dev(upper))
++			return true;
++	return false;
++}
++
+ static bool zx279133_switch_fwd_port_active(struct zx279133_switch *priv,
+ 					    int port)
+ {
+ 	return priv->br_num[port] &&
+ 	       priv->stp_state[port] == BR_STATE_FORWARDING &&
+-	       !priv->vlan_filtering[port];
++	       !priv->vlan_filtering[port] &&
++	       !zx279133_switch_port_has_vlan_upper(priv, port);
++}
++
++/*
++ * 网桥 FDB 同步。目的 MAC 查表要命中，得把网桥学到的地址写进 NP 的 MAC 表（SDT 9；NP 自己学不学据转发结果推断为否），同原厂 switch.ko 的 br_add/del/flap/age_fdb_mac()（原厂内核的网桥在地址加、删、换口、到期时调它们）。网桥对 DSA 口上动态学到的地址不调 port_fdb_add（net/dsa/user.c 的 dsa_user_fdb_event() 当它是硬件自己学的），所以这里另挂 switchdev 通知接网桥的 FDB_ADD/DEL_TO_DEVICE，经有序队列在 rtnl 下处理。处理时以网桥此刻的表为准、不照通知的内容做：两个 CPU 同时从不同口收到同一台主机的帧时，网桥的删、加通知可以乱序、重复（OpenWrt 的 pending 补丁 643 的说明）。
++ *
++ *   - 只同步 VID 0（网桥不按 VLAN 过滤）、在 NP 里转发着的口（zx279133_switch_fwd_port_active()）上的地址，写进硬件后以 SWITCHDEV_FDB_ADD_TO_BRIDGE 交还网桥、标成外部学习且已卸载：已知单播不再经过网桥，网桥的老化看不到它的流量，改由这里按硬件命中位老化（连续两次扫到没命中就删，扫的间隔是网桥老化时间的一半）。
++ *   - 地址换到别的口（含 Wi-Fi 这类不在本交换上的口）时，只要网桥看到这台主机在新口上的帧（帧上了 CPU），网桥就先通知旧口删、再通知新口加，旧项随删通知撤掉，之后发往它的帧目的 MAC 查不中、上 CPU 由网桥转。用户用 bridge fdb replace 把我们交还的项改到外来口或改成 local 项时，网桥只改项的口与标记、不给旧口发删通知（net/bridge/br_fdb.c 的 fdb_add_entry()），所以外来口上的加通知（不论是不是用户加的）与以网桥为设备的加通知（local 项）都排一次核对，撤掉网桥已不记在原口上的记录（同一个口上改成 permanent 或 static 的，口没变，核对认不出这一项已归用户，硬件项留到老化，老化时发的删通知会删掉用户的项：已知边界，zte-f7615mv3 的 docs/TASKS.md「LAN 口之间的转发由谁做」）；网桥里那一项从此归用户，外部学习标记 fdb_add_entry() 不清，改成 dynamic 的那一项网桥不再老化（br_fdb_cleanup() 跳过外部学习项），要等主机换口时网桥清掉这一标记，这是内核的行为。发往设备本机 MAC 的 IP 帧另走三层：查流表不中时按入口口协议动作表的原因 84 上 CPU，千兆口的这张表由 477 补写；没写时源 MAC 已在表里的主机发往本机的 IP 帧实测被吞，补写后单线上机不再吞（zte-f7615mv3 的 captures/20261209-wired-lan2/；更正：先前写“推断的根因，待上机核对”）。主机藏在非网管交换机或另一台 AP 后面在两个 LAN 口之间换口时，它发出的帧若被 NP 按目的 MAC 直接转走、不上 CPU，网桥看不到换口，旧项又因一直被查中而不老化：NP 对源 MAC 命中而口不符的帧上不上 CPU 未核，上机要测这种换口的恢复时间。
++ *   - 删通知因分配失败丢掉时，硬件项还指向旧口，别的口发往这台主机的帧被 NP 转去旧口，对端一直在发时命中位一直置着、老化撤不掉：这时排一次核对（zx279133_switch_fdb_resync_fn()），撤掉网桥已不记在原口上的记录。漏掉加通知只让这台主机留在 CPU 路径上，直到它在网桥里重学。
++ *   - 口不再转发（离开网桥、STP 不在转发态、网桥按 VLAN 过滤、挂了 8021q 上层口、hw_fwd 关）时先撤它的项再改隔离表，动态的交还网桥删掉（SWITCHDEV_FDB_DEL_TO_BRIDGE），用户加的静态项（port_fdb_add）留着记录、口恢复转发后再装；新进入转发的口清一次网桥的动态项（FDB_FLUSH_TO_BRIDGE），此前学到的地址随主机的下一帧重学、装进硬件。
++ *   - 硬件撤不成（拿不到 control 区段、zcam 写超时）的项标 stale，记录留着，老化扫描与下一次重算时重试：转发着的口上的静态项重装（覆盖指向不可信的旧项），其余的撤。
++ *
++ * 两个网桥里的同一个 MAC：键里只有 MAC 与 VID 0，硬件里一个 MAC 只能有一项、指向一个口，而一个网桥的口查中另一个网桥的口上的地址时隔离表不许转（帧是丢还是上 CPU 未实测），所以本交换的口所在的网桥里有两个都记着的 MAC 不进硬件，两边都由 CPU 转。装之前核对别的网桥，有就不装，已装的撤掉并让原网桥删我们交还的外部学习项；别的网桥在外来口上学到地址时也排一次核对。冲突的 MAC 留一条不进硬件的记录（conflict），网桥删地址时与老化扫描时重新核对，只剩一个网桥记着它、且在本交换转发着的口上时才装回：主机从一个网桥的口搬到另一个网桥的口时，原网桥里我们交还的那一项被删掉后不会再来，下一次核对就装回；真在两个网桥里的，原网桥随主机的下一帧重学，冲突一直成立，不会来回翻。按 VLAN 过滤的网桥的项带 VID，这里只核 VID 0；用户加的静态项优先，不做这一核对。
++ */
++struct zx279133_switch_fdb {
++	struct list_head node;
++	u8 mac[ETH_ALEN];
++	/* 硬件项指向的口；静态记录是用户给的口 */
++	int port;
++	/* 用户加的静态地址：记录留到 port_fdb_del，口不转发时只撤硬件项 */
++	bool is_static;
++	/* 硬件里有这个 MAC 的项。动态记录装着且不 stale 时，网桥里有我们交还的外部学习项 */
++	bool installed;
++	/* 硬件项该撤而没撤成，它指向的口不可信：老化扫描与重算时重试撤，或被重装覆盖 */
++	bool stale;
++	/* 两个网桥里都有这个 MAC：不进硬件，记录留着等重新核对 */
++	bool conflict;
++	/* 老化扫描连续没命中的次数 */
++	u8 idle_scans;
++};
++
++enum zx279133_switch_fdb_op {
++	/* 网桥在 port 上学到 mac（FDB_ADD_TO_DEVICE） */
++	ZX279133_SWITCH_FDB_LEARNED,
++	/* 网桥删了 port 上的 mac（FDB_DEL_TO_DEVICE） */
++	ZX279133_SWITCH_FDB_FORGOTTEN,
++	/* 用户在 to_port 上加的静态项接管了 port 上已交还网桥的动态记录（port_fdb_add） */
++	ZX279133_SWITCH_FDB_RELEASE,
++};
++
++struct zx279133_switch_fdb_work {
++	struct work_struct work;
++	struct zx279133_switch *priv;
++	enum zx279133_switch_fdb_op op;
++	int port;
++	int to_port;
++	u8 mac[ETH_ALEN];
++};
++
++#define ZX279133_SWITCH_FDB_IDLE_SCANS	2
++
++static struct zx279133_switch_fdb *
++zx279133_switch_fdb_find(struct zx279133_switch *priv, const u8 *mac)
++{
++	struct zx279133_switch_fdb *rec;
++
++	list_for_each_entry(rec, &priv->fdb_list, node)
++		if (ether_addr_equal(rec->mac, mac))
++			return rec;
++	return NULL;
++}
++
++static unsigned long zx279133_switch_fdb_age_period(struct zx279133_switch *priv)
++{
++	return msecs_to_jiffies(max(READ_ONCE(priv->ageing_time_ms) / 2, 1000U));
++}
++
++/* 有要老化、要重试或要重新核对的记录时排老化扫描（已排着的不动）。调用方持 fdb_lock。 */
++static void zx279133_switch_fdb_age_arm(struct zx279133_switch *priv)
++{
++	if (!priv->fdb_stopping)
++		queue_delayed_work(priv->fdb_wq, &priv->fdb_age_work,
++				   zx279133_switch_fdb_age_period(priv));
++}
++
++/* 从硬件撤掉；撤不成时标 stale、排老化扫描重试，返回错误。调用方持 fdb_lock。 */
++static int zx279133_switch_fdb_withdraw(struct zx279133_switch *priv,
++					struct zx279133_switch_fdb *rec)
++{
++	int ret = -ENODEV;
++
++	if (!rec->installed)
++		return 0;
++	if (zx279133_lan_service_control_begin(priv->service)) {
++		ret = zx279133_lan_service_fdb_del(priv->service, rec->mac, 0);
++		zx279133_lan_service_control_end(priv->service);
++	}
++	/* 硬件里本来就没有（父设备那一层已经撤过）也算撤成 */
++	if (ret == -ENOENT)
++		ret = 0;
++	if (ret) {
++		dev_warn_ratelimited(priv->dev,
++				     "port %d: %pM not taken out of the NP MAC table yet (%d); retrying later\n",
++				     rec->port, rec->mac, ret);
++		rec->stale = true;
++		zx279133_switch_fdb_age_arm(priv);
++		return ret;
++	}
++	rec->installed = false;
++	rec->stale = false;
++	return 0;
++}
++
++/* 动态记录不在硬件里、也不是冲突记录了就释放；静态记录留到 port_fdb_del。调用方持 fdb_lock。 */
++static void zx279133_switch_fdb_put(struct zx279133_switch_fdb *rec)
++{
++	if (rec->is_static || rec->installed || rec->conflict)
++		return;
++	list_del(&rec->node);
++	kfree(rec);
++}
++
++/*
++ * 让硬件项指向 port。写不进去时连原有的项一起撤掉：它还指向别的口（SE 层改口失败时硬件保持旧口），记录的口与硬件不能对不上。调用方持 fdb_lock。
++ */
++static int zx279133_switch_fdb_install(struct zx279133_switch *priv,
++				       struct zx279133_switch_fdb *rec, int port)
++{
++	int ret = -ENODEV;
++
++	if (zx279133_lan_service_control_begin(priv->service)) {
++		ret = zx279133_lan_service_fdb_add(priv->service,
++						   ZX279133_SWITCH_DSA_PPU(port),
++						   rec->mac, 0);
++		zx279133_lan_service_control_end(priv->service);
++	}
++	rec->port = port;
++	if (ret) {
++		dev_warn_ratelimited(priv->dev,
++				     "port %d: %pM not written to the NP MAC table (%d); its frames go through the CPU\n",
++				     port, rec->mac, ret);
++		zx279133_switch_fdb_withdraw(priv, rec);
++		return ret;
++	}
++	rec->installed = true;
++	rec->stale = false;
++	rec->idle_scans = 0;
++	if (!rec->is_static)
++		zx279133_switch_fdb_age_arm(priv);
++	return 0;
++}
++
++/* 告诉网桥这个地址在 port 上由硬件管着（ADD_TO_BRIDGE），或已经撤了（DEL_TO_BRIDGE）。调用方持 rtnl。 */
++static void zx279133_switch_fdb_tell_bridge(struct zx279133_switch *priv,
++					    int port, const u8 *mac,
++					    unsigned long event)
++{
++	struct switchdev_notifier_fdb_info info = {
++		.addr = mac,
++		.vid = 0,
++		.offloaded = event == SWITCHDEV_FDB_ADD_TO_BRIDGE,
++	};
++
++	ASSERT_RTNL();
++	call_switchdev_notifiers(event, dsa_to_port(priv->ds, port)->user,
++				 &info.info, NULL);
++}
++
++/* 网桥是否把 mac（VID 0）记在 port 上。调用方持 rtnl。 */
++static bool zx279133_switch_fdb_bridge_has(struct zx279133_switch *priv,
++					   int port, const u8 *mac)
++{
++	struct dsa_port *dp = dsa_to_port(priv->ds, port);
++	struct net_device *br = dsa_port_bridge_dev_get(dp);
++
++	return br && br_fdb_find_port(br, mac, 0) == dp->user;
++}
++
++/*
++ * 撤掉一条动态记录；tell_bridge 时连网桥里我们交还的外部学习项一起删（要持 rtnl）：只在网桥仍把它记在记录的口上时删，用户刚用 bridge fdb replace 把它改到别处、核对还没跑时不删（网桥的 br_fdb_external_learn_del() 不核口，fdb_add_entry() 也不清外部学习标记，删了就是删用户的项）。硬件撤不成时记录标 stale 留着，撤成后释放。调用方持 fdb_lock。
++ */
++static void zx279133_switch_fdb_remove(struct zx279133_switch *priv,
++				       struct zx279133_switch_fdb *rec,
++				       bool tell_bridge)
++{
++	if (tell_bridge && rec->installed && !rec->stale &&
++	    zx279133_switch_fdb_bridge_has(priv, rec->port, rec->mac))
++		zx279133_switch_fdb_tell_bridge(priv, rec->port, rec->mac,
++						SWITCHDEV_FDB_DEL_TO_BRIDGE);
++	rec->conflict = false;
++	zx279133_switch_fdb_withdraw(priv, rec);
++	zx279133_switch_fdb_put(rec);
++}
++
++/* 本交换的用户口所在的、br 以外的网桥里有没有 mac（VID 0）。调用方持 rtnl。 */
++static bool zx279133_switch_fdb_in_other_bridge(struct zx279133_switch *priv,
++						const struct net_device *br,
++						const u8 *mac)
++{
++	struct net_device *other;
++	struct dsa_port *dp;
++
++	dsa_switch_for_each_user_port(dp, priv->ds) {
++		other = dsa_port_bridge_dev_get(dp);
++		if (other && other != br && br_fdb_find_port(other, mac, 0))
++			return true;
++	}
++	return false;
++}
++
++/* 动态记录转成冲突记录：撤出硬件，让原网桥删掉我们交还的外部学习项（仍记在原口上时，同 zx279133_switch_fdb_remove()），等重新核对。调用方持 rtnl 与 fdb_lock。 */
++static void zx279133_switch_fdb_hold_conflict(struct zx279133_switch *priv,
++					      struct zx279133_switch_fdb *rec)
++{
++	if (!rec->conflict)
++		dev_info_ratelimited(priv->dev,
++				     "%pM is in two bridges; the CPU forwards it\n",
++				     rec->mac);
++	if (rec->installed && !rec->stale &&
++	    zx279133_switch_fdb_bridge_has(priv, rec->port, rec->mac))
++		zx279133_switch_fdb_tell_bridge(priv, rec->port, rec->mac,
++						SWITCHDEV_FDB_DEL_TO_BRIDGE);
++	zx279133_switch_fdb_withdraw(priv, rec);
++	rec->conflict = true;
++	rec->idle_scans = 0;
++	zx279133_switch_fdb_age_arm(priv);
++}
++
++/*
++ * 冲突记录重新核对：本交换的口所在的网桥里还有两个记着这个 MAC 就留着；只剩一个、且记在本交换转发着的口上时装进硬件并交还网桥（这一项是网桥学到时通知过我们的动态项）；否则释放。调用方持 rtnl 与 fdb_lock。
++ */
++static void zx279133_switch_fdb_recheck(struct zx279133_switch *priv,
++					struct zx279133_switch_fdb *rec)
++{
++	struct net_device *br, *found = NULL, *dev;
++	struct dsa_port *dp;
++	int port = -1;
++
++	dsa_switch_for_each_user_port(dp, priv->ds) {
++		br = dsa_port_bridge_dev_get(dp);
++		if (!br)
++			continue;
++		dev = br_fdb_find_port(br, rec->mac, 0);
++		if (!dev)
++			continue;
++		if (found && found != br)
++			return;
++		found = br;
++		if (dev == dp->user)
++			port = dp->index;
++	}
++	rec->conflict = false;
++	if (port >= 0 && (priv->fdb_ports & BIT(port)) &&
++	    !zx279133_switch_fdb_install(priv, rec, port)) {
++		zx279133_switch_fdb_tell_bridge(priv, port, rec->mac,
++						SWITCHDEV_FDB_ADD_TO_BRIDGE);
++		return;
++	}
++	zx279133_switch_fdb_put(rec);
++}
++
++/*
++ * 网桥在 port 上学到 mac。网桥此刻已不把它记在这个口上时，这是乱序或重复来的旧通知：记录正与网桥一致（装着、网桥也记在记录的口上）就不动，不一致的记录已经过期，撤掉（网桥里那一项已不是我们交还的外部学习项，不用通知）。别的网桥里也有时转成冲突记录。调用方持 rtnl。
++ */
++static void zx279133_switch_fdb_learned(struct zx279133_switch *priv, int port,
++					const u8 *mac)
++{
++	struct dsa_port *dp = dsa_to_port(priv->ds, port);
++	struct net_device *br = dsa_port_bridge_dev_get(dp);
++	struct zx279133_switch_fdb *rec;
++
++	mutex_lock(&priv->fdb_lock);
++	rec = zx279133_switch_fdb_find(priv, mac);
++	if (rec && rec->is_static)
++		goto out_unlock;
++	if (!zx279133_switch_fdb_bridge_has(priv, port, mac)) {
++		if (rec && !rec->conflict &&
++		    !(rec->installed && !rec->stale &&
++		      zx279133_switch_fdb_bridge_has(priv, rec->port, mac)))
++			zx279133_switch_fdb_remove(priv, rec, false);
++		goto out_unlock;
++	}
++	if (zx279133_switch_fdb_in_other_bridge(priv, br, mac)) {
++		/* 口不在 NP 里转发、也没有记录时本来就不装，不用记冲突 */
++		if (!rec && !(priv->fdb_ports & BIT(port)))
++			goto out_unlock;
++		if (!rec) {
++			rec = kzalloc(sizeof(*rec), GFP_KERNEL);
++			if (!rec)
++				goto out_unlock;
++			ether_addr_copy(rec->mac, mac);
++			rec->port = port;
++			list_add(&rec->node, &priv->fdb_list);
++		}
++		zx279133_switch_fdb_hold_conflict(priv, rec);
++		goto out_unlock;
++	}
++	if (!(priv->fdb_ports & BIT(port))) {
++		if (rec)
++			zx279133_switch_fdb_remove(priv, rec, false);
++		goto out_unlock;
++	}
++	if (rec && rec->port == port && rec->installed && !rec->stale)
++		goto out_unlock;
++	if (!rec) {
++		rec = kzalloc(sizeof(*rec), GFP_KERNEL);
++		if (!rec)
++			goto out_unlock;
++		ether_addr_copy(rec->mac, mac);
++		list_add(&rec->node, &priv->fdb_list);
++	}
++	rec->conflict = false;
++	if (zx279133_switch_fdb_install(priv, rec, port)) {
++		zx279133_switch_fdb_put(rec);
++		goto out_unlock;
++	}
++	zx279133_switch_fdb_tell_bridge(priv, port, mac,
++					SWITCHDEV_FDB_ADD_TO_BRIDGE);
++out_unlock:
++	mutex_unlock(&priv->fdb_lock);
++}
++
++/*
++ * 网桥删了 port 上的 mac（到期、换口、清表、删）。记录在这个口上的动态项撤掉；冲突记录重新核对。网桥此刻若仍把它记在这个口上，有两种来历：ADD_TO_BRIDGE 与网桥换口交错，网桥被我们的 ADD_TO_BRIDGE 改回了这个口（主机其实已在别处），这一项得删掉让网桥按下一帧重学；或主机 P→Q→P 合法换回、删通知来得晚，这时网桥里那一项已不是外部学习项（换口时网桥清掉了这一标记），DEL_TO_BRIDGE 删不动它（-ENOENT），随后排着的加通知照常装回。调用方持 rtnl。
++ */
++static void zx279133_switch_fdb_forgotten(struct zx279133_switch *priv,
++					  int port, const u8 *mac)
++{
++	struct zx279133_switch_fdb *rec;
++
++	mutex_lock(&priv->fdb_lock);
++	rec = zx279133_switch_fdb_find(priv, mac);
++	if (rec && rec->conflict) {
++		zx279133_switch_fdb_recheck(priv, rec);
++	} else if (rec && !rec->is_static && rec->port == port) {
++		zx279133_switch_fdb_remove(priv, rec, false);
++		if (zx279133_switch_fdb_bridge_has(priv, port, mac))
++			zx279133_switch_fdb_tell_bridge(priv, port, mac,
++							SWITCHDEV_FDB_DEL_TO_BRIDGE);
++	}
++	mutex_unlock(&priv->fdb_lock);
++}
++
++/*
++ * 用户在 to_port 上加的静态项接管了 port 上已交还网桥的动态记录之后：port 所在的网桥若不是 to_port 所在的，它里面我们交还的外部学习项没人老化了，删掉；同一个网桥时那一项已被用户的静态项顶替（网桥按键改口，不清外部学习标记），不能删。调用方持 rtnl。
++ */
++static void zx279133_switch_fdb_release(struct zx279133_switch *priv, int port,
++					int to_port, const u8 *mac)
++{
++	struct net_device *br = dsa_port_bridge_dev_get(dsa_to_port(priv->ds, port));
++	struct net_device *to_br =
++		dsa_port_bridge_dev_get(dsa_to_port(priv->ds, to_port));
++	struct zx279133_switch_fdb *rec;
++
++	mutex_lock(&priv->fdb_lock);
++	rec = zx279133_switch_fdb_find(priv, mac);
++	/* 排队期间同一个口上又装了这个 MAC 的动态项：网桥里那一项又是它的了 */
++	if (rec && !rec->is_static && rec->installed && rec->port == port)
++		goto out_unlock;
++	if (br && br != to_br && zx279133_switch_fdb_bridge_has(priv, port, mac))
++		zx279133_switch_fdb_tell_bridge(priv, port, mac,
++						SWITCHDEV_FDB_DEL_TO_BRIDGE);
++out_unlock:
++	mutex_unlock(&priv->fdb_lock);
++}
++
++static void zx279133_switch_fdb_work_fn(struct work_struct *work)
++{
++	struct zx279133_switch_fdb_work *w =
++		container_of(work, struct zx279133_switch_fdb_work, work);
++
++	rtnl_lock();
++	switch (w->op) {
++	case ZX279133_SWITCH_FDB_LEARNED:
++		zx279133_switch_fdb_learned(w->priv, w->port, w->mac);
++		break;
++	case ZX279133_SWITCH_FDB_FORGOTTEN:
++		zx279133_switch_fdb_forgotten(w->priv, w->port, w->mac);
++		break;
++	case ZX279133_SWITCH_FDB_RELEASE:
++		zx279133_switch_fdb_release(w->priv, w->port, w->to_port,
++					    w->mac);
++		break;
++	}
++	rtnl_unlock();
++	kfree(w);
++}
++
++/*
++ * 核对动态记录与网桥：网桥已不把它记在记录的口上的撤掉（漏掉的删通知），别的网桥里也有的转成冲突记录（别的网桥在外来口上学到同一个 MAC，或漏掉的加通知）；冲突记录重新核对。在有序队列里跑，持 rtnl。
++ */
++static void zx279133_switch_fdb_resync_fn(struct work_struct *work)
++{
++	struct zx279133_switch *priv =
++		container_of(work, struct zx279133_switch, fdb_resync_work);
++	struct zx279133_switch_fdb *rec, *next;
++	struct net_device *br;
++
++	rtnl_lock();
++	mutex_lock(&priv->fdb_lock);
++	list_for_each_entry_safe(rec, next, &priv->fdb_list, node) {
++		if (rec->is_static)
++			continue;
++		if (rec->conflict) {
++			zx279133_switch_fdb_recheck(priv, rec);
++			continue;
++		}
++		if (!rec->installed || rec->stale)
++			continue;
++		br = dsa_port_bridge_dev_get(dsa_to_port(priv->ds, rec->port));
++		if (!zx279133_switch_fdb_bridge_has(priv, rec->port, rec->mac))
++			zx279133_switch_fdb_remove(priv, rec, false);
++		else if (zx279133_switch_fdb_in_other_bridge(priv, br, rec->mac))
++			zx279133_switch_fdb_hold_conflict(priv, rec);
++	}
++	mutex_unlock(&priv->fdb_lock);
++	rtnl_unlock();
++}
++
++/* dev 所在的网桥（dev 本身是网桥时就是它：网桥的本机项与 local 项的通知以网桥为设备）里有没有本交换的用户口。switchdev 通知里调，持 RCU。 */
++static bool zx279133_switch_bridge_has_user_port(struct zx279133_switch *priv,
++						 struct net_device *dev)
++{
++	struct net_device *br = netif_is_bridge_master(dev) ? dev :
++				netdev_master_upper_dev_get_rcu(dev);
++	struct dsa_port *dp;
++
++	if (!br || !netif_is_bridge_master(br))
++		return false;
++	dsa_switch_for_each_user_port(dp, priv->ds)
++		if (dp->user && netdev_master_upper_dev_get_rcu(dp->user) == br)
++			return true;
++	return false;
++}
++
++/*
++ * 网桥的 switchdev 通知，原子上下文（持 RCU）：本交换用户口上动态学到的 VID 0 地址交给有序队列；外来口（Wi-Fi 等）上加的、以网桥为设备加的（local 项）VID 0 地址，所在网桥也有本交换的口的，不论动态学到还是用户加的，排一次核对（两个网桥里的同一个 MAC；bridge fdb replace 把我们交还的项改到外来口或改成 local 项时网桥不给旧口发删通知）。分配失败时不截断后面的通知者，改排一次核对，不用再分配。hw_fwd 关着时没有动态记录（口都不转发，记录已撤），不排；再打开时新转发的口会被清一次表、重学（zx279133_switch_fdb_follow_ports()）。
++ */
++static int zx279133_switch_fdb_event(struct notifier_block *nb,
++				     unsigned long event, void *ptr)
++{
++	struct zx279133_switch *priv =
++		container_of(nb, struct zx279133_switch, fdb_nb);
++	const struct switchdev_notifier_fdb_info *info;
++	struct zx279133_switch_fdb_work *w;
++	struct net_device *dev;
++	struct dsa_port *dp;
++
++	if (event != SWITCHDEV_FDB_ADD_TO_DEVICE &&
++	    event != SWITCHDEV_FDB_DEL_TO_DEVICE)
++		return NOTIFY_DONE;
++	if (!READ_ONCE(zx279133_switch_hw_fwd))
++		return NOTIFY_DONE;
++	info = container_of(ptr, struct switchdev_notifier_fdb_info, info);
++	if (info->vid)
++		return NOTIFY_DONE;
++	dev = switchdev_notifier_info_to_dev(ptr);
++	dp = dsa_port_from_netdev(dev);
++	if (IS_ERR(dp)) {
++		if (event == SWITCHDEV_FDB_ADD_TO_DEVICE &&
++		    zx279133_switch_bridge_has_user_port(priv, dev))
++			queue_work(priv->fdb_wq, &priv->fdb_resync_work);
++		return NOTIFY_DONE;
++	}
++	/* 本交换的口上用户加的与本机的地址由 DSA 经 port_fdb_add/del 交来 */
++	if (!switchdev_fdb_is_dynamically_learned(info) || dp->ds != priv->ds)
++		return NOTIFY_DONE;
++
++	w = kzalloc(sizeof(*w), GFP_ATOMIC);
++	if (!w) {
++		dev_warn_ratelimited(priv->dev,
++				     "%pM: FDB event dropped (no memory); resyncing with the bridge\n",
++				     info->addr);
++		queue_work(priv->fdb_wq, &priv->fdb_resync_work);
++		return NOTIFY_DONE;
++	}
++	INIT_WORK(&w->work, zx279133_switch_fdb_work_fn);
++	w->priv = priv;
++	w->op = event == SWITCHDEV_FDB_ADD_TO_DEVICE ?
++		ZX279133_SWITCH_FDB_LEARNED : ZX279133_SWITCH_FDB_FORGOTTEN;
++	w->port = dp->index;
++	ether_addr_copy(w->mac, info->addr);
++	queue_work(priv->fdb_wq, &w->work);
++	return NOTIFY_OK;
++}
++
++/*
++ * 按硬件命中位老化动态地址：连续 ZX279133_SWITCH_FDB_IDLE_SCANS 次没命中就撤掉，网桥里的那一项一起删；顺带重试待撤的项、重新核对冲突记录。源 MAC 查中也置命中位（实测：只与设备本机通信的主机不被撤，zte-f7615mv3 的 captures/20261209-wired-lan1/），目的 MAC 查中置不置未单独核。只在有装着的动态记录、待撤的项或冲突记录时排；读命中位只持 fdb_lock，有要撤的或冲突记录时才拿 rtnl（通知网桥、查网桥的表要它）。
++ */
++static void zx279133_switch_fdb_age_fn(struct work_struct *work)
++{
++	struct zx279133_switch *priv =
++		container_of(to_delayed_work(work), struct zx279133_switch,
++			     fdb_age_work);
++	struct zx279133_switch_fdb *rec, *next;
++	bool need_rtnl = false;
++	bool hit;
++	int ret;
++
++	mutex_lock(&priv->fdb_lock);
++	list_for_each_entry_safe(rec, next, &priv->fdb_list, node) {
++		if (rec->stale) {
++			/* 转发着的口上的静态记录重装（覆盖指向不可信的旧项），其余撤掉 */
++			if (rec->is_static && (priv->fdb_ports & BIT(rec->port)))
++				zx279133_switch_fdb_install(priv, rec, rec->port);
++			else
++				zx279133_switch_fdb_withdraw(priv, rec);
++			zx279133_switch_fdb_put(rec);
++			continue;
++		}
++		if (rec->conflict) {
++			need_rtnl = true;
++			continue;
++		}
++		if (rec->is_static || !rec->installed)
++			continue;
++		ret = -ENODEV;
++		hit = false;
++		if (zx279133_lan_service_control_begin(priv->service)) {
++			ret = zx279133_lan_service_fdb_hit(priv->service,
++							   rec->mac, 0, &hit);
++			zx279133_lan_service_control_end(priv->service);
++		}
++		if (ret || hit)
++			rec->idle_scans = 0;
++		else if (++rec->idle_scans >= ZX279133_SWITCH_FDB_IDLE_SCANS)
++			need_rtnl = true;
++	}
++	mutex_unlock(&priv->fdb_lock);
++
++	if (need_rtnl) {
++		rtnl_lock();
++		mutex_lock(&priv->fdb_lock);
++		list_for_each_entry_safe(rec, next, &priv->fdb_list, node) {
++			if (rec->conflict)
++				zx279133_switch_fdb_recheck(priv, rec);
++			else if (!rec->is_static && rec->installed &&
++				 !rec->stale &&
++				 rec->idle_scans >= ZX279133_SWITCH_FDB_IDLE_SCANS)
++				zx279133_switch_fdb_remove(priv, rec, true);
++		}
++		mutex_unlock(&priv->fdb_lock);
++		rtnl_unlock();
++	}
++
++	mutex_lock(&priv->fdb_lock);
++	list_for_each_entry(rec, &priv->fdb_list, node)
++		if (rec->stale || rec->conflict ||
++		    (!rec->is_static && rec->installed)) {
++			zx279133_switch_fdb_age_arm(priv);
++			break;
++		}
++	mutex_unlock(&priv->fdb_lock);
++}
++
++/*
++ * 口的转发状态变了之后对齐记录：不再转发的口先撤（在改隔离表之前调，before 为真），恢复转发的口上用户加的静态项再装（改完隔离表之后调）；顺带重试待撤的项（转发着的口上的静态项重装）。新进入转发的口，网桥此前学到的动态地址不会再发加通知（主机一直活跃时网桥只刷新时间），所以对它发一次 SWITCHDEV_FDB_FLUSH_TO_BRIDGE，网桥删掉这个口上的动态项，主机下一帧上 CPU 时重学、发加通知。调用方持 rtnl。
++ */
++static void zx279133_switch_fdb_follow_ports(struct zx279133_switch *priv,
++					     bool before)
++{
++	struct zx279133_switch_fdb *rec, *next;
++	unsigned long ports = 0, added;
++	bool active;
++	int p;
++
++	ASSERT_RTNL();
++	for (p = ZX279133_SWITCH_DSA_PORT_MIN; p <= ZX279133_SWITCH_DSA_PORT_MAX; p++)
++		if (zx279133_switch_hw_fwd &&
++		    zx279133_switch_fwd_port_active(priv, p))
++			ports |= BIT(p);
++	mutex_lock(&priv->fdb_lock);
++	if (before) {
++		priv->fdb_ports_added |= ports & ~priv->fdb_ports;
++		priv->fdb_ports = ports;
++	}
++	added = before ? 0 : priv->fdb_ports_added & ports;
++	if (!before)
++		priv->fdb_ports_added = 0;
++	list_for_each_entry_safe(rec, next, &priv->fdb_list, node) {
++		active = ports & BIT(rec->port);
++		if (rec->is_static) {
++			if (!active) {
++				if (before || rec->stale)
++					zx279133_switch_fdb_withdraw(priv, rec);
++			} else if (rec->stale || (!before && !rec->installed)) {
++				zx279133_switch_fdb_install(priv, rec, rec->port);
++			}
++		} else if (rec->conflict) {
++			/*
++			 * 没有口在转发（hw_fwd 关掉或全部口停止转发）时清掉，老化扫描不再为它们醒。rec->port 只是最先学到它的口，那个口停止转发不说明别的网桥里不再记着它：有口转发时留着，交给删通知与老化扫描重新核对。
++			 */
++			if (before && !ports)
++				zx279133_switch_fdb_remove(priv, rec, false);
++			else if (rec->stale)
++				zx279133_switch_fdb_withdraw(priv, rec);
++		} else if (rec->stale || (before && !active && rec->installed)) {
++			zx279133_switch_fdb_remove(priv, rec, true);
++		}
++	}
++	mutex_unlock(&priv->fdb_lock);
++	if (!before)
++		for_each_set_bit(p, &added, ZX279133_SWITCH_DSA_NUM_PORTS) {
++			struct switchdev_notifier_fdb_info info = { .vid = 0 };
++
++			call_switchdev_notifiers(SWITCHDEV_FDB_FLUSH_TO_BRIDGE,
++						 dsa_to_port(priv->ds, p)->user,
++						 &info.info, NULL);
++		}
+ }
+ 
+ /* 按网桥成员与 STP 状态重算每个用户口在 NP 里许转到哪些口，变了的才写。调用方持 rtnl。 */
+@@ -1556,6 +2192,7 @@ static void zx279133_switch_fwd_sync(struct zx279133_switch *priv)
+ 	int p, q, ret;
+ 
+ 	ASSERT_RTNL();
++	zx279133_switch_fdb_follow_ports(priv, true);
+ 	if (!zx279133_lan_service_control_begin(priv->service)) {
+ 		/* 没写成，下一次重算时全部重写 */
+ 		for (p = ZX279133_SWITCH_DSA_PORT_MIN; p <= ZX279133_SWITCH_DSA_PORT_MAX; p++)
+@@ -1590,6 +2227,7 @@ static void zx279133_switch_fwd_sync(struct zx279133_switch *priv)
+ 		priv->fwd_valid[p] = true;
+ 	}
+ 	zx279133_lan_service_control_end(priv->service);
++	zx279133_switch_fdb_follow_ports(priv, false);
+ }
+ 
+ static int zx279133_switch_hw_fwd_param_set(const char *val,
+@@ -1616,7 +2254,7 @@ static const struct kernel_param_ops zx279133_switch_hw_fwd_ops = {
+ module_param_cb(hw_fwd, &zx279133_switch_hw_fwd_ops, &zx279133_switch_hw_fwd,
+ 		0644);
+ MODULE_PARM_DESC(hw_fwd,
+-		 "1: bridged LAN ports get the vendor's learn/lookup/isolation bits in the NP (known unicast stays with the CPU until the FDB is synced into the NP); 0: none of them, all frames go through the CPU (default)");
++		 "1: bridged LAN ports get the vendor's learn/lookup/isolation bits in the NP and the bridge FDB is synced into the NP MAC table, so known unicast between them is forwarded by the NP; 0: none of them, all frames go through the CPU (default)");
+ MODULE_PARM_DESC(wan_type,
+ 		 "1: a DSA port that leaves the bridge becomes a WAN-typed NPPT port (the tree's rule); 0: leave the NPPT's port type alone (default)");
+ 
+@@ -2201,6 +2839,110 @@ static void zx279133_switch_get_ethtool_stats(struct dsa_switch *ds, int port,
+ 	zx279133_lan_service_control_end(priv->service);
+ }
+ 
++/*
++ * 用户加的静态地址（bridge fdb add … master static）。发往本机的地址（CPU 口）不装：发往本机 MAC 的 IP 帧走三层，查流表不中时按入口口协议动作表的原因 84 上 CPU（千兆口的表由 477 补写，缺表是根因、起作用的是 84，都已上机核对，zte-f7615mv3 的 captures/20261209-wired-lan1/、20261209-wired-lan2/；更正：先前写“待上机核对”）；原厂同样不把本机地址写成指向 CPU 的 SDT 9 项（原厂网桥对没有源口的本机地址不发通知，switch.ko 的 br_add_fdb_mac() 也换不出 CPU 口号；真要写，CPU 口在表项里是物理口 15）。按 VLAN 过滤的网桥不走 NP。DSA 在自己的队列里调，不持 rtnl：口能否装看 fdb_ports（fdb_lock 下）；接管已交还网桥的动态记录时，旧口所在网桥里我们交还的外部学习项交给有序队列在 rtnl 下删（zx279133_switch_fdb_release()）。写不进硬件时原有的项一并撤掉、记录照留、帧照旧经 CPU：撤不成（stale）的由老化扫描重装，撤成了的等下一次重算（zx279133_switch_fwd_sync()）时再装。静态项优先，不做两个网桥的核对。
++ */
++static int zx279133_switch_port_fdb_add(struct dsa_switch *ds, int port,
++					const unsigned char *addr, u16 vid,
++					struct dsa_db db)
++{
++	struct zx279133_switch *priv = ds->priv;
++	struct zx279133_switch_fdb_work *w;
++	struct zx279133_switch_fdb *rec;
++	int ret = 0;
++
++	if (port == ZX279133_SWITCH_DSA_CPU_PORT || vid)
++		return 0;
++	mutex_lock(&priv->fdb_lock);
++	if (priv->fdb_stopping)
++		goto out_unlock;
++	rec = zx279133_switch_fdb_find(priv, addr);
++	if (!rec) {
++		rec = kzalloc(sizeof(*rec), GFP_KERNEL);
++		if (!rec) {
++			ret = -ENOMEM;
++			goto out_unlock;
++		}
++		ether_addr_copy(rec->mac, addr);
++		list_add(&rec->node, &priv->fdb_list);
++	} else if (!rec->is_static && rec->installed && !rec->stale &&
++		   rec->port != port) {
++		/* 在 fdb_lock 下排：解绑时先置 fdb_stopping 再排空队列，排进去的都会在排空时跑完 */
++		w = kzalloc(sizeof(*w), GFP_KERNEL);
++		if (w) {
++			INIT_WORK(&w->work, zx279133_switch_fdb_work_fn);
++			w->priv = priv;
++			w->op = ZX279133_SWITCH_FDB_RELEASE;
++			w->port = rec->port;
++			w->to_port = port;
++			ether_addr_copy(w->mac, addr);
++			queue_work(priv->fdb_wq, &w->work);
++		} else {
++			dev_warn(priv->dev,
++				 "port %d: %pM stays externally learned in its bridge (no memory)\n",
++				 rec->port, addr);
++		}
++	}
++	rec->is_static = true;
++	rec->conflict = false;
++	if (priv->fdb_ports & BIT(port)) {
++		zx279133_switch_fdb_install(priv, rec, port);
++	} else {
++		rec->port = port;
++		zx279133_switch_fdb_withdraw(priv, rec);
++	}
++out_unlock:
++	mutex_unlock(&priv->fdb_lock);
++	return ret;
++}
++
++static int zx279133_switch_port_fdb_del(struct dsa_switch *ds, int port,
++					const unsigned char *addr, u16 vid,
++					struct dsa_db db)
++{
++	struct zx279133_switch *priv = ds->priv;
++	struct zx279133_switch_fdb *rec;
++
++	if (port == ZX279133_SWITCH_DSA_CPU_PORT || vid)
++		return 0;
++	mutex_lock(&priv->fdb_lock);
++	rec = zx279133_switch_fdb_find(priv, addr);
++	if (rec && rec->is_static && rec->port == port) {
++		rec->is_static = false;
++		zx279133_switch_fdb_remove(priv, rec, false);
++	}
++	mutex_unlock(&priv->fdb_lock);
++	return 0;
++}
++
++/* 口离开转发态时 DSA 让清它学到的地址：撤掉动态项，网桥里的由 DSA 随后的 FDB_FLUSH_TO_BRIDGE 删 */
++static void zx279133_switch_port_fast_age(struct dsa_switch *ds, int port)
++{
++	struct zx279133_switch *priv = ds->priv;
++	struct zx279133_switch_fdb *rec, *next;
++
++	mutex_lock(&priv->fdb_lock);
++	list_for_each_entry_safe(rec, next, &priv->fdb_list, node)
++		if (!rec->is_static && !rec->conflict && rec->port == port)
++			zx279133_switch_fdb_remove(priv, rec, false);
++	mutex_unlock(&priv->fdb_lock);
++}
++
++/* 老化扫描排着时按新的间隔重排；没排着的（没有要老化的记录）不排，下一次装项时按新间隔排 */
++static int zx279133_switch_set_ageing_time(struct dsa_switch *ds,
++					   unsigned int msecs)
++{
++	struct zx279133_switch *priv = ds->priv;
++
++	WRITE_ONCE(priv->ageing_time_ms, msecs);
++	mutex_lock(&priv->fdb_lock);
++	if (!priv->fdb_stopping && delayed_work_pending(&priv->fdb_age_work))
++		mod_delayed_work(priv->fdb_wq, &priv->fdb_age_work,
++				 zx279133_switch_fdb_age_period(priv));
++	mutex_unlock(&priv->fdb_lock);
++	return 0;
++}
++
+ static const struct dsa_switch_ops zx279133_switch_dsa_ops = {
+ 	.get_tag_protocol = zx279133_switch_get_tag_protocol,
+ 	.setup = zx279133_switch_setup,
+@@ -2213,6 +2955,10 @@ static const struct dsa_switch_ops zx279133_switch_dsa_ops = {
+ 	.port_vlan_add = zx279133_switch_port_vlan_add,
+ 	.port_vlan_del = zx279133_switch_port_vlan_del,
+ 	.port_stp_state_set = zx279133_switch_port_stp_state_set,
++	.port_fast_age = zx279133_switch_port_fast_age,
++	.port_fdb_add = zx279133_switch_port_fdb_add,
++	.port_fdb_del = zx279133_switch_port_fdb_del,
++	.set_ageing_time = zx279133_switch_set_ageing_time,
+ 	.phylink_get_caps = zx279133_switch_phylink_get_caps,
+ 	.phylink_fixed_state = zx279133_switch_phylink_fixed_state,
+ 	.get_strings = zx279133_switch_get_strings,
+@@ -2275,6 +3021,69 @@ static bool zx279133_switch_conduit_present(struct device *dev)
+ 	return present;
+ }
+ 
++/* 本交换的用户口挂上、摘下 8021q 上层口时重算（zx279133_switch_port_has_vlan_upper()）；netdevice 通知持 rtnl */
++static int zx279133_switch_upper_event(struct notifier_block *nb,
++				       unsigned long event, void *ptr)
++{
++	struct zx279133_switch *priv =
++		container_of(nb, struct zx279133_switch, upper_nb);
++	struct netdev_notifier_changeupper_info *info = ptr;
++	struct dsa_port *dp;
++
++	if (event != NETDEV_CHANGEUPPER || !is_vlan_dev(info->upper_dev))
++		return NOTIFY_DONE;
++	dp = dsa_port_from_netdev(netdev_notifier_info_to_dev(ptr));
++	if (IS_ERR(dp) || dp->ds != priv->ds)
++		return NOTIFY_DONE;
++	zx279133_switch_fwd_sync(priv);
++	return NOTIFY_OK;
++}
++
++/* 撤掉全部记录（动态的连网桥里我们交还的外部学习项一起删）；撤不成的解绑之后没人重试了，告警后丢掉记录 */
++static void zx279133_switch_fdb_flush_all(struct zx279133_switch *priv)
++{
++	struct zx279133_switch_fdb *rec, *next;
++	bool was_static;
++
++	rtnl_lock();
++	mutex_lock(&priv->fdb_lock);
++	list_for_each_entry_safe(rec, next, &priv->fdb_list, node) {
++		was_static = rec->is_static;
++		rec->is_static = false;
++		zx279133_switch_fdb_remove(priv, rec, !was_static);
++	}
++	list_for_each_entry_safe(rec, next, &priv->fdb_list, node) {
++		dev_warn(priv->dev,
++			 "port %d: %pM stays in the NP MAC table after unbind\n",
++			 rec->port, rec->mac);
++		list_del(&rec->node);
++		kfree(rec);
++	}
++	mutex_unlock(&priv->fdb_lock);
++	rtnl_unlock();
++}
++
++/*
++ * 停掉 FDB 同步：先挡住新记录与老化重排，再摘通知（摘完不再有新的通知在跑）、排空队列、停掉老化，撤掉写进硬件的全部地址。之后没有路径再加记录：port_fdb_add、set_ageing_time 与老化重排都看 fdb_stopping。
++ */
++static void zx279133_switch_fdb_stop(struct zx279133_switch *priv)
++{
++	mutex_lock(&priv->fdb_lock);
++	priv->fdb_stopping = true;
++	mutex_unlock(&priv->fdb_lock);
++	if (priv->fdb_nb_registered) {
++		unregister_switchdev_notifier(&priv->fdb_nb);
++		priv->fdb_nb_registered = false;
++	}
++	if (priv->upper_nb_registered) {
++		unregister_netdevice_notifier(&priv->upper_nb);
++		priv->upper_nb_registered = false;
++	}
++	flush_workqueue(priv->fdb_wq);
++	cancel_delayed_work_sync(&priv->fdb_age_work);
++	zx279133_switch_fdb_flush_all(priv);
++}
++
+ /*
+  * 在 dsa_register_switch() 之后登记：解绑时它先于 devm 分配的 ds 被释放、也先于
+  * zx279133_switch_release() 撤走用户口底下的数据面运行。
+@@ -2283,6 +3092,7 @@ static void zx279133_switch_dsa_unregister(void *data)
+ {
+ 	struct zx279133_switch *priv = data;
+ 
++	zx279133_switch_fdb_stop(priv);
+ 	/* 先让 NPPT 不再把帧交给 conduit，再撤用户口（zx279133_switch_release() 上方的次序要求） */
+ 	zx279133_lan_service_set_dsa_active(priv->service, false);
+ 	rtnl_lock();
+@@ -2290,6 +3100,13 @@ static void zx279133_switch_dsa_unregister(void *data)
+ 	rtnl_unlock();
+ 	dsa_unregister_switch(priv->ds);
+ 	priv->dsa_registered = false;
++	/* 注销之后 DSA 的口与交换树可能已释放，不能再通知网桥；按上面 fdb_stop 的次序这里表必然是空的 */
++	WARN_ON(!list_empty(&priv->fdb_list));
++}
++
++static void zx279133_switch_fdb_wq_destroy(void *data)
++{
++	destroy_workqueue(data);
+ }
+ 
+ static int zx279133_switch_dsa_register(struct device *dev,
+@@ -2311,6 +3128,21 @@ static int zx279133_switch_dsa_register(struct device *dev,
+ 	ds->priv = priv;
+ 	priv->ds = ds;
+ 
++	mutex_init(&priv->fdb_lock);
++	INIT_LIST_HEAD(&priv->fdb_list);
++	INIT_DELAYED_WORK(&priv->fdb_age_work, zx279133_switch_fdb_age_fn);
++	INIT_WORK(&priv->fdb_resync_work, zx279133_switch_fdb_resync_fn);
++	priv->ageing_time_ms = 300 * MSEC_PER_SEC;
++	priv->fdb_nb.notifier_call = zx279133_switch_fdb_event;
++	priv->upper_nb.notifier_call = zx279133_switch_upper_event;
++	priv->fdb_wq = alloc_ordered_workqueue("zx279133-fdb", 0);
++	if (!priv->fdb_wq)
++		return -ENOMEM;
++	ret = devm_add_action_or_reset(dev, zx279133_switch_fdb_wq_destroy,
++				       priv->fdb_wq);
++	if (ret)
++		return ret;
++
+ 	ret = dsa_register_switch(ds);
+ 	if (ret) {
+ 		priv->ds = NULL;
+@@ -2325,6 +3157,16 @@ static int zx279133_switch_dsa_register(struct device *dev,
+ 	ret = devm_add_action_or_reset(dev, zx279133_switch_dsa_unregister, priv);
+ 	if (ret)
+ 		return ret;
++	ret = register_switchdev_notifier(&priv->fdb_nb);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "failed to watch the bridge FDB; known unicast stays with the CPU\n");
++	priv->fdb_nb_registered = true;
++	ret = register_netdevice_notifier(&priv->upper_nb);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "failed to watch VLAN uppers of the LAN ports\n");
++	priv->upper_nb_registered = true;
+ 	dev_info(dev,
+ 		 "registered the 9132 as a DSA switch: ports %u..%u carry the transport VIDs %u..%u\n",
+ 		 ZX279133_SWITCH_DSA_PORT_MIN, ZX279133_SWITCH_DSA_PORT_MAX,
+diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
+index f32acc4..3104972 100644
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1711,6 +1711,11 @@ int zx279133_fast_stats_read(struct zx279133_eth *eth, u16 flow_id,
+ int zx279133_fast_age_read_clear(struct zx279133_eth *eth, u32 age,
+ 				 bool *used);
+ int zx279133_flow_offload_init(struct zx279133_eth *eth);
++int zx279133_l2_fdb_add(struct zx279133_eth *eth, u32 ppu, const u8 *mac,
++			u16 vid);
++int zx279133_l2_fdb_del(struct zx279133_eth *eth, const u8 *mac, u16 vid);
++int zx279133_l2_fdb_hit(struct zx279133_eth *eth, const u8 *mac, u16 vid,
++			bool *hit);
+ void zx279133_flow_offload_reset(struct zx279133_eth *eth);
+ bool zx279133_flow_offload_active(struct zx279133_eth *eth);
+ int zx279133_flow_offload_setup_tc(struct zx279133_eth *eth,

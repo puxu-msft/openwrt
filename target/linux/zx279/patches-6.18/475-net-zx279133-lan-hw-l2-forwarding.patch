@@ -1,0 +1,659 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] net: ethernet: zte: zx279133: LAN 口按网桥成员置原厂的学习、查表与口隔离（硬件转发的第一步），MF 镜像字序改正
+
+原来 NP 不在 LAN 口之间转：每个口的 MF 口属性字 19 只有 ppuinit（bit 18），收进来的帧全部上 CPU，由 Linux 网桥在软件里转（472 去掉 offload_fwd_mark 之后才通）。原厂 switch.ko 的 chip_tm_init() 给每个 LAN 口调 zte_api_sw_port_init()、zte_api_sw_port_set_port_isolatemask()、zte_api_sw_set_port_brdcast/unicast/muticast()，在模拟器里跑本机 np.ko 的这几个函数（tools/kmod-trace，SPA 间接窗口与 SE ERAM 按硬件语义建模），取到的写法是：字 19 置源 MAC 学习（bit 28）、入口 VLAN 检查（bit 27）、目的 MAC 查表（bit 26）、口隔离（bit 23）、onumode（bit 19）；SE ERAM SDT 6（原厂 portout_table，一个目的口一项，低 64 位里 bit p 表示源口 p 不许转到这个口）给每个 LAN 口禁掉它自己与不属于本机交换的口；广播、未知单播、组播的泛洪全关，泛洪组（SDT 3 的 64 + 口号×10 + {0, 100, 200} 起，字 17、18 记组的起点与成员数）为空。即原厂的 NP 只转查表命中的已知单播，泛洪交给软件。
+
+本补丁照这个做法，按网桥成员给：同一个网桥里、STP 处于转发态、网桥不按 VLAN 过滤的口，字 19 置学习、查表与隔离位，SDT 6 里只许转到同一网桥里同样处于转发态的口；别的口（不在网桥里、不在转发态、或网桥按 VLAN 过滤）这三位清掉，帧全部上 CPU，同改动之前。泛洪不开，标签驱动照 472 不置 offload_fwd_mark，网桥照旧在软件里泛洪。原厂另置的 bit 27 与 bit 19 不置：本驱动的 VLAN 表不按网桥的 VLAN 写，开入口检查会丢帧；onumode 的作用未核。按 VLAN 过滤的网桥不交给 NP，是因为 NP 的 VLAN 表不跟网桥的 VLAN，硬件转发会越过网桥的 VLAN 隔离。交换驱动的 port_bridge_join/leave、port_stp_state_set、port_vlan_filtering 记下状态后重算每个口的掩码，变了的才经新的服务调用 port_fwd_set 写进 NP（口加入网桥时先当它不转发，等网桥推来 STP 状态：独立时 DSA 给的转发态会让这个口在加入的一瞬间被放行，真机开机时出现过）；模块参数 hw_fwd 可在运行时改，写下去立即重算，0 时全部口回到全上 CPU。缺省 0：本补丁单独不让单播走 NP，开着只有风险——流卸载给有下行卸载流的 LAN 主机写的 SDT 9 项（键与原厂 L2 表项同一种：MAC + VID 0、类型位 0xa0000000），响应口却是传输 VID 59..63 放在 bit 28 起，而原厂是物理口 << 27 | VID << 15，查表一开，目的 MAC 是这类主机的 LAN→LAN 帧会按错的口去查（评审 P1；命中后丢还是上 CPU 未核）。476 把这类项改成原厂格式并加 FDB 同步，真机验过后再改缺省。fwd_sync 拿不到 control 区段时把各口的 fwd_valid 清掉，下一次重算全部重写；SDT 6 项的读改写（这里的转发掩码与 zx279133_lan_vport_mode_write() 的 LAN/WAN 类型位，后者可经 sysfs wan_ports 不持 rtnl 进来）加 portout_lock 互斥。隔离掩码按成员是逻辑口 1..4（PPU 1..5 里本交换的口）算。
+
+同时改正 MF 扩展表（SDT 0x32）镜像的字序（对所有口生效，含 PON 的内存 0：它的 MF 项也成了 {SPA 字 16, 17, 18, 字 19}；上机只核了内存 1..5 与 15，PON 一侧待光口一线回归）：本机原厂 np.ko 的 mf_ext_table_write(port, val, k) 把 SPA 字 16 + k 写进这一项的第 k 个字（模拟器核过：字 19 在第 3 个字，泛洪组的字 17、18 在第 1、2 个字），驱动写 WAN 口 6 时用的原厂运行期取值 {0, 0x0e014400, 0x1f1, 0x148e0000} 也是这个排法；而 zx279133_mf_eram_attr_set() 把字 19 写进了第 0 个字（注释引的是另一块板子 np_133.ko 的 port_attr_def_*_set()，本机原厂模块里没有这一族）。改成 zx279133_mf_eram_sync()：读 SPA 字 16..19 整项写进镜像；调试台的 fa 命令同样写第 3 个字；照 SR1010 原厂读数写的逻辑 LAN 口（VID 59..63）的 MF 项也照本机字序排（口属性字从第 0 个字挪到第 3 个字，WAN 化时翻的位跟着挪），这几项在本板的 9132 路径上不经过。SDT 6 的宏改名为 ZX279133_PORTOUT_ERAM_SDT_ID（原厂的名字；它的字 3 bit 31 是原厂的出口 VLAN 检查，本驱动沿用 ZX279133_PORT_TYPE_LAN 的叫法）。
+
+没做的，登记在 docs/TASKS.md「LAN 口之间的转发由谁做」：静态与主机 FDB（port_fdb_add/del，要 SE 哈希表 SDT 9 的插入与删除，与 NP 流卸载共用那一层）；端口快速老化（原厂 tm_port_clear_macaddr_set() 是返回 -1 的桩）；硬件学到的表项在 Wi-Fi 漫游后的去留（SDT 9 带老化位，老化由软件读清命中位，原厂靠网桥 FDB 事件同步）；硬件泛洪（要置 offload_fwd_mark）；按 VLAN 过滤的网桥。
+
+真机运行期试验（2026-12-08，试验 wired-lan1 faa9c6cfcad，captures/20261208-wired-l2/）：只置学习与查表（再加口隔离与 onumode），2.5G 口环回与 iTV 口之间两个方向的已知单播仍全部上 CPU——据此推断 NP 不自己学，查表要命中得把网桥的 FDB 同步进 SE 哈希表 SDT 9（原厂经网桥的 FDB 通知链 br_add/del/flap_fdb_mac() 做）。所以本补丁本身不让单播走 NP，硬件转发要等 FDB 同步（登记的后续 ①）；查表打开、没命中时帧照旧上 CPU，管理口照常。
+
+类别：长远可用方案的第一步（原厂的口属性与隔离；单播的硬件转发要 FDB 同步）。根因归属：我方（只给了 ppuinit，没照原厂开学习、查表与隔离）。确定度：原厂写法亲验字节（模拟器跑本机 np.ko 的原厂函数，参数照 switch.ko chip_tm_init() 的调用点），并与原厂运行期读出的 SPA 字逐字相同（captures/20261127-usbroot/bootlog-029：内存 2..5 字 19 = 0x1c8c0000，字 17/18 同模拟器）；NP 不自己学是据转发结果推断（置位后已知单播不经 NP），SDT 9 与 SE 的学习计数（PPS +0x401d4/+0x401d8，原厂 se_parser_statistics 读）未读，另一种解释是入口程序先按源 MAC 查表、没命中就直接上 CPU、走不到目的 MAC 查表。适用范围：板型专用的取值（ZX279133 的 SPA 字 19 位、SDT 6/0x32 的布局），做法范围内通用（中兴微 ZX279 家族的 NP）。验证：主机侧编译（内核 -Werror）；真机（faa9c6cfcad）：MF 项读回字 19 在第 3 个字、LAN 照常；学习、查表、隔离、onumode 位经调试台置上之后两个方向的已知单播仍上 CPU（正对照：不置位时同样上 CPU、计数随之涨）。网桥成员逻辑在两个都有载波的口上还没实测（要两根线）。
+---
+diff --git a/drivers/net/ethernet/zte/zx279133-lan.h b/drivers/net/ethernet/zte/zx279133-lan.h
+index a6b08d2..66b5c86 100644
+--- a/drivers/net/ethernet/zte/zx279133-lan.h
++++ b/drivers/net/ethernet/zte/zx279133-lan.h
+@@ -69,6 +69,8 @@ struct zx279133_lan_service_ops {
+ 			       enum tc_setup_type type, void *type_data);
+ 	int (*port_wan_set)(struct zx279133_lan_service *service, u16 vid,
+ 			    bool wan);
++	int (*port_fwd_set)(struct zx279133_lan_service *service, u32 ppu,
++			    u32 fwd_mask);
+ };
+ 
+ struct zx279133_lan_service {
+@@ -143,6 +145,18 @@ zx279133_lan_service_port_wan_set(struct zx279133_lan_service *service,
+ 	       service->ops->port_wan_set(service, vid, wan) : 0;
+ }
+ 
++/*
++ * PPU 口 ppu 在 NP 里只许转到 fwd_mask 里的 PPU 口（学习、目的 MAC 查表与口隔离）；fwd_mask 为 0 时这个口的帧全部上 CPU。
++ * 调用方在 control 区段里。
++ */
++static inline int
++zx279133_lan_service_port_fwd_set(struct zx279133_lan_service *service,
++				  u32 ppu, u32 fwd_mask)
++{
++	return service->ops->port_fwd_set ?
++	       service->ops->port_fwd_set(service, ppu, fwd_mask) : -EOPNOTSUPP;
++}
++
+ static inline int
+ zx279133_lan_service_datapath_get(struct zx279133_lan_service *service)
+ {
+diff --git a/drivers/net/ethernet/zte/zx279133-main.c b/drivers/net/ethernet/zte/zx279133-main.c
+index d617cc7..ea09f08 100644
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -1147,6 +1147,8 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+ 	mutex_init(&eth->xmac_lock);
+ 	mutex_init(&eth->datapath_lock);
+ 	mutex_init(&eth->np_ind_lock);
++	mutex_init(&eth->mf_attr_lock);
++	mutex_init(&eth->portout_lock);
+ 	mutex_init(&eth->wanid_lock);
+ 	zx279133_tx_recovery_init(eth);
+ 	for (i = 0; i < ZX279133_CPU_TX_QUEUES; i++) {
+diff --git a/drivers/net/ethernet/zte/zx279133-netdev.c b/drivers/net/ethernet/zte/zx279133-netdev.c
+index 9f4766b..5a8be51 100644
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -2656,6 +2656,13 @@ static int zx279133_lan_port_wan_set(struct zx279133_lan_service *service,
+ 					  vid, wan);
+ }
+ 
++static int zx279133_lan_port_fwd_set(struct zx279133_lan_service *service,
++				     u32 ppu, u32 fwd_mask)
++{
++	return zx279133_np_lan_fwd_set(zx279133_lan_service_to_eth(service),
++				       ppu, fwd_mask);
++}
++
+ const struct zx279133_lan_service_ops zx279133_lan_service_ops = {
+ 	.control_begin = zx279133_lan_control_begin,
+ 	.control_end = zx279133_lan_control_end,
+@@ -2681,4 +2688,5 @@ const struct zx279133_lan_service_ops zx279133_lan_service_ops = {
+ 	.netdev_change_mtu = zx279133_lan_netdev_change_mtu,
+ 	.netdev_setup_tc = zx279133_lan_netdev_setup_tc,
+ 	.port_wan_set = zx279133_lan_port_wan_set,
++	.port_fwd_set = zx279133_lan_port_fwd_set,
+ };
+diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
+index 325799e..dd48f1e 100644
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -641,9 +641,19 @@ static int zx279133_eram_table_get_bits(struct zx279133_eth *eth, u32 sdt_id,
+  * to accept CPU-originated frames for a port.
+  */
+ #define ZX279133_MF_ERAM_SDT_ID	0x32	/* one 128-bit entry per SPA memory */
++/* MF 口属性字 19 的位（np.ko 的 mf_port_*_set()，字段表 .data+0x16b0 的字段 71） */
++#define ZX279133_MF_ATTR_SMAC_LEARN	BIT(28)
++#define ZX279133_MF_ATTR_DMAC_LOOKUP	BIT(26)
++#define ZX279133_MF_ATTR_ISOLATE	BIT(23)
++#define ZX279133_PORTOUT_ENTRIES	64
+ #define ZX279133_VLAN_ERAM_SDT_ID	0x00
+ #define ZX279133_PRO_ERAM_SDT_ID	0x04
+-#define ZX279133_PORT_TYPE_ERAM_SDT_ID	0x06
++/*
++ * SDT 6 是原厂的 portout_table（np.ko portout_table_read/write）：一个目的口一项、128 位；低 64 位是口隔离位图
++ * （bit p 置上表示源口 p 的帧不许转到这个口，port_isolate_info_set()），字 3 的 bit 31 是原厂
++ * port_outvlancheck_set() 写的出口 VLAN 检查，本驱动沿用的名字是 ZX279133_PORT_TYPE_LAN。
++ */
++#define ZX279133_PORTOUT_ERAM_SDT_ID	0x06
+ static const u32 zx279133_vlan0_entry[ZX279133_SMMU0_WORDS] = {
+ 	0xffc00000, 0x0000ffff, 0xffffffff, 0x00003003,
+ };
+@@ -2038,11 +2048,9 @@ static ssize_t zx279133_9132_cmd(struct zx279133_eth *eth, char *buf,
+ 	}
+ 
+ 	/*
+-	 * The MF extension table's copy of a port's attribute word - the
+-	 * copy the switch engine reads, and the one the vendor's own
+-	 * port_attr_def_*_set() helpers keep in step with the SPA memory.
++	 * MF 扩展表里一个口的属性字（这一项的第 3 个字，SPA 字 19 的镜像，见 zx279133_mf_eram_sync()）：
+ 	 *
+-	 *	"fa 5 96040001"	write it, then read the entry back
++	 *	"fa 5 0x00040000"	写进去，再读回这一项
+ 	 */
+ 	if (!strcmp(tok, "fa")) {
+ 		u32 data[ZX279133_SMMU0_WORDS];
+@@ -2061,7 +2069,7 @@ static ssize_t zx279133_9132_cmd(struct zx279133_eth *eth, char *buf,
+ 					  ZX279133_SMMU0_CMD_READ);
+ 		if (ret)
+ 			return ret;
+-		data[0] = val;
++		data[3] = val;
+ 		ret = zx279133_smmu0_write(eth,
+ 					   (zx279133_eram_base_of(ZX279133_MF_ERAM_SDT_ID) + mem_id) << 7,
+ 					   data, ZX279133_SMMU0_WORDS,
+@@ -2989,50 +2997,59 @@ static int zx279133_mf_eram_entry_write(struct zx279133_eth *eth, u32 mem_id,
+ 	return 0;
+ }
+ 
+-static int zx279133_mf_eram_attr_set(struct zx279133_eth *eth, u32 mem_id,
+-				     u32 attr)
++/*
++ * 把 SPA 内存 mem_id 的字 16..19 镜像进 MF 扩展表（SDT 0x32）的这一项。本机原厂 np.ko 的 mf_ext_table_write(port, val, k)
++ * 把 SPA 字 16 + k 写进这一项的第 k 个字（各 mf_port_*_set() 改字 19 时 k 为 3，泛洪组改字 17、18 时 k 为 1、2；
++ * 模拟器跑原厂函数核过），所以口属性字 19 在第 3 个字；写 WAN 口 6 的原厂运行期取值 {0, 0x0e014400, 0x1f1, 0x148e0000}
++ * 也是这个排法。
++ */
++static int zx279133_mf_eram_sync(struct zx279133_eth *eth, u32 mem_id)
+ {
+ 	u32 data[ZX279133_SMMU0_WORDS];
+-	u32 base = zx279133_eram_base_of(ZX279133_MF_ERAM_SDT_ID);
+-	u32 addr_ind = (base + mem_id) << 7;
+-	int ret;
+-
+-	if (!base)
+-		return -EINVAL;
++	int ret, i;
+ 
+-	ret = zx279133_smmu0_read(eth, addr_ind, data, ARRAY_SIZE(data),
+-				  ZX279133_SMMU0_CMD_READ);
+-	if (ret)
+-		return ret;
+-	/*
+-	 * The attribute word is the first word of the entry.  The vendor's
+-	 * port_attr_def_*_set() helpers read the entry, patch one bit of
+-	 * the byte at offset 3 - sa_lookup_learn_en is bit 7 of it - and
+-	 * write the entry back, so the word the switch engine reads is
+-	 * word 0, not the last one.
+-	 */
+-	data[0] = attr;
++	for (i = 0; i < ZX279133_SMMU0_WORDS; i++) {
++		ret = zx279133_spa_indirect_read(eth, mem_id, 16 + i, &data[i]);
++		if (ret)
++			return ret;
++	}
+ 
+ 	return zx279133_mf_eram_entry_write(eth, mem_id, data);
+ }
+ 
+-static int zx279133_mf_port_attr_set(struct zx279133_eth *eth, u32 mem_id,
+-				     u32 companion, u32 bit)
++/*
++ * 改 MF 口属性字 19 的几位：SPA 内存本身、它的伴随项（内存 5 的是内存 10，内存 0 的是内存 14，原厂各
++ * mf_port_*_set() 在 g_pon_cputype 为 1 时一并写）与 MF 扩展表的镜像。读改写由 mf_attr_lock 串起来。
++ */
++static int zx279133_mf_port_attr_update(struct zx279133_eth *eth, u32 mem_id,
++					u32 companion, u32 clear, u32 set)
+ {
+ 	u32 attr;
+ 	int ret;
+ 
++	mutex_lock(&eth->mf_attr_lock);
+ 	ret = zx279133_spa_indirect_read(eth, mem_id, 19, &attr);
+ 	if (ret)
+-		return ret;
+-	attr |= bit;
++		goto out;
++	attr = (attr & ~clear) | set;
+ 	ret = zx279133_spa_indirect_write(eth, mem_id, 19, attr);
+ 	if (ret)
+-		return ret;
+-	ret = zx279133_spa_indirect_write(eth, companion, 19, attr);
+-	if (ret)
+-		return ret;
+-	return zx279133_mf_eram_attr_set(eth, mem_id, attr);
++		goto out;
++	if (companion != mem_id) {
++		ret = zx279133_spa_indirect_write(eth, companion, 19, attr);
++		if (ret)
++			goto out;
++	}
++	ret = zx279133_mf_eram_sync(eth, mem_id);
++out:
++	mutex_unlock(&eth->mf_attr_lock);
++	return ret;
++}
++
++static int zx279133_mf_port_attr_set(struct zx279133_eth *eth, u32 mem_id,
++				     u32 companion, u32 bit)
++{
++	return zx279133_mf_port_attr_update(eth, mem_id, companion, 0, bit);
+ }
+ 
+ static int zx279133_mf_port_ppuinit(struct zx279133_eth *eth)
+@@ -3060,6 +3077,68 @@ static int zx279133_mf_port_ppuinit(struct zx279133_eth *eth)
+ 	return 0;
+ }
+ 
++/*
++ * LAN 口之间的硬件二层转发，照原厂 switch.ko 的 chip_tm_init() 给每个 LAN 口的做法（模拟器跑本机 np.ko 的
++ * zte_api_sw_port_init()、zte_api_sw_port_set_port_isolatemask()、zte_api_sw_set_port_brdcast/unicast/muticast() 取到）：
++ * 字 19 置源 MAC 学习（bit 28，tm_mac_learn_enable_set()）、目的 MAC 查表（bit 26，tm_mac_da_look_ena_set()）与口隔离
++ * （bit 23，tm_port_isolate_set()），广播、未知单播与组播的泛洪全关、泛洪组为空。查表命中 SDT 9 的已知单播在 NP 里
++ * 直接转到表项的口（表项由网桥 FDB 同步写，NP 自己学不学据转发结果推断为否）；广播、组播、查表没命中的单播照旧上
++ * CPU，由 Linux 网桥在软件里转（标签驱动不置 offload_fwd_mark）。
++ * 原厂另置的 bit 27（入口 VLAN 检查）与 bit 19（onumode）这里不置：本驱动的 VLAN 表不按网桥的 VLAN 写，入口检查会把
++ * 帧丢掉；onumode 的作用未核。
++ *
++ * 口隔离：源口 ppu 只许转到 fwd_mask 里的口，别的目的口（含它自己与 CPU 口 15，原厂给 LAN 口禁的也是自己与不属于本机
++ * 交换的口）在 SDT 6 里禁掉，先写隔离表再开查表，任何时刻都不会转到不许去的口。fwd_mask 为 0 时只关掉学习、查表与
++ * 隔离位，这个口收进来的帧全部上 CPU（改动之前的行为）；它在隔离表里的位留着不动，别的口许不许转到它由别的口自己的
++ * 掩码决定。
++ */
++int zx279133_np_lan_fwd_set(struct zx279133_eth *eth, u32 ppu, u32 fwd_mask)
++{
++	const u32 bits = ZX279133_MF_ATTR_SMAC_LEARN |
++			 ZX279133_MF_ATTR_DMAC_LOOKUP |
++			 ZX279133_MF_ATTR_ISOLATE;
++	u32 base = zx279133_eram_base_of(ZX279133_PORTOUT_ERAM_SDT_ID);
++	u32 companion = ppu == 5 ? 10 : ppu;
++	u32 data[ZX279133_SMMU0_WORDS];
++	unsigned int q;
++	int ret;
++
++	if (ppu < ZX279133_9132_UNI_PPU_FIRST || ppu > ZX279133_9132_OUTERPHY_PPU)
++		return -EINVAL;
++	if (!base)
++		return -ENODEV;
++	fwd_mask &= ~BIT(ppu);
++
++	/* 查表关着的口不经隔离表转发，表不用动 */
++	if (!fwd_mask)
++		return zx279133_mf_port_attr_update(eth, ppu, companion, bits, 0);
++
++	mutex_lock(&eth->portout_lock);
++	for (q = 0; q < ZX279133_PORTOUT_ENTRIES; q++) {
++		bool allow = q < 32 && (fwd_mask & BIT(q));
++		u32 want;
++
++		ret = zx279133_smmu0_read(eth, (base + q) << 7, data,
++					  ZX279133_SMMU0_WORDS,
++					  ZX279133_SMMU0_CMD_READ);
++		if (ret)
++			break;
++		want = allow ? data[0] & ~BIT(ppu) : data[0] | BIT(ppu);
++		if (want == data[0])
++			continue;
++		data[0] = want;
++		ret = zx279133_smmu0_write(eth, (base + q) << 7, data,
++					   ZX279133_SMMU0_WORDS,
++					   ZX279133_SMMU0_CMD_WRITE);
++		if (ret)
++			break;
++	}
++	mutex_unlock(&eth->portout_lock);
++	if (ret)
++		return ret;
++	return zx279133_mf_port_attr_update(eth, ppu, companion, 0, bits);
++}
++
+ /*
+  * The 9132's per-port words, read out and nothing else.
+  *
+@@ -3456,29 +3535,29 @@ static int zx279133_spa_pkt_type_runtime(struct zx279133_eth *eth)
+  * LAN port, except that reasons 30 and 33 (frames for the router itself)
+  * also select a packet-rate limit set, and their MF extension entries carry
+  * the per-port user-defined areas the factory driver copies from its SPA
+- * attributes (words 1..3 = attributes 69..71).
++ * attributes.
+  *
+- * The port attribute word is the first word of the entry, the way the
+- * vendor's port_attr_def_*_set() helpers leave it.
++ * 项里的字序照本机原厂 mf_ext_table_write()：第 k 个字是 SPA 字 16 + k（属性 68..71），口属性字 19 在第 3 个字
++ * （zx279133_mf_eram_sync() 上方）。取值记自 SR1010 的原厂板，那边的读数把字 19 记在第 0 个字，这里按本机的字序排。
+  */
+ static const u32 zx279133_lan_vport_mf[][ZX279133_SMMU0_WORDS] = {
+-	{ 0x1c8c2800, 0x2f235600, 0x00000a38, 0 },	/* VID 59, lan4 */
+-	{ 0x1c8c2800, 0x2fc36000, 0x00000a60, 0 },	/* VID 60, lan3 */
+-	{ 0x1c8c2800, 0x30636a00, 0x00000a88, 0 },	/* VID 61, lan2 */
+-	{ 0x1c8c2800, 0x31037400, 0x00000ab0, 0 },	/* VID 62, lan1 */
++	{ 0, 0x2f235600, 0x00000a38, 0x1c8c2800 },	/* VID 59, lan4 */
++	{ 0, 0x2fc36000, 0x00000a60, 0x1c8c2800 },	/* VID 60, lan3 */
++	{ 0, 0x30636a00, 0x00000a88, 0x1c8c2800 },	/* VID 61, lan2 */
++	{ 0, 0x31037400, 0x00000ab0, 0x1c8c2800 },	/* VID 62, lan1 */
+ 	/*
+ 	 * VID 63 is the 2.5G jack's, and this entry is the one number in this
+ 	 * file that is not a measurement.  The factory system has four LAN
+ 	 * ports and no fifth, so there is nothing on this board to read the
+ 	 * fifth entry from.  What the four measured entries do is hand out the
+ 	 * per-port areas in a run: word 1 steps by 0x00a00a00 and word 2 by
+-	 * 0x28 from one port to the next, and word 0 - the port attribute word
++	 * 0x28 from one port to the next, and word 3 - the port attribute word
+ 	 * - is the same for all four.  This entry continues both runs, which
+ 	 * is what the factory system would have written had it had a fifth
+ 	 * port.  If the jack's traffic turns out to be dropped on the way
+ 	 * out, this entry is the first thing to look at.
+ 	 */
+-	{ 0x1c8c2800, 0x31a37e00, 0x00000ad8, 0 },	/* VID 63, lan1 */
++	{ 0, 0x31a37e00, 0x00000ad8, 0x1c8c2800 },	/* VID 63, lan1 */
+ };
+ 
+ /*
+@@ -3514,7 +3593,7 @@ static int zx279133_lan_vport_mode_write(struct zx279133_eth *eth, u16 vport,
+ 					 bool wan)
+ {
+ 	u32 table[ZX279133_PRO_BLOCKS_PER_PORT][ZX279133_SMMU0_WORDS];
+-	u32 addr = (zx279133_eram_base_of(ZX279133_PORT_TYPE_ERAM_SDT_ID) + vport) << 7;
++	u32 addr = (zx279133_eram_base_of(ZX279133_PORTOUT_ERAM_SDT_ID) + vport) << 7;
+ 	u32 mf[ZX279133_SMMU0_WORDS], type[ZX279133_SMMU0_WORDS];
+ 	int ret;
+ 
+@@ -3534,24 +3613,26 @@ static int zx279133_lan_vport_mode_write(struct zx279133_eth *eth, u16 vport,
+ 	memcpy(mf, zx279133_lan_vport_mf[vport - ZX279133_LAN_VPORT_FIRST],
+ 	       sizeof(mf));
+ 	if (wan) {
+-		mf[0] ^= ZX279133_LAN_VPORT_MF_WAN_FLIP;
++		mf[3] ^= ZX279133_LAN_VPORT_MF_WAN_FLIP;
+ 		mf[2] |= BIT(0);
+ 	}
+ 	ret = zx279133_mf_eram_entry_write(eth, vport, mf);
+ 	if (ret)
+ 		return ret;
+ 
++	mutex_lock(&eth->portout_lock);
+ 	ret = zx279133_smmu0_read(eth, addr, type, ARRAY_SIZE(type),
+ 				  ZX279133_SMMU0_CMD_READ);
+-	if (ret)
+-		return ret;
+-	if (wan)
+-		type[3] &= ~ZX279133_PORT_TYPE_LAN;
+-	else
+-		type[3] |= ZX279133_PORT_TYPE_LAN;
+-
+-	return zx279133_smmu0_write(eth, addr, type, ARRAY_SIZE(type),
+-				    ZX279133_SMMU0_CMD_WRITE);
++	if (!ret) {
++		if (wan)
++			type[3] &= ~ZX279133_PORT_TYPE_LAN;
++		else
++			type[3] |= ZX279133_PORT_TYPE_LAN;
++		ret = zx279133_smmu0_write(eth, addr, type, ARRAY_SIZE(type),
++					   ZX279133_SMMU0_CMD_WRITE);
++	}
++	mutex_unlock(&eth->portout_lock);
++	return ret;
+ }
+ 
+ static int zx279133_lan_vport_bringup(struct zx279133_eth *eth)
+@@ -3701,7 +3782,7 @@ static int zx279133_lan_port_bringup(struct zx279133_eth *eth)
+ 	ret = zx279133_spa_indirect_write(eth, 10, 19, 0x00040000);
+ 	if (ret)
+ 		return ret;
+-	ret = zx279133_mf_eram_attr_set(eth, 5, 0x00040000);
++	ret = zx279133_mf_eram_sync(eth, 5);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -4192,7 +4273,7 @@ static int zx279133_se_sdt_create(struct zx279133_eth *eth)
+ 			{ 7, 0xffff0140, 0x7801ffff, 0, 0 },
+ 			{ 8, 0, 0, 0, 0x80000000 },
+ 		};
+-		u32 ptype_base = zx279133_eram_base_of(ZX279133_PORT_TYPE_ERAM_SDT_ID);
++		u32 ptype_base = zx279133_eram_base_of(ZX279133_PORTOUT_ERAM_SDT_ID);
+ 		u32 idx;
+ 
+ 		if (!ptype_base)
+diff --git a/drivers/net/ethernet/zte/zx279133-switch.c b/drivers/net/ethernet/zte/zx279133-switch.c
+index 4df61d8..df7505e 100644
+--- a/drivers/net/ethernet/zte/zx279133-switch.c
++++ b/drivers/net/ethernet/zte/zx279133-switch.c
+@@ -27,6 +27,7 @@
+ #include <linux/device.h>
+ #include <linux/etherdevice.h>
+ #include <linux/ethtool.h>
++#include <linux/if_bridge.h>
+ #include <linux/iopoll.h>
+ #include <linux/mdio.h>
+ #include <linux/mii.h>
+@@ -218,6 +219,16 @@ struct zx279133_switch {
+ 	bool lan1_link_pub;
+ 	int lan1_speed_pub;
+ 	int lan1_duplex_pub;
++
++	/*
++	 * LAN 口之间的硬件转发（zx279133_switch_fwd_sync()）：各 DSA 口所在网桥的编号（dsa_bridge.num，0 是不在网桥里）、
++	 * STP 状态、网桥是否按 VLAN 过滤，与上一次写给 NP 的转发掩码。都在 rtnl 下改。
++	 */
++	unsigned int br_num[ZX279133_SWITCH_DSA_NUM_PORTS];
++	u8 stp_state[ZX279133_SWITCH_DSA_NUM_PORTS];
++	bool vlan_filtering[ZX279133_SWITCH_DSA_NUM_PORTS];
++	u32 fwd_mask[ZX279133_SWITCH_DSA_NUM_PORTS];
++	bool fwd_valid[ZX279133_SWITCH_DSA_NUM_PORTS];
+ };
+ 
+ static u32 zx279133_switch_nppt_read(struct zx279133_switch *priv, u32 offset)
+@@ -1511,6 +1522,101 @@ zx279133_switch_get_tag_protocol(struct dsa_switch *ds, int port,
+  */
+ static bool zx279133_9132_wan_type;
+ module_param_named(wan_type, zx279133_9132_wan_type, bool, 0644);
++
++/*
++ * LAN 口之间的硬件转发。同一个网桥里、STP 处于转发态、网桥不按 VLAN 过滤的口，在 NP 里互相放行，开学习与目的 MAC
++ * 查表：查表命中的已知单播由 NP 直接转（不经 CPU）；广播、组播与没命中的单播照旧上 CPU、由网桥在软件里转（NP 的
++ * 泛洪全关，同原厂；标签驱动不置 offload_fwd_mark）。不在网桥里、不在转发态的口，以及按 VLAN 过滤的网桥，口的帧全部
++ * 上 CPU（NP 的 VLAN 表不按网桥的 VLAN 写，硬件转发会越过网桥的 VLAN 隔离）。
++ *
++ * 查表要命中，SE 哈希表 SDT 9 里得有目的地址（原厂经网桥的 FDB 通知链写）。真机 2026-12-08 只置这几位时两个方向的
++ * 已知单播仍全部上 CPU，据此推断 NP 不自己学（SDT 9 与 SE 的学习计数 PPS +0x401d4/+0x401d8 未读；也可能是入口程序
++ * 先按源 MAC 查表、没命中就直接上 CPU）。这一步还没有同步，缺省关：开着只有风险——流卸载给出口主机写的 SDT 9 项
++ * 口号编码与原厂不同，查中了会转错口（评审 P1）。
++ *
++ * hw_fwd 可在运行时改，写下去立即对全部口重算：
++ *
++ *	echo 0 > /sys/module/zx279133_switch/parameters/hw_fwd
++ */
++static bool zx279133_switch_hw_fwd;
++/* 参数回调要找到交换实例：本机只有一个，注册 DSA 之后填、解绑时清，都在 rtnl 下 */
++static struct zx279133_switch *zx279133_switch_instance;
++
++static bool zx279133_switch_fwd_port_active(struct zx279133_switch *priv,
++					    int port)
++{
++	return priv->br_num[port] &&
++	       priv->stp_state[port] == BR_STATE_FORWARDING &&
++	       !priv->vlan_filtering[port];
++}
++
++/* 按网桥成员与 STP 状态重算每个用户口在 NP 里许转到哪些口，变了的才写。调用方持 rtnl。 */
++static void zx279133_switch_fwd_sync(struct zx279133_switch *priv)
++{
++	int p, q, ret;
++
++	ASSERT_RTNL();
++	if (!zx279133_lan_service_control_begin(priv->service)) {
++		/* 没写成，下一次重算时全部重写 */
++		for (p = ZX279133_SWITCH_DSA_PORT_MIN; p <= ZX279133_SWITCH_DSA_PORT_MAX; p++)
++			priv->fwd_valid[p] = false;
++		return;
++	}
++	for (p = ZX279133_SWITCH_DSA_PORT_MIN; p <= ZX279133_SWITCH_DSA_PORT_MAX; p++) {
++		u32 mask = 0;
++
++		if (zx279133_switch_hw_fwd &&
++		    zx279133_switch_fwd_port_active(priv, p))
++			for (q = ZX279133_SWITCH_DSA_PORT_MIN;
++			     q <= ZX279133_SWITCH_DSA_PORT_MAX; q++)
++				if (q != p && priv->br_num[q] == priv->br_num[p] &&
++				    zx279133_switch_fwd_port_active(priv, q))
++					mask |= BIT(ZX279133_SWITCH_DSA_PPU(q));
++		if (priv->fwd_valid[p] && priv->fwd_mask[p] == mask)
++			continue;
++		ret = zx279133_lan_service_port_fwd_set(priv->service,
++							ZX279133_SWITCH_DSA_PPU(p),
++							mask);
++		if (ret) {
++			dev_warn(priv->dev,
++				 "port %d: NP forwarding mask %#x not written (%d); its frames stay with the CPU\n",
++				 p, mask, ret);
++			priv->fwd_valid[p] = false;
++			continue;
++		}
++		dev_dbg(priv->dev, "port %d (PPU %d): NP forwards to PPU mask %#x\n",
++			p, ZX279133_SWITCH_DSA_PPU(p), mask);
++		priv->fwd_mask[p] = mask;
++		priv->fwd_valid[p] = true;
++	}
++	zx279133_lan_service_control_end(priv->service);
++}
++
++static int zx279133_switch_hw_fwd_param_set(const char *val,
++					    const struct kernel_param *kp)
++{
++	int ret = param_set_bool(val, kp);
++
++	if (ret)
++		return ret;
++	/* 内建驱动的命令行参数在开机早期就解析，那时还没有实例、不能拿 rtnl */
++	if (!READ_ONCE(zx279133_switch_instance))
++		return 0;
++	rtnl_lock();
++	if (zx279133_switch_instance)
++		zx279133_switch_fwd_sync(zx279133_switch_instance);
++	rtnl_unlock();
++	return 0;
++}
++
++static const struct kernel_param_ops zx279133_switch_hw_fwd_ops = {
++	.set = zx279133_switch_hw_fwd_param_set,
++	.get = param_get_bool,
++};
++module_param_cb(hw_fwd, &zx279133_switch_hw_fwd_ops, &zx279133_switch_hw_fwd,
++		0644);
++MODULE_PARM_DESC(hw_fwd,
++		 "1: bridged LAN ports get the vendor's learn/lookup/isolation bits in the NP (known unicast stays with the CPU until the FDB is synced into the NP); 0: none of them, all frames go through the CPU (default)");
+ MODULE_PARM_DESC(wan_type,
+ 		 "1: a DSA port that leaves the bridge becomes a WAN-typed NPPT port (the tree's rule); 0: leave the NPPT's port type alone (default)");
+ 
+@@ -1520,9 +1626,7 @@ static int zx279133_switch_port_bridge_join(struct dsa_switch *ds, int port,
+ 					     struct netlink_ext_ack *extack)
+ {
+ 	struct zx279133_switch *priv = ds->priv;
+-
+-	if (!zx279133_9132_wan_type)
+-		return 0;
++	int ret;
+ 
+ 	/* The CPU port is the SoC's own lane, not a jack: it has no PPU
+ 	 * whose type could be changed.
+@@ -1530,9 +1634,21 @@ static int zx279133_switch_port_bridge_join(struct dsa_switch *ds, int port,
+ 	if (port == ZX279133_SWITCH_DSA_CPU_PORT)
+ 		return 0;
+ 
+-	return zx279133_lan_service_port_wan_set(priv->service,
+-						  ZX279133_RTL8372N_TRANSPORT_VID_BASE + port,
+-						  false);
++	if (zx279133_9132_wan_type) {
++		ret = zx279133_lan_service_port_wan_set(priv->service,
++							ZX279133_RTL8372N_TRANSPORT_VID_BASE + port,
++							false);
++		if (ret)
++			return ret;
++	}
++	priv->br_num[port] = bridge.num;
++	/*
++	 * 口独立时 DSA 给的是转发态；加入网桥这一刻网桥还没推来它的 STP 状态，先当它不转发，等 port_stp_state_set()
++	 * 推来真实状态再算，免得这一瞬间就在 NP 里与别的口互相放行（真机 2026-12-08 开机时出现过）。
++	 */
++	priv->stp_state[port] = BR_STATE_DISABLED;
++	zx279133_switch_fwd_sync(priv);
++	return 0;
+ }
+ 
+ static void zx279133_switch_port_bridge_leave(struct dsa_switch *ds, int port,
+@@ -1540,15 +1656,16 @@ static void zx279133_switch_port_bridge_leave(struct dsa_switch *ds, int port,
+ {
+ 	struct zx279133_switch *priv = ds->priv;
+ 
+-	if (!zx279133_9132_wan_type)
+-		return;
+-
+ 	if (port == ZX279133_SWITCH_DSA_CPU_PORT)
+ 		return;
+ 
+-	zx279133_lan_service_port_wan_set(priv->service,
+-					  ZX279133_RTL8372N_TRANSPORT_VID_BASE + port,
+-					  true);
++	priv->br_num[port] = 0;
++	priv->vlan_filtering[port] = false;
++	zx279133_switch_fwd_sync(priv);
++	if (zx279133_9132_wan_type)
++		zx279133_lan_service_port_wan_set(priv->service,
++						  ZX279133_RTL8372N_TRANSPORT_VID_BASE + port,
++						  true);
+ }
+ 
+ /*
+@@ -1654,6 +1771,16 @@ static int zx279133_switch_port_vlan_filtering(struct dsa_switch *ds, int port,
+ 						bool vlan_filtering,
+ 						struct netlink_ext_ack *extack)
+ {
++	struct zx279133_switch *priv = ds->priv;
++
++	if (port == ZX279133_SWITCH_DSA_CPU_PORT)
++		return 0;
++	if (vlan_filtering && !priv->vlan_filtering[port])
++		dev_info(priv->dev,
++			 "port %d: the bridge filters VLANs; its traffic is forwarded by the CPU, not the NP\n",
++			 port);
++	priv->vlan_filtering[port] = vlan_filtering;
++	zx279133_switch_fwd_sync(priv);
+ 	return 0;
+ }
+ 
+@@ -1673,6 +1800,12 @@ static int zx279133_switch_port_vlan_del(struct dsa_switch *ds, int port,
+ static void zx279133_switch_port_stp_state_set(struct dsa_switch *ds, int port,
+ 						u8 state)
+ {
++	struct zx279133_switch *priv = ds->priv;
++
++	if (port == ZX279133_SWITCH_DSA_CPU_PORT)
++		return;
++	priv->stp_state[port] = state;
++	zx279133_switch_fwd_sync(priv);
+ }
+ 
+ /*
+@@ -2152,6 +2285,9 @@ static void zx279133_switch_dsa_unregister(void *data)
+ 
+ 	/* 先让 NPPT 不再把帧交给 conduit，再撤用户口（zx279133_switch_release() 上方的次序要求） */
+ 	zx279133_lan_service_set_dsa_active(priv->service, false);
++	rtnl_lock();
++	WRITE_ONCE(zx279133_switch_instance, NULL);
++	rtnl_unlock();
+ 	dsa_unregister_switch(priv->ds);
+ 	priv->dsa_registered = false;
+ }
+@@ -2183,6 +2319,9 @@ static int zx279133_switch_dsa_register(struct device *dev,
+ 	}
+ 
+ 	priv->dsa_registered = true;
++	rtnl_lock();
++	WRITE_ONCE(zx279133_switch_instance, priv);
++	rtnl_unlock();
+ 	ret = devm_add_action_or_reset(dev, zx279133_switch_dsa_unregister, priv);
+ 	if (ret)
+ 		return ret;
+diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
+index ded4d9b..f32acc4 100644
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1519,6 +1519,13 @@ struct zx279133_eth {
+ 	bool lan_mmio_enabled;
+ 	/* Serializes multi-register NP indirect table accesses. */
+ 	struct mutex np_ind_lock;
++	/* 串起 MF 口属性字 19 的读改写（zx279133_mf_port_attr_update()） */
++	struct mutex mf_attr_lock;
++	/*
++	 * 串起 SDT 6（口出表）项的读改写：LAN 口之间的转发掩码（rtnl 与 lan_control_lock 下）与 LAN 口改 WAN 类型
++	 * （datapath_lock 下，sysfs 的 wan_ports 不持 rtnl）各改同一项的不同位
++	 */
++	struct mutex portout_lock;
+ 	/* Serializes read-modify-write of shared WANID table entries. */
+ 	struct mutex wanid_lock;
+ 	struct zx279133_wanid_slot wanid[ZX279133_WANID_COUNT];
+@@ -1675,6 +1682,7 @@ int zx279133_vlan_runtime_prepare(struct zx279133_eth *eth);
+ int zx279133_wan_port_bringup(struct zx279133_eth *eth);
+ void zx279133_program_spa_uc_macs(struct zx279133_eth *eth);
+ int zx279133_lan_vport_wan_set(struct zx279133_eth *eth, u16 vport, bool wan);
++int zx279133_np_lan_fwd_set(struct zx279133_eth *eth, u32 ppu, u32 fwd_mask);
+ void zx279133_rx_mode_work(struct work_struct *work);
+ void zx279133_program_spa_cpu_mac(struct zx279133_eth *eth,
+ 				  const unsigned char *addr);
