@@ -1,0 +1,29 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] net: dsa: tag_zx279133: 收包不置 offload_fwd_mark，LAN 口之间由网桥在软件里转发
+
+标签驱动给每个收进来的帧置 offload_fwd_mark，告诉网桥“硬件已经转发过”，网桥就不在软件里把它转给同一交换域的别的口；而交换驱动的 port_bridge_join() 什么也不编程，NP 在本机上也不在口之间转发。结果是 LAN 口之间完全不通。2026-12-08 真机（试验 wired-lan1，2.5G 口用 RTL8221B 的 PCS 环回造链路）：lan1 在 br-lan 里、状态 forwarding，主机从 lan2 那一路发 10 个广播，lan1 的发包计数、XMAC0 的发包计数都不动；lan1 移出网桥时口 5 收进来的帧只进 CPU、不出 lan2；主机在 lan2 一路发 20 个广播时 lan3、lan4 的 SMAC 统计块一个字都没变（这两口当时没有链路，只算旁证）。去掉这个标记，网桥按软件转发 LAN 口之间的帧。
+
+类别：长远可用方案的第一步（功能先对：口间转发经 CPU）。硬件转发（NP 的 L2 表、泛洪组、口隔离接成 DSA 的 bridge join/leave，届时再按 hwdom 置标记）登记在 docs/TASKS.md「LAN 口之间的转发由谁做」。根因归属：我方（标记照 SR1010 的外接交换芯片写，本机的 NP 没有对应的转发配置）；确定度：网桥不转发已实测，千兆口之间 NP 不转发只有旁证（没有第二个有链路的千兆口）。适用范围：板型专用（F7615MV3 的 ZX279133 NP 配置）。验证：主机侧编译；真机（试验 wired-lan1 起，2026-12-08/09，2.5G 口 PCS 环回 + iTV 口，模拟条件）：lan1 与 lan2 之间的帧由网桥在软件里转（475 的说明里两个方向的单播都上 CPU、由网桥转出），之后 475、476 的硬件转发在这个基础上测；两个物理口之间的互通与吞吐等 2.5G 口接真对端时测。（更正：先前写“待上机”。）
+
+---
+diff --git a/net/dsa/tag_zx279133_rtl8372n.c b/net/dsa/tag_zx279133_rtl8372n.c
+index 6c6478d..b7e7bf5 100644
+--- a/net/dsa/tag_zx279133_rtl8372n.c
++++ b/net/dsa/tag_zx279133_rtl8372n.c
+@@ -74,7 +74,15 @@ zx279133_rtl8372n_rcv(struct sk_buff *skb, struct net_device *netdev)
+ 	} else {
+ 		__vlan_hwaccel_clear_tag(skb);
+ 	}
+-	dsa_default_offload_fwd_mark(skb);
++	/*
++	 * No offload_fwd_mark: nothing programs the NP to forward between the
++	 * LAN ports (port_bridge_join() is empty), and on the F7615MV3 it does
++	 * not - a broadcast from one jack reaches the CPU and no other jack
++	 * (2026-12-08: XMAC0 and the other SMACs' transmit counters stood still
++	 * while the host flooded lan2).  With the mark the Linux bridge took
++	 * every frame as already forwarded and the ports could not reach each
++	 * other at all; without it the bridge forwards in software.
++	 */
+ 
+ 	return skb;
+ }

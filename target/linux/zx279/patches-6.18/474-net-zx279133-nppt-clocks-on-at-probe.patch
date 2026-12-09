@@ -1,0 +1,155 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] net: ethernet: zte: zx279133: NPPT 的时钟在 probe 里、可推迟的资源都取到之后打开
+
+NPPT 的六路时钟原来在第一次 zx279133_hardware_prepare() 时才 clk_bulk_prepare_enable()，而 probe 在那之前已经访问 XPCS（xpcs_create_fwnode() 读 ID、xpcs_config_eee_mult_fact()）等寄存器。这几路门里的 pclk、mac-wclk（TOPCRM 0x48 的 bit 2、bit 12）与 PON 一侧的驱动共用，开机就开着、带 CLK_IGNORE_UNUSED，计数是 0：别的消费者在自己的 probe 里开了又因推迟而由 devm 关掉时，计数从 1 降到 0、门真被关上，NPPT 推迟后的 probe 再访问寄存器，整机无声停住，看门狗复位成循环（光口试验 pon-e、pon-e2 实测，两次 pstore 都停在 2.1 s；证据 zte-f7615mv3 的 captures/20261208-pon-e/raw/）。改成 probe 里打开、NPPT 自己持有一份计数，hardware_prepare() 接着用它；probe 失败时由 devm 动作放掉，NP 配过之后解绑则让门开着、计数留着（IDM 与 NP 可能还有 AXI 读写在路上，关门要先等应答，nppt_clock_gate 那条路才等；原厂运行期也从不关这几路门；代价是每解绑、重绑一次就多留一份使能计数，之后 nppt_clock_gate 再也关不掉门）；nppt_clock_gate 口全关关时钟、再准备时重开，都只动 NPPT 自己的这一份（clocks_on 记着）。打开的位置有次序要求：在所有可能推迟的资源（中断、SerDes PHY、两个 XPCS 的 MDIO 设备、nvmem 里的出厂 MAC）都取到之后、第一次访问 XPCS（xpcs_create_fwnode() 读 ID）之前；出厂 MAC 的读取为此挪到打开时钟之前。放得更早的话，NPPT 自己在这些资源上推迟时 devm 会把刚开的门再关上，没有别的持有者时就是同一种关门。不用 CLK_IS_CRITICAL：那样废掉 nppt_clock_gate（434），也盖住各消费者自己没持计数的错误。
+
+类别：长远可用方案（时钟的持有与寄存器访问的先后对齐）。根因归属：我方（NPPT 访问寄存器时没持有自己的时钟计数，依赖开机留下的门状态）。确定度：根因由光口一线单变量对照实测（他们的驱动改成 start 时才开时钟后开机正常）；本补丁是 NPPT 一侧的防线。适用范围：板型专用到 SoC（ZX279133 的 NPPT 与 PON 共用门控）。验证：主机侧编译（内核 -Werror）；随试验 wired-lan2、wired-nat、wired3 上机（2026-12-09），LAN 照常：wired3 上 lanreg 的 netbench 与主线持平（up1 938.6、down1 931.8、1472 B UDP 947.1 Mbit/s 丢 0.02%，captures/20261209-wired3/）。解绑路径没上机。（更正：先前写“待上机核 LAN 不退化”。）
+---
+diff --git a/drivers/net/ethernet/zte/zx279133-main.c b/drivers/net/ethernet/zte/zx279133-main.c
+index e92844c..d617cc7 100644
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -103,6 +103,21 @@ static void zx279133_mdio_device_put(void *data)
+ 	mdio_device_put(data);
+ }
+ 
++/*
++ * probe 失败时放掉打开的时钟；nppt_clock_gate 口全关时已经关过的（clocks_on 假）不再关。NP 配过（nppt_ready）之后解绑
++ * 则让门开着、计数留着：IDM 的环与 NP 这时可能还有 AXI 读写在路上，关门要先等它们有应答（nppt_clock_gate 那条路的
++ * 条件），解绑这条路不等；原厂运行期也从不关这几路门。
++ */
++static void zx279133_clocks_release(void *data)
++{
++	struct zx279133_eth *eth = data;
++
++	if (eth->clocks_on && !eth->nppt_ready) {
++		WRITE_ONCE(eth->clocks_on, false);
++		clk_bulk_disable_unprepare(ARRAY_SIZE(eth->clocks), eth->clocks);
++	}
++}
++
+ static void zx279133_phylink_destroy(void *data)
+ {
+ 	phylink_destroy(data);
+@@ -692,7 +707,7 @@ int zx279133_hardware_prepare(struct zx279133_eth *eth)
+ 		return 0;
+ 
+ 	/*
+-	 * IDM CCI 在第一次准备时打开，之后一直开着。时钟在第一次准备时打开，缺省也一直开着，同原厂：原厂运行期从不关 NPPT 的这几路门控（plat_132.ko 的 pon_soc_pon_*_clk_init() 只置位；原厂运行内核里它们的 enable、prepare 计数都是 0，docs/07 ①），原厂的自动低功耗路径也不关 NPPT（只轮询 PPU 空）。模块参数 nppt_clock_gate 打开时，口全关时由 zx279133_hardware_teardown() 关时钟，这里再打开。门控着的 NPPT 被访问会把整机拖住、不出任何打印（F7615MV3 第六轮 ramoops-002：准备失败的错误路径关了时钟，0.8 ms 后读 NPPT+0xb8，整机无声），所以时钟关着时 hardware_prepared 一定是假。
++	 * IDM CCI 在第一次准备时打开，之后一直开着。时钟在 probe 里、所有可能推迟的资源都取到之后打开（zx279133_eth_probe()），缺省一直开着，同原厂：原厂运行期从不关 NPPT 的这几路门控（plat_132.ko 的 pon_soc_pon_*_clk_init() 只置位；原厂运行内核里它们的 enable、prepare 计数都是 0，docs/07 ①），原厂的自动低功耗路径也不关 NPPT（只轮询 PPU 空）。模块参数 nppt_clock_gate 打开时，口全关时由 zx279133_hardware_teardown() 关时钟，这里再打开。门控着的 NPPT 被访问会把整机拖住、不出任何打印（F7615MV3 第六轮 ramoops-002：准备失败的错误路径关了时钟，0.8 ms 后读 NPPT+0xb8，整机无声），所以时钟关着时 hardware_prepared 一定是假。
+ 	 */
+ 	if (!eth->idm_cci_on) {
+ 		ret = zx279133_idm_cci_enable(eth);
+@@ -1082,6 +1097,7 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+ 	struct net_device *ndev;
+ 	struct zx279133_eth *eth;
+ 	struct device_node *pcs_np;
++	struct device_node *lan_pcs_np;
+ 	struct device_node *bmu_np;
+ 	struct device_node *se_hash_np;
+ 	struct device_node *idm_np;
+@@ -1345,25 +1361,17 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+ 		return ret;
+ 	}
+ 
+-	eth->xpcs = xpcs_create_fwnode(of_fwnode_handle(pcs_np));
+-	of_node_put(pcs_np);
+-	if (IS_ERR(eth->xpcs))
+-		return dev_err_probe(dev, PTR_ERR(eth->xpcs),
+-				     "failed to create XPCS handle\n");
+-	ret = devm_add_action_or_reset(dev, zx279133_xpcs_destroy, eth->xpcs);
+-	if (ret)
+-		return ret;
+-
+ 	/*
+ 	 * The LAN lane's PCS, optional: a board whose outerphy hangs off XMAC0
+ 	 * names it, and zx279133_eth0_xmac=0 needs it to be the PCS of the MAC
+ 	 * it just moved.  Not fatal when absent - the parameter's default does
+ 	 * not use it, and every older DT still probes.
+ 	 */
+-	pcs_np = of_parse_phandle(dev->of_node, "zte,lan-pcs-handle", 0);
+-	if (pcs_np) {
+-		eth->xpcs_lan_mdiodev = fwnode_mdio_find_device(of_fwnode_handle(pcs_np));
++	lan_pcs_np = of_parse_phandle(dev->of_node, "zte,lan-pcs-handle", 0);
++	if (lan_pcs_np) {
++		eth->xpcs_lan_mdiodev = fwnode_mdio_find_device(of_fwnode_handle(lan_pcs_np));
+ 		if (!eth->xpcs_lan_mdiodev) {
++			of_node_put(lan_pcs_np);
+ 			of_node_put(pcs_np);
+ 			return dev_err_probe(dev, -EPROBE_DEFER,
+ 					     "LAN XPCS MDIO device is unavailable\n");
+@@ -1371,11 +1379,60 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+ 		ret = devm_add_action_or_reset(dev, zx279133_mdio_device_put,
+ 					       eth->xpcs_lan_mdiodev);
+ 		if (ret) {
++			of_node_put(lan_pcs_np);
+ 			of_node_put(pcs_np);
+ 			return ret;
+ 		}
+-		eth->xpcs_lan = xpcs_create_fwnode(of_fwnode_handle(pcs_np));
++	}
++
++	/* 出厂 MAC 在 nvmem 里，取它可能推迟，所以放在打开时钟之前 */
++	ret = of_get_ethdev_address(dev->of_node, ndev);
++	if (ret == -EPROBE_DEFER ||
++	    (ret && of_property_present(dev->of_node, "nvmem-cells"))) {
++		of_node_put(lan_pcs_np);
+ 		of_node_put(pcs_np);
++		return dev_err_probe(dev, ret, "failed to read factory MAC address\n");
++	}
++	if (ret)
++		eth_hw_addr_random(ndev);
++
++	/*
++	 * 可能推迟的资源（中断、SerDes PHY、两个 XPCS 的 MDIO 设备、nvmem 里的 MAC）都取到之后、第一次访问 XPCS
++	 * （下面的 xpcs_create_fwnode() 读 ID）之前打开时钟，NPPT 从此持有一份计数，hardware_prepare() 接着用它。
++	 * 这几路门里的 pclk、mac-wclk 与 PON 一侧的驱动共用、开机就开着、计数从 0 起：别的消费者开了又关
++	 * （devm 撤销、推迟 probe）会把计数降到 0、真关掉门，这时访问 NPPT、XPCS 整机无声停住、看门狗复位成循环
++	 * （F7615MV3 光口试验 pon-e、pon-e2 实测，zte-f7615mv3 的 captures/20261208-pon-e/raw/）。打开放在可推迟的
++	 * 资源之后，是为了 NPPT 自己推迟时不会开了又关、制造同一种关门。
++	 */
++	ret = clk_bulk_prepare_enable(ARRAY_SIZE(eth->clocks), eth->clocks);
++	if (ret) {
++		of_node_put(lan_pcs_np);
++		of_node_put(pcs_np);
++		return dev_err_probe(dev, ret, "failed to enable clocks\n");
++	}
++	WRITE_ONCE(eth->clocks_on, true);
++	ret = devm_add_action_or_reset(dev, zx279133_clocks_release, eth);
++	if (ret) {
++		of_node_put(lan_pcs_np);
++		of_node_put(pcs_np);
++		return ret;
++	}
++
++	eth->xpcs = xpcs_create_fwnode(of_fwnode_handle(pcs_np));
++	of_node_put(pcs_np);
++	if (IS_ERR(eth->xpcs)) {
++		of_node_put(lan_pcs_np);
++		return dev_err_probe(dev, PTR_ERR(eth->xpcs),
++				     "failed to create XPCS handle\n");
++	}
++	ret = devm_add_action_or_reset(dev, zx279133_xpcs_destroy, eth->xpcs);
++	if (ret) {
++		of_node_put(lan_pcs_np);
++		return ret;
++	}
++	if (lan_pcs_np) {
++		eth->xpcs_lan = xpcs_create_fwnode(of_fwnode_handle(lan_pcs_np));
++		of_node_put(lan_pcs_np);
+ 		if (IS_ERR(eth->xpcs_lan))
+ 			return dev_err_probe(dev, PTR_ERR(eth->xpcs_lan),
+ 					     "failed to create the LAN XPCS\n");
+@@ -1456,12 +1513,6 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+ 			     NETDEV_XDP_ACT_XSK_ZEROCOPY;
+ 	ndev->min_mtu = ETH_MIN_MTU;
+ 	ndev->max_mtu = ZX279133_MAX_MTU;
+-	ret = of_get_ethdev_address(dev->of_node, ndev);
+-	if (ret == -EPROBE_DEFER ||
+-	    (ret && of_property_present(dev->of_node, "nvmem-cells")))
+-		return dev_err_probe(dev, ret, "failed to read factory MAC address\n");
+-	if (ret)
+-		eth_hw_addr_random(ndev);
+ 	netif_carrier_off(ndev);
+ 
+ 	netif_napi_add(ndev, &eth->napi, zx279133_idm_rx_poll);

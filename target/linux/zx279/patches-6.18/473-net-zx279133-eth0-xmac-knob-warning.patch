@@ -1,0 +1,53 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] net: ethernet: zte: zx279133: 改正 zx279133_eth0_xmac 的说明，取 0 时告警
+
+模块参数 zx279133_eth0_xmac 把 eth0 的 MAC 窗口在 XMAC1（缺省）与 XMAC0 之间切换，是在还不知道 XMAC0 是什么的时候加的实验开关，说明写着“0 = XMAC0，2.5G 口有流量时计数的那个窗口”。XMAC0 是 2.5G 口（原厂 mac 4）的 MAC，由交换驱动当作 lan1 驱动：取 0 时两个驱动编程同一个 MAC。改正注释与参数说明，取 0 时在 eth0 选 PCS 的地方告警一次；开关本身的去留登记在 docs/TASKS.md。
+
+类别：长远可用方案（说明照实、误用醒目）。根因归属：我方（旧实验开关的前提错了）。适用范围：板型专用。验证：主机侧编译。
+
+---
+diff --git a/drivers/net/ethernet/zte/zx279133-mac.c b/drivers/net/ethernet/zte/zx279133-mac.c
+index 14c15ed..ffb270c 100644
+--- a/drivers/net/ethernet/zte/zx279133-mac.c
++++ b/drivers/net/ethernet/zte/zx279133-mac.c
+@@ -16,16 +16,12 @@
+ /*
+  * Which XMAC window the NPPT netdev's MAC block is.
+  *
+- * 1 = XMAC1 is what this driver has always driven, and it is the window that
+- * read all zero in the boot that carried traffic through the panel LAN1 jack
+- * (docs/92 14). 0 = XMAC0 is the window that did count there, and the one the
+- * vendor's own port-attribute table pairs with the outerphy RTL8226
+- * (xmac0_to_extend -> port_attr_def_src_is_extend_port_flag_set(5, 1)).
+- *
+- * It is a switch and not a replacement because nothing has ever been built
+- * with eth0 on XMAC0: the RAM kit is the measurement, and zx279133-switch.c
+- * programs this same window for its own LAN path, so the four working jacks
+- * have to be re-walked before either value can be called right.
++ * 1 (the default) = XMAC1, the PON side's MAC and eth0's own.  0 = XMAC0,
++ * which on the F7615MV3 is the 2.5G jack's MAC (the vendor's "mac 4",
++ * xmac0_to_extend) and is driven by zx279133-switch as lan1: with 0 both
++ * drivers program the same MAC, so it is for experiments with lan1 down
++ * only.  The knob predates knowing what XMAC0 is; its removal is listed in
++ * docs/TASKS.md.
+  *
+  * The kernel command line form is <module>.<parameter>, and the parameter's
+  * name is the one module_param() was given - so it is:
+@@ -40,7 +36,7 @@
+  */
+ static u8 zx279133_eth0_xmac = 1;
+ module_param(zx279133_eth0_xmac, byte, 0644);
+-MODULE_PARM_DESC(zx279133_eth0_xmac, "eth0's MAC window: 1 = XMAC1 (as always), 0 = XMAC0 (the window that counts when the 2.5G jack carries traffic)");
++MODULE_PARM_DESC(zx279133_eth0_xmac, "eth0's MAC window: 1 = XMAC1 (default), 0 = XMAC0, the 2.5G jack's MAC that zx279133-switch drives as lan1 (experiments with lan1 down only)");
+ 
+ /*
+  * Which PCS serves eth0, given the MAC window zx279133_eth0_xmac selected.
+@@ -69,6 +65,8 @@ zx279133_mac_select_pcs(struct phylink_config *config,
+ 		return ERR_PTR(-EOPNOTSUPP);
+ 
+ 	if (!zx279133_eth0_xmac) {
++		dev_warn_once(eth->dev,
++			      "zx279133_eth0_xmac=0 puts eth0 on XMAC0, which zx279133-switch drives as the 2.5G jack (lan1): the two drivers will fight over it\n");
+ 		if (!eth->xpcs_lan)
+ 			return ERR_PTR(-EOPNOTSUPP);
+ 		return xpcs_to_phylink_pcs(eth->xpcs_lan);

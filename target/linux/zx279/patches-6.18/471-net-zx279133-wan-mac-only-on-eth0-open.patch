@@ -1,0 +1,264 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] net: ethernet: zte: zx279133: eth0 的 MAC 一侧只在 eth0 打开时备，LAN 数据面不再碰 PON SerDes
+
+数据面的准备（zx279133_hardware_prepare()，交换驱动 probe 时经 datapath_get 就会做）原来一并做了 eth0 的 MAC 一侧：开 route（PON SerDes 接到 XMAC1：NPPT+0x19c bit 0、PON 窗口 +0x80 写 0、NPPT+0x2438 清 XMAC1 位）、关 XMAC1、把 PON SerDes 按 eth0 的 phy-mode 上电成 SGMII。LAN 的数据面（NP、IDM、千兆口的 SMAC0..3、2.5G 口的 XMAC0）不经 XMAC1 与 PON SerDes，这样做只会让 PON SerDes 一开机就被占成 SGMII，与 PON 一侧的 XG-PON 模式互斥。改成：这三步拆进 zx279133_wan_mac_prepare()，只在 eth0 打开时做（先选 SerDes 模式，PON 一侧以 XG-PON 占着 PON SerDes、PHY 驱动拒绝换模式时直接返回，路由与 XMAC1 都不动；PHY 驱动返回 -EBUSY 这一行为来自光口一线的 PON SerDes 补丁 488，本补丁单独用时 set_mode 不会拒绝，这一支先后依赖 488），eth0 关时、拆硬件时由 zx279133_wan_mac_unprepare() 撤掉（关 XMAC1、放开 XPCS1 旁路、给 PON SerDes 断电、关 route）；mac_prepare 换 SerDes 模式也只在 eth0 的 MAC 一侧备好时做。没人打开 eth0 时 route 保持关、PON SerDes 保持开机时的状态，留给 PON 一侧按 XG-PON 配（docs/15 第 7 节 D 步，光口一线接着做 SerDes 的 XG-PON 配置）。
+
+类别：长远可用方案。根因归属：我方（把 WAN 口的 MAC 一侧当成了共享数据面的一部分）；确定度：代码路径亲验（LAN 收发路径不读 PON SerDes 与 route 的状态）。TM 初始化里 UOPC 的 tcont 命令要 PON SerDes 在电才完成（docs/07 ⑤ 的旧观测），第一次准备时 SerDes 是开机留下的状态、本补丁不改它，再准备不重做 TM，与改前相同。本补丁之后数据面的准备不再给 SerDes 上电、eth0 关时还会断电，关机路径也不再补上电：OpenWrt 之间 kexec 时下一个内核第一次准备可能撞上 tcont −110（docs/07 ⑤），关机路径的注释照此改写，风险登记在 docs/TASKS.md「网口余下的上机核对」②。适用范围：板型专用（F7615MV3 的 PON SerDes 走 XG-PON）。验证：主机侧编译（内核 -Werror）；真机 2026-12-08（试验 wired-lan1，与 470 一起）：开机后 LAN 照常（千兆口 SSH、2.5G 口环回收发），dmesg 里没有 PON SerDes 上电成 SGMII，WAN 路由寄存器保持开机值（0x1900019c = 0、0x19002438 = 0x3、0x17000080 = 3）；eth0 打开、关闭那条路径还没上机。
+---
+diff --git a/drivers/net/ethernet/zte/zx279133-mac.c b/drivers/net/ethernet/zte/zx279133-mac.c
+index 57a74b0..14c15ed 100644
+--- a/drivers/net/ethernet/zte/zx279133-mac.c
++++ b/drivers/net/ethernet/zte/zx279133-mac.c
+@@ -422,7 +422,8 @@ static int zx279133_mac_prepare(struct phylink_config *config,
+ 	int restore_ret;
+ 	int ret;
+ 
+-	if (!eth->hardware_prepared || eth->serdes_interface == interface)
++	if (!eth->hardware_prepared || !eth->wan_mac_prepared ||
++	    eth->serdes_interface == interface)
+ 		return 0;
+ 	if (interface != PHY_INTERFACE_MODE_2500BASEX &&
+ 	    interface != PHY_INTERFACE_MODE_SGMII)
+diff --git a/drivers/net/ethernet/zte/zx279133-main.c b/drivers/net/ethernet/zte/zx279133-main.c
+index ce08d8d..e92844c 100644
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -632,14 +632,11 @@ void zx279133_nppt_vendor_reconfigure(struct zx279133_eth *eth)
+ }
+ 
+ /*
+- * 准备失败时（probe 失败也走这里）只关 SIPC 收包，route 开过的再关 route；NP/TM 的配置不写回交接时的值（zx279133_hardware_unprepare() 上方的说明）。NP 没准备完时 nppt_ready 还是假，下一次准备从 NPPT 全局软复位重来；准备完之后的失败（VLAN、SerDes）留着配置，下一次只重做 MAC 一侧。时钟与 CCI 不关。
++ * 准备失败时（probe 失败也走这里）只关 SIPC 收包；NP/TM 的配置不写回交接时的值（zx279133_hardware_unprepare() 上方的说明）。NP 没准备完时 nppt_ready 还是假，下一次准备从 NPPT 全局软复位重来；准备完之后的失败（VLAN）留着配置。时钟与 CCI 不关。
+  */
+-static void zx279133_hardware_prepare_unwind(struct zx279133_eth *eth,
+-					     bool route_on)
++static void zx279133_hardware_prepare_unwind(struct zx279133_eth *eth)
+ {
+ 	zx279133_sipc_rx_set(eth, false);
+-	if (route_on)
+-		zx279133_route_set(eth, false);
+ }
+ 
+ /*
+@@ -685,11 +682,10 @@ static int zx279133_np_tm_configure(struct zx279133_eth *eth)
+ }
+ 
+ /*
+- * 准备硬件。NP/TM 的配置只写一次（zx279133_np_tm_configure()，之后 nppt_ready 真）：它开头的 NPPT 全局软复位会抹掉 NPPT 里 9132 的全部配置（协议动作表、出口映射、隔离矩阵、交换驱动写的四个口 MAC），交换驱动又只在 probe 时写一次。拆硬件（zx279133_hardware_unprepare()）只停 MAC 一侧、配置不写回，所以拆过之后再准备只把 MAC 一侧带回来：route、VLAN 表、XMAC、PON SerDes、PTP。
++ * 准备硬件。NP/TM 的配置只写一次（zx279133_np_tm_configure()，之后 nppt_ready 真）：它开头的 NPPT 全局软复位会抹掉 NPPT 里 9132 的全部配置（协议动作表、出口映射、隔离矩阵、交换驱动写的四个口 MAC），交换驱动又只在 probe 时写一次。拆硬件（zx279133_hardware_unprepare()）只停运行期的部分、配置不写回，所以拆过之后再准备只带回 VLAN 表与 PTP；eth0 的 MAC 一侧（route、XMAC1、PON SerDes）不在这里，由 zx279133_wan_mac_prepare() 在 eth0 打开时备。
+  */
+ int zx279133_hardware_prepare(struct zx279133_eth *eth)
+ {
+-	bool route_on = false;
+ 	int ret;
+ 
+ 	if (READ_ONCE(eth->hardware_prepared))
+@@ -717,45 +713,80 @@ int zx279133_hardware_prepare(struct zx279133_eth *eth)
+ 			goto err_unwind;
+ 		eth->nppt_ready = true;
+ 	}
+-	zx279133_route_set(eth, true);
+-	route_on = true;
+ 	ret = zx279133_vlan_runtime_prepare(eth);
+ 	if (ret)
+ 		goto err_unwind;
+-	zx279133_xmac_set_enabled(eth, false);
++	eth->hardware_prepared = true;
++	zx279133_ptp_start(eth);
+ 
+-	/* A failed stop may leave the generic PHY power reference held. Retry
+-	 * the power-off before programming a new mode so the provider callback
+-	 * cannot be skipped by the following power-on.
++	return 0;
++
++err_unwind:
++	zx279133_hardware_prepare_unwind(eth);
++	return ret;
++}
++
++/*
++ * eth0 的 MAC 一侧：route 把 PON SerDes 接到 XMAC1，PON SerDes 按 eth0 的 phy-mode（SGMII）上电。只在 eth0 打开时做、关时撤掉（zx279133_wan_mac_unprepare()）：LAN 的数据面（NP、IDM、SMAC0..3 与 2.5G 口的 XMAC0）不经 XMAC1 与 PON SerDes，没人打开 eth0 时 route 保持关、PON SerDes 保持开机时的状态，留给 PON 一侧按 XG-PON 配。调用方持 datapath_lock，数据面已准备。
++ */
++int zx279133_wan_mac_prepare(struct zx279133_eth *eth)
++{
++	int ret;
++
++	if (eth->wan_mac_prepared)
++		return 0;
++	/*
++	 * 先选 SerDes 模式：PON 一侧以 XG-PON 占着 PON SerDes 时 PHY 驱动在这里拒绝（-EBUSY），
++	 * 这时路由、XMAC1 都还没动，直接返回，PON SerDes 不会被瞬间切到 XMAC1。
+ 	 */
++	ret = phy_set_mode_ext(eth->serdes, PHY_MODE_ETHERNET,
++			       eth->host_interface);
++	if (ret)
++		return ret;
++	zx279133_route_set(eth, true);
++	zx279133_xmac_set_enabled(eth, false);
++	/* 上一次停时断电失败会留着 PHY 框架的上电引用：先断电，免得下面的上电跳过驱动回调 */
+ 	if (eth->serdes_powered) {
+ 		ret = phy_power_off(eth->serdes);
+ 		if (ret)
+-			goto err_unwind;
++			goto err_route;
+ 		eth->serdes_powered = false;
+ 	}
+-
+-	ret = phy_set_mode_ext(eth->serdes, PHY_MODE_ETHERNET,
+-			       eth->host_interface);
+-	if (ret)
+-		goto err_unwind;
+-
+ 	ret = phy_power_on(eth->serdes);
+ 	if (ret)
+-		goto err_unwind;
++		goto err_route;
+ 	eth->serdes_powered = true;
+ 	eth->serdes_interface = eth->host_interface;
+ 	usleep_range(2000, 2500);
+-	eth->hardware_prepared = true;
+-	zx279133_ptp_start(eth);
+-
++	eth->wan_mac_prepared = true;
+ 	return 0;
+ 
+-err_unwind:
+-	zx279133_hardware_prepare_unwind(eth, route_on);
++err_route:
++	zx279133_route_set(eth, false);
+ 	return ret;
+ }
+ 
++/* zx279133_wan_mac_prepare() 的反面：关 XMAC1、放开 XPCS1 旁路、给 PON SerDes 断电、关 route */
++void zx279133_wan_mac_unprepare(struct zx279133_eth *eth)
++{
++	int ret;
++
++	if (!eth->wan_mac_prepared)
++		return;
++	zx279133_xmac_set_enabled(eth, false);
++	if (eth->xpcs_runtime_held)
++		zx279133_xpcs_set_bypass(eth, false);
++	ret = phy_power_off(eth->serdes);
++	if (ret) {
++		dev_err(eth->dev, "failed to power off SerDes: %d\n", ret);
++	} else {
++		eth->serdes_powered = false;
++		eth->serdes_interface = PHY_INTERFACE_MODE_NA;
++	}
++	zx279133_route_set(eth, false);
++	eth->wan_mac_prepared = false;
++}
++
+ /*
+  * 先让 hardware_prepared 变假、再动硬件，并与读者互斥：持 lan_mmio_lock 挡住交换驱动经 nppt_read/nppt_write 的访问，持 tx_lock 挡住发送、超时与回收，synchronize_net() 等已过检查的软中断读者走完。调用方持 datapath_lock（调试控制台、流卸载、wanid 等读者在它下面检查）。
+  */
+@@ -770,29 +801,17 @@ void zx279133_hardware_prepared_clear(struct zx279133_eth *eth)
+ }
+ 
+ /*
+- * 拆硬件只停 MAC 一侧：清 hardware_prepared（与读者互斥）、停 PTP、关 XMAC、清流卸载（连硬件里的表项）、放开 XPCS 旁路、给 PON SerDes 断电、关 route。NP/TM 的配置、IDM 的环、时钟与 IDM CCI 都原样留着，不写回交接时的值（原厂没有写回的路径，与 432 去掉的 PLL 写回同一类），再准备时 zx279133_hardware_prepare() 只把这几步带回来、不重做 TM/NP：406 之前的再准备重跑 TM prepare，在 PON SerDes 上电之前重发 UOPC 的 tcont 命令，而 SerDes 断电时这条命令不完成，F7615MV3 上重放的四次都因此返回 -ETIMEDOUT（逐步判别：拆硬件的各步里只有给 SerDes 断电之后命令不完成，上电后自己完成；zte-f7615mv3 的 docs/07 ⑤）。原厂也只在模块加载时发这条命令。调用方持 datapath_lock，先停 NAPI、中断与 CPU 发送，关 SIPC 收包。
++ * 拆硬件只停 MAC 一侧：清 hardware_prepared（与读者互斥）、停 PTP、清流卸载（连硬件里的表项）；eth0 的 MAC 一侧备过的再撤掉（zx279133_wan_mac_unprepare()：关 XMAC1、放开 XPCS 旁路、给 PON SerDes 断电、关 route）。NP/TM 的配置、IDM 的环、时钟与 IDM CCI 都原样留着，不写回交接时的值（原厂没有写回的路径，与 432 去掉的 PLL 写回同一类），再准备时 zx279133_hardware_prepare() 只把这几步带回来、不重做 TM/NP：406 之前的再准备重跑 TM prepare，在 PON SerDes 上电之前重发 UOPC 的 tcont 命令，而 SerDes 断电时这条命令不完成，F7615MV3 上重放的四次都因此返回 -ETIMEDOUT（逐步判别：拆硬件的各步里只有给 SerDes 断电之后命令不完成，上电后自己完成；zte-f7615mv3 的 docs/07 ⑤）。原厂也只在模块加载时发这条命令。调用方持 datapath_lock，先停 NAPI、中断与 CPU 发送，关 SIPC 收包。
+  */
+ void zx279133_hardware_unprepare(struct zx279133_eth *eth)
+ {
+-	int ret;
+-
+ 	if (!READ_ONCE(eth->hardware_prepared))
+ 		return;
+ 
+ 	zx279133_hardware_prepared_clear(eth);
+ 	zx279133_ptp_stop(eth);
+-	zx279133_xmac_set_enabled(eth, false);
+ 	zx279133_flow_offload_reset(eth);
+-	if (eth->xpcs_runtime_held)
+-		zx279133_xpcs_set_bypass(eth, false);
+-	ret = phy_power_off(eth->serdes);
+-	if (ret) {
+-		dev_err(eth->dev, "failed to power off SerDes: %d\n", ret);
+-	} else {
+-		eth->serdes_powered = false;
+-		eth->serdes_interface = PHY_INTERFACE_MODE_NA;
+-	}
+-	zx279133_route_set(eth, false);
++	zx279133_wan_mac_unprepare(eth);
+ }
+ 
+ /*
+diff --git a/drivers/net/ethernet/zte/zx279133-netdev.c b/drivers/net/ethernet/zte/zx279133-netdev.c
+index f643ea5..9f4766b 100644
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -424,10 +424,14 @@ static int zx279133_open(struct net_device *ndev)
+ 			goto out_unlock;
+ 	}
+ 
+-	ret = phylink_of_phy_connect(eth->phylink, ndev->dev.parent->of_node, 0);
++	ret = zx279133_wan_mac_prepare(eth);
+ 	if (ret)
+ 		goto err_idm_abort;
+ 
++	ret = phylink_of_phy_connect(eth->phylink, ndev->dev.parent->of_node, 0);
++	if (ret)
++		goto err_wan_mac;
++
+ 	zx279133_wan_phylink_start(eth);
+ 	if (first_user)
+ 		zx279133_shared_rx_start(eth);
+@@ -447,6 +451,8 @@ static int zx279133_open(struct net_device *ndev)
+ 	return 0;
+ 
+ 	/* 打开失败不拆硬件：硬件与 IDM 的环留着，同关口 */
++err_wan_mac:
++	zx279133_wan_mac_unprepare(eth);
+ err_idm_abort:
+ 	if (first_user)
+ 		zx279133_shared_idm_abort(eth);
+@@ -472,7 +478,7 @@ void zx279133_shutdown(struct zx279133_eth *eth)
+ 	zx279133_lan_mmio_set(eth, false);
+ 	zx279133_wan_phylink_stop(eth);
+ 	/*
+-	 * 硬件拆着（nppt_clock_gate 口全关停过时钟或等不到 AXI 空、环从没建成时拆过、准备到 MAC 一侧失败）：MAC 一侧停着、PON SerDes 断着电。先照常准备回来（XPCS 的运行期引用与旁路不带回），让下一个内核（kexec）接手时 SerDes 上着电：它第一次准备时 TM 在 SerDes 上电之前，SerDes 断着电时 UOPC 的 tcont 命令不完成（zx279133_hardware_unprepare() 上方的说明）。
++	 * 硬件拆着（nppt_clock_gate 口全关停过时钟或等不到 AXI 空、环从没建成时拆过）：先照常准备回来，下面的停机序列要在准备好的硬件上走。PON SerDes 不在这里上电（eth0 的 MAC 一侧只在 eth0 打开时备，PON SerDes 归 PON 一侧）；下一个内核（kexec）第一次准备时 TM 在 SerDes 上电之前，SerDes 断着电时 UOPC 的 tcont 命令可能不完成（zx279133_hardware_unprepare() 上方的说明），这一风险登记在 zte-f7615mv3 的 docs/TASKS.md「网口余下的上机核对」②。
+ 	 */
+ 	if (!eth->hardware_prepared && eth->nppt_ready) {
+ 		int ret = zx279133_hardware_prepare(eth);
+@@ -516,6 +522,8 @@ static int zx279133_stop(struct net_device *ndev)
+ 	if (eth->datapath_failed || !eth->hardware_prepared) {
+ 		zx279133_wan_phylink_stop(eth);
+ 		phylink_disconnect_phy(eth->phylink);
++		if (eth->hardware_prepared)
++			zx279133_wan_mac_unprepare(eth);
+ 		eth->datapath_users &= ~ZX279133_DATAPATH_USER_WAN;
+ 		goto out_unlock;
+ 	}
+@@ -527,6 +535,7 @@ static int zx279133_stop(struct net_device *ndev)
+ 	tx_quiesced = zx279133_shared_tx_pause(eth);
+ 	zx279133_wan_phylink_stop(eth);
+ 	phylink_disconnect_phy(eth->phylink);
++	zx279133_wan_mac_unprepare(eth);
+ 	eth->datapath_users &= ~ZX279133_DATAPATH_USER_WAN;
+ 	if (!tx_quiesced)
+ 		netdev_warn(ndev,
+diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
+index 63c8382..ded4d9b 100644
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1555,6 +1555,8 @@ struct zx279133_eth {
+ 	bool lan_datapath_ready;
+ 	bool lan_dsa_active;
+ 	bool serdes_powered;
++	/* eth0 的 MAC 一侧（route、XMAC1、PON SerDes 的 SGMII）由 zx279133_wan_mac_prepare() 备好 */
++	bool wan_mac_prepared;
+ 	bool np_reset_prepared;
+ 	/* NP/TM 的配置已写进 NPPT 并一直在用，此后不再复位、不再重写、不写回（zx279133_hardware_prepare() 上方的说明） */
+ 	bool nppt_ready;
+@@ -1767,6 +1769,8 @@ int zx279133_get_ts_info(struct net_device *ndev,
+ 
+ int zx279133_hardware_prepare(struct zx279133_eth *eth);
+ void zx279133_hardware_unprepare(struct zx279133_eth *eth);
++int zx279133_wan_mac_prepare(struct zx279133_eth *eth);
++void zx279133_wan_mac_unprepare(struct zx279133_eth *eth);
+ void zx279133_hardware_clocks_off(struct zx279133_eth *eth);
+ void zx279133_hardware_prepared_clear(struct zx279133_eth *eth);
+ bool zx279133_idm_axi_idle(struct zx279133_eth *eth, u32 *rd, u32 *wr);
