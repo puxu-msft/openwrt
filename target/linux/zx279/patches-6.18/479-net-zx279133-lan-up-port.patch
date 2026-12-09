@@ -1,0 +1,1037 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] net: ethernet: zte: zx279133: wan_ports 照本机原厂 tm_sw_lan_up_pon_set() 把 LAN 口设成 NP 的上行口（lan_up）
+
+NPPT 的 wan_ports（“<口> 1”把一个 LAN 口当上行口）原先调 zx279133_lan_vport_wan_set()，改的是 SR1010 那套逻辑口 59..63（传输 VID）的协议动作表、MF 扩展表项与 SDT 6 字 3 bit 31。本机 PPU 报的是口自己的号 1..5，逻辑口 59..63 用不上；试验 wired-nat 的 R1/R2（captures/20261209-wired-nat/）里 wan_ports 设了 lan1，下行 NAPT 流仍一次不中，要经调试台给 lan1（SPA 内存 5）的口属性字 19 置 bit 17（iswanport）才由 NP 转。本补丁把 wan_ports 换成本机原厂把 LAN 口当上行口的写法，删掉逻辑口 59..63 那一套（不留兼容）。
+
+原厂取证（本机原厂 np.ko、switch.ko，反汇编 + kmod-trace 模拟器）：
+- 调用链：switch.ko sw_port_set_wantype()（.text+0x9230，板子上行方式设成 LAN 口上行）与 sw_set_p2pmode()（.text+0x3010，光口作以太网上联）→ np.ko 导出的 zte_api_sw_lan_up_pon_set() → tm_sw_lan_up_pon_set(en, 逻辑口)（.text+0xe48cc）。逻辑口 0..6 是 SPA 内存 1..7、逻辑口 7 是 PON 口 0（getPort()，模拟器逐个跑过），lan1 是逻辑口 4、内存 5。
+- 置位：tm_port_wanpara_set(1, 口, 当前全局 WAN 口) 抄字 0 的字段 1、4、3（起始 PC、属性 4、流号，mf_port_startpc_copy()）、置 iswanport（mf_port_iswanport_set()：内存 5 的字 19 bit 17，同值写给伴随内存 10，MF 扩展表 SDT 0x32 项 5 的第 3 个字读改写）、整张抄协议动作表 SDT 4（port_pro_table_copy()，128 项逐项）；当前全局 WAN 口不是 0 且不是本口时把它撤掉（换口）；然后 SDT 1 项 0 字 0 的全局 WAN 口 [13:8]（global_wanport_set()）与第二 WAN 口 [19:14]（global_wanport1_set()），NPPT +0x8000 [11:6]（spa_set_down_port_config()，SPA 字段表 0x1a 号），NPPT +0x10 字段 0（掩码 0x107，值 = 口 | 口表[口] << 8，口表 .rodata+0x6618 为 01 01 01 01 01 01 00，口 5 写 0x105）与 bit 3 使能（nppt_glb 字段表 .data+0x7e78 的 0、1 号）。
+- 撤销：只许撤当前全局 WAN 口（别的口打印 “ppu port(4) is not wanport” 返回 -1）；口这一侧从备用口（7..1 里第一个既不是本口也不是全局 WAN 口的，通常 7）抄回字 0 与协议动作表、清 iswanport；全局这一侧写成 0：全局 WAN 口与第二 WAN 口 0、+0x8000 [11:6] 0、+0x10 字段 0 写 0x100、使能 0。
+- 原厂不拦第二个口：再置别的口时把前一个撤掉（模拟器“换口”场景）。另有同时两个 WAN 口的 tm_sw_double_wan_set()（导出、本机原厂模块里没有调用者）。这一函数不动 MAC 表与流表；sw_port_set_wantype() 之后重跑 chip_tm_init()，协议动作表 WAN 方向写全局 WAN 口，置位后的口仍是 WAN 表。
+- 微码（etc/mcode_133/mcode_mtk.bin，crc32 0x0c0fde02）端口流表：内存 0 是 PC 538、流 0，内存 1..7 都是 PC 10、流 1；所以置位后 lan1 跑 PON 口的入口程序，撤销时从内存 7 抄回的就是内存 5 自己原来的入口。
+
+驱动的改动：
+1. np.c：新增 zx279133_lan_up_regs_read/write()（全局三处的读与读改写）、zx279133_lan_up_port_write()（口这一侧）、zx279133_lan_up_sync()（按期望值 eth->lan_up_ppu 把硬件补齐，置位前存下全局三处的值；硬件写到哪一步记在 lan_up_hw_ppu 与 lan_up_hw_done，失败后再调一次从断处接着写）、zx279133_lan_up_port_set()（wan_ports 与 LAN 服务接口的入口：期望值即这次的请求，写硬件失败时不回滚、返回错误，再写一次同样的请求就是重试；期望值与硬件已一致才什么都不做；期望值改变时 lan_up_gen 加一）、zx279133_lan_up_port_held()（期望或硬件里的上行口，给网桥加口查）。zx279133_mf_port_ppuinit() 对内存 1..5 清 iswanport 再置 ppuinit（上一个驱动实例设成过上行口的千兆口不留 bit 17）。zx279133_mf_port_startpc_copy() 的掩码由 [23:0] 改成原厂的字段 1、3、4（[23:1]），eth0 的 zx279133_wan_port_bringup() 也用它，表项有效位两边都是 1，结果不变。删掉 zx279133_lan_vport_mode_write()、zx279133_lan_vport_bringup()、zx279133_lan_vport_wan_set() 与逻辑口 59..63 的 MF 表项、WAN 翻转常量、SDT 6 口型位。zx279133_lan_port_bringup() 末尾记下“硬件里没有 lan_up 口”（字 0 由微码入口写回、iswanport 由 ppuinit 清掉、协议动作表写回 LAN 表，全局一侧由 SDT 1 初值与 NPPT 全局软复位重来）。
+2. main.c：zx279133_hardware_prepare() 末尾调 zx279133_lan_up_sync()：NP 配置第一次写完、或硬件拆着时改过 wan_ports，准备时都补写（NP/TM 配置只在第一次准备时写，拆过再准备不重写）；补写失败时日志写明口名与“再写一次 wan_ports”的重试做法。
+3. offload.c：zx279133_flow_dev_port() 按 lan_up_ppu 判 WAN 型；zx279133_flow_replace() 解析前读 lan_up_gen、拿到 datapath_lock 后比对，换过上行口就返回 -EAGAIN（流分类在锁外读 lan_up_ppu，按旧角色组的项会躲过换角色时的清流；nf_flow_table 在下一个走软件路径的包时再提交）；wan_ports 的读写改用 lan_up_ppu，把网桥里的口设成上行口、格式错、不是本交换的口时各记一行说明再返回错误；新增 zx279133_lan_port_name()（PPU 口号换口名，日志用）。“第二 WAN”的旧说法改成现状：wan_ports 设的口是 NP 上行口、算 WAN，lan_routed 只剩“Linux 路由把普通 LAN 口当 WAN、没写 wan_ports”这一种。
+4. netdev.c：LAN 服务接口 port_wan_set 把传输 VID 换成 PPU 口号后调 zx279133_lan_up_port_set()，新增 port_is_uplink；zx279133_open()（eth0）在有 LAN 口作上行（期望的或硬件里还有的）时拒绝，日志写口名与做法。
+5. switch.c、lan.h、zx279133.h、idm.c：wan_type 参数的说明改成 lan_up 的语义；网桥加口时上行口（经 wan_ports 设的，或 wan_type=1 下自动设回没成的）用 extack 拒绝，说明要先写 wan_ports 的“<口> 0”；离开网桥自动设上行口失败只记调试级（原因已由 NPPT 驱动记过，wan_type=1 下网络重启时除第一个口外都会失败）；eth 里 lan_wan_vports 换成 lan_up_ppu、lan_up_hw_ppu、lan_up_hw_done、lan_up_gen、lan_up_saved；idm.c 收包处的旧注释照现状改写。
+6. offload.c：eth0（XMAC1 加 PON SerDes 这一侧）进出的流不卸载（zx279133_flow_dev_port() 答 NONE，第一次打一行日志）：原厂走 PON 上行时应答写 GEM 口、不置 wan_mode，本驱动只有 lan_up 的写法，eth0 方向没上过真机，留给 PON 上行接上之后按原厂补。
+
+与原厂写法不同的几处（都出在本驱动的全局 WAN 口不是原厂缺省的 PON 口 0：SDT 1 的初值把它记成 6，eth0 起来之后 NPPT +0x10、+0x8000 也是 6；照抄会从内存 6 抄到没配过的东西）：
+- 字 0 与协议动作表固定从 PON 口 0 取（PON 口的入口 PC 538、流号 0，zx279133_wan_proto_table），即原厂在 PON 方式下抄到的两样；原厂从“当前全局 WAN 口”抄。证据等级：“原厂 PON 方式下全局 WAN 口是 0”是 kmod-trace 模拟时按原厂缺省推演摆的起点，没在原厂系统上实测读过；改动本身已过第三版真机（见下）。后果：上行口跑 PON 口的入口程序、用 WAN 的协议动作表，它上送 CPU 的帧（推断）进 WAN 一组的收包队列、由 eth->napi 收，再按描述符字 1 的源口交给这个口（zx279133_idm_rx_lan_vport()）；第三版里经 lan1 上送 CPU 的帧都到了 lan1，进的哪条队列没读。
+- 撤销时全局三处写回置位之前读到的值，撤销之后与置位之前逐位相同；原厂写成 0、0、0、0x100、使能 0。这是有取舍的一处：写回原值保住驱动自己的初始状态（SDT 1 项 0 的初值是驱动沿用的 SR1010 原厂现场镜像，全局 WAN 口 6 未与本机原厂核对），照原厂写 0 则撤销后全局 WAN 口变成 PON 口 0，与驱动开机时不同。
+- 撤销时口这一侧直接写本口自己的微码入口与 zx279133_lan_proto_table（与原厂从内存 7 抄回的值相同，上面微码一条）。
+- 第二个口拒绝（-EBUSY，内核日志说明哪个口占着、怎么撤）；原厂把前一个撤掉。eth0 的上行（内存 6）也占这一个 lan_up 口：eth0 开着时 wan_ports 拒绝，有 LAN 口作上行时 eth0 打不开。撤一个既不是期望的上行口、硬件里也没有它的口什么都不做、返回 0（原厂返回 -1；网桥加口时 wan_type 一路对每个口都调撤销）。上行口不许加进网桥（原厂没有这一层，原厂的上行方式由 switch.ko 整体切换）。
+- 原厂几处分开的读改写（字 0 三个字段、SDT 1 两个字段、+0x10 的口与使能）各合成一次，终值相同。
+
+主机侧核对（zte-f7615mv3 的 captures/20261209-wired-nat/raw/ 的 emu-lanup-*.txt）：lanup_vendor.py 在 kmod-trace 里先用原厂自己的函数摆好起点（微码入口、SPA 字 16..19 与 MF 扩展表、按 chip_tm_init() 次序跑出的协议动作表、SDT 1、NPPT 两处给可区分的值），再跑 tm_sw_lan_up_pon_set() 的置位、撤销、换口、撤错口与全局 WAN 口先是 6 五种（emu-lanup-vendor.txt）；lanup-stub/ 把驱动的这几个函数原样抽到主机桩，从同一个起点跑（emu-lanup-driver-stub.txt），lanup_compare.py 逐行比各处前后值（emu-lanup-compare.txt）：置位 22 行全同，只差原因 74 的限速使能 bit 1（zx279133_wan_proto_table 有、模拟出的原厂表没有：原厂写这一位的 tm_protocol_pkt_limit_pps_set() 在模拟里轮询不返回、没跑，未核）；撤销除协议动作表同一类限速使能位外，只差上面“写回原值”一条（SDT 1 项 0、NPPT +0x10、+0x8000）。
+
+评审修改之后重跑：比对结果 127 行与修改前逐行相同；驱动桩输出只差两条错误提示的措辞（改成口名与做法）与 replay 场景里硬件没准备时不再清流一行。另加故障注入（第 N 笔 SPA/SMMU0 写返回 -ETIMEDOUT，N 取遍这一步的每一笔写，各 21 笔）：置位失败、撤销失败、准备硬件末尾补写失败、撤销失败后改置另一个口四种，84 个失败点在失败后期望值都是这次的请求、记账如实（硬件里的口与“写完没有”），再写一次后各处与一次写成的终态逐字相同（captures/20261209-wired-nat/raw/emu-lanup-fault-driver-stub.txt）。
+
+评审修改（独立评审之后）：上行口重新加进网桥原先不拦也不撤，改为拒绝；写硬件失败时原先把期望值回滚成旧值再同步一遍，回滚本身在硬件里是空操作，改为期望值保持这次的请求、记账停在断处、再写一次就是重试；流分类锁外读 lan_up_ppu 与换角色的竞争用代号核对；ppuinit 对内存 1..5 清 iswanport；错误提示改写口名与正确做法，wan_ports 格式错与口名不对记一行说明；wan_type=1 下离开网桥设不上的日志降成调试级；起始 PC 改成 PON 入口一条补上证据等级、后果与待真机项；旧口径注释（逻辑口 59..63 的 WAN 型、第二 WAN）照现状改写，zx279133_wan_port_bringup() 上方说明改成“全局两处同原厂 lan_up，口侧另写”，被动过的英文注释改中文、手工折行的注释每段并成一行。
+
+类别：长远可用方案（真机判据通过后升为最佳方案）。根因归属：我方（wan_ports 沿用 SR1010 的逻辑口口型，本机原厂不这样做）。确定度：原厂写法亲验反汇编 + 模拟器；驱动写法主机桩比对；“只经 wan_ports、下行由 NP 转”真机实测（模拟条件，见下）。适用范围：板型专用（本机 np.ko、switch.ko 与微码的口号、字段表与入口；同 SoC 同 np.ko 的板子大概率同理，未验）。验证：主机桩比对与故障注入；外部模块方式编译（-Werror、W=1）。真机（试验 wired-nat 第三版，zte-f7615mv3 的 captures/20261209-wired-nat/raw/v3-u1-ipv4-0x2b-lanup.txt，模拟条件：lan1 PCS 环回、设备上 natpeer 假扮 WAN 侧服务器）：不经调试台、只写 wan_ports “lan1 1”，lan1（内存 5）字 0 由 0x8015 变 0x435、字 19 由 0x40000 变 0x60000，IPv4 UDP、TCP 与 IPv6、PPPoE 的流两向由 NP 转；“lan1 0” 之后两字回原值。评审修改之后的这一版（试验 wired-nat 第四版 19616a93f97，2026-12-09 10:01–10:05，同一份 captures 的第四版一节）：同第三版两向由 NP 转；上行口加进网桥被拒（Resource busy，日志写口名与 “lan1 0” 的做法）；口跑 PON 入口程序时设备答从 lan1 进来的 ARP 与 ping（设备上的 natpeer -q 经 PCS 环回发，帧走外部帧的入口路径，ARP 1/1、ICMP 50/50）；wan_ports 撤了再设，内存 5 的字 0/19 在 0x8015/0x40000 与 0x435/0x60000 之间往返。与 470–478 合栈（试验 wired3 8b89b328f0d，captures/20261209-wired3/）：IPv4 UDP、TCP 与 IPv6、PPPoE 的流只经 wan_ports 两向由 NP 转，撤销后 lan1 回网桥。待真机：发起方不在设备上的外部对端向设备本机发 ARP、ICMP；hw_fwd=1 时从上行口进来、目的 MAC 在 SDT 9 里的帧会不会被 NP 按二层直接转给 LAN 口（绕过路由与防火墙）；千兆口（内存 1..4）作上行口；“lan1 0” 之后 SDT 1 项 0 与 NPPT +0x10、+0x8000 与置位之前读数相同（第三版只读了内存 5 的两字）。
+---
+diff --git a/drivers/net/ethernet/zte/zx279133-idm.c b/drivers/net/ethernet/zte/zx279133-idm.c
+index b9bcea6..b186a1d 100644
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -824,8 +824,7 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
+ 			goto reuse_buffer;
+ 		}
+ 		/*
+-		 * A LAN port switched to WAN-type hands its frames for the CPU
+-		 * to the WAN queues, whole, with its transport VID in word 1.
++		 * wan_ports 设成 NP 上行口（lan_up）的 LAN 口跑 PON 口的入口程序、用 WAN 的协议动作表，它上送 CPU 的帧（推断）进 WAN 一组的队列、由 eth->napi 收；描述符字 1 的源口仍是这个口（本机是 PPU 口号 1..5，SR1010 是传输 VID），按它认出是 LAN 口来的帧。
+ 		 */
+ 		jack_source = zx279133_idm_rx_is_jack(word1);
+ 		lan_source = queue < ZX279133_LAN_RX_QUEUE_COUNT ||
+diff --git a/drivers/net/ethernet/zte/zx279133-lan.h b/drivers/net/ethernet/zte/zx279133-lan.h
+index 156eb20..64377c5 100644
+--- a/drivers/net/ethernet/zte/zx279133-lan.h
++++ b/drivers/net/ethernet/zte/zx279133-lan.h
+@@ -69,6 +69,7 @@ struct zx279133_lan_service_ops {
+ 			       enum tc_setup_type type, void *type_data);
+ 	int (*port_wan_set)(struct zx279133_lan_service *service, u16 vid,
+ 			    bool wan);
++	bool (*port_is_uplink)(struct zx279133_lan_service *service, u16 vid);
+ 	int (*port_fwd_set)(struct zx279133_lan_service *service, u32 ppu,
+ 			    u32 fwd_mask);
+ 	int (*fdb_add)(struct zx279133_lan_service *service, u32 ppu,
+@@ -142,7 +143,7 @@ zx279133_lan_service_xmac_unlock(struct zx279133_lan_service *service)
+ 	service->ops->xmac_unlock(service);
+ }
+ 
+-/* Make the LAN port with this transport VID WAN-type or LAN-type. */
++/* 把传输 VID 为 vid 的 LAN 口设成 NP 的上行口（lan_up）或设回 LAN 口；NP 同时只有一个上行口，占着时返回 -EBUSY */
+ static inline int
+ zx279133_lan_service_port_wan_set(struct zx279133_lan_service *service,
+ 				  u16 vid, bool wan)
+@@ -151,6 +152,15 @@ zx279133_lan_service_port_wan_set(struct zx279133_lan_service *service,
+ 	       service->ops->port_wan_set(service, vid, wan) : 0;
+ }
+ 
++/* 传输 VID 为 vid 的 LAN 口眼下是不是 NP 的上行口（期望的，或撤销没写成、硬件里还是的） */
++static inline bool
++zx279133_lan_service_port_is_uplink(struct zx279133_lan_service *service,
++				    u16 vid)
++{
++	return service->ops->port_is_uplink &&
++	       service->ops->port_is_uplink(service, vid);
++}
++
+ /*
+  * PPU 口 ppu 在 NP 里只许转到 fwd_mask 里的 PPU 口（学习、目的 MAC 查表与口隔离）；fwd_mask 为 0 时这个口的帧全部上 CPU。
+  * 调用方在 control 区段里。
+diff --git a/drivers/net/ethernet/zte/zx279133-main.c b/drivers/net/ethernet/zte/zx279133-main.c
+index ea09f08..ea4d665 100644
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -697,7 +697,7 @@ static int zx279133_np_tm_configure(struct zx279133_eth *eth)
+ }
+ 
+ /*
+- * 准备硬件。NP/TM 的配置只写一次（zx279133_np_tm_configure()，之后 nppt_ready 真）：它开头的 NPPT 全局软复位会抹掉 NPPT 里 9132 的全部配置（协议动作表、出口映射、隔离矩阵、交换驱动写的四个口 MAC），交换驱动又只在 probe 时写一次。拆硬件（zx279133_hardware_unprepare()）只停运行期的部分、配置不写回，所以拆过之后再准备只带回 VLAN 表与 PTP；eth0 的 MAC 一侧（route、XMAC1、PON SerDes）不在这里，由 zx279133_wan_mac_prepare() 在 eth0 打开时备。
++ * 准备硬件。NP/TM 的配置只写一次（zx279133_np_tm_configure()，之后 nppt_ready 真）：它开头的 NPPT 全局软复位会抹掉 NPPT 里 9132 的全部配置（协议动作表、出口映射、隔离矩阵、交换驱动写的四个口 MAC），交换驱动又只在 probe 时写一次。拆硬件（zx279133_hardware_unprepare()）只停运行期的部分、配置不写回，所以拆过之后再准备只带回 VLAN 表、PTP 与 wan_ports 的 lan_up 口；eth0 的 MAC 一侧（route、XMAC1、PON SerDes）不在这里，由 zx279133_wan_mac_prepare() 在 eth0 打开时备。
+  */
+ int zx279133_hardware_prepare(struct zx279133_eth *eth)
+ {
+@@ -732,6 +732,17 @@ int zx279133_hardware_prepare(struct zx279133_eth *eth)
+ 	if (ret)
+ 		goto err_unwind;
+ 	eth->hardware_prepared = true;
++	/* wan_ports 设的 lan_up 口：NP 配置刚写过一遍，或拆着的时候改过。写不成时期望值留着，再写一次 wan_ports 就是重试 */
++	ret = zx279133_lan_up_sync(eth);
++	if (ret) {
++		char name[IFNAMSIZ];
++
++		zx279133_lan_port_name(eth, eth->lan_up_ppu ?: eth->lan_up_hw_ppu,
++				       name);
++		dev_err(eth->dev,
++			"LAN uplink %s (wan_ports) not written to the NP (%d); write \"%s %d\" to wan_ports again to retry\n",
++			name, ret, name, eth->lan_up_ppu ? 1 : 0);
++	}
+ 	zx279133_ptp_start(eth);
+ 
+ 	return 0;
+diff --git a/drivers/net/ethernet/zte/zx279133-netdev.c b/drivers/net/ethernet/zte/zx279133-netdev.c
+index b5e5a4f..0c74fc9 100644
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -398,6 +398,18 @@ static int zx279133_open(struct net_device *ndev)
+ 		ret = -EBUSY;
+ 		goto out_unlock;
+ 	}
++	/* eth0 的上行起来时要占 NP 唯一的 lan_up 口（zx279133_wan_port_bringup()）；撤销没写成、硬件里还有的也算占着 */
++	if (eth->lan_up_ppu || eth->lan_up_hw_ppu) {
++		char name[IFNAMSIZ];
++
++		zx279133_lan_port_name(eth, eth->lan_up_ppu ?: eth->lan_up_hw_ppu,
++				       name);
++		netdev_err(ndev,
++			   "%s is the LAN uplink (wan_ports) and the NP has one lan_up port; write \"%s 0\" to wan_ports first\n",
++			   name, name);
++		ret = -EBUSY;
++		goto out_unlock;
++	}
+ 	first_user = !eth->datapath_users;
+ 	if (!first_user) {
+ 		ret = zx279133_datapath_restore_failed_locked(eth);
+@@ -2652,8 +2664,24 @@ static int zx279133_lan_get_rxfh_fields(struct zx279133_lan_service *service,
+ static int zx279133_lan_port_wan_set(struct zx279133_lan_service *service,
+ 				     u16 vid, bool wan)
+ {
+-	return zx279133_lan_vport_wan_set(zx279133_lan_service_to_eth(service),
+-					  vid, wan);
++	if (vid < ZX279133_LAN_TRANSPORT_VID_MIN ||
++	    vid > ZX279133_LAN_TRANSPORT_VID_MAX)
++		return -EINVAL;
++
++	return zx279133_lan_up_port_set(zx279133_lan_service_to_eth(service),
++					vid - ZX279133_LAN_TRANSPORT_VID_MIN +
++					ZX279133_9132_UNI_PPU_FIRST, wan);
++}
++
++static bool zx279133_lan_port_is_uplink(struct zx279133_lan_service *service,
++					u16 vid)
++{
++	if (vid < ZX279133_LAN_TRANSPORT_VID_MIN ||
++	    vid > ZX279133_LAN_TRANSPORT_VID_MAX)
++		return false;
++
++	return zx279133_lan_up_port_held(zx279133_lan_service_to_eth(service)) ==
++	       vid - ZX279133_LAN_TRANSPORT_VID_MIN + ZX279133_9132_UNI_PPU_FIRST;
+ }
+ 
+ static int zx279133_lan_port_fwd_set(struct zx279133_lan_service *service,
+@@ -2709,6 +2737,7 @@ const struct zx279133_lan_service_ops zx279133_lan_service_ops = {
+ 	.netdev_change_mtu = zx279133_lan_netdev_change_mtu,
+ 	.netdev_setup_tc = zx279133_lan_netdev_setup_tc,
+ 	.port_wan_set = zx279133_lan_port_wan_set,
++	.port_is_uplink = zx279133_lan_port_is_uplink,
+ 	.port_fwd_set = zx279133_lan_port_fwd_set,
+ 	.fdb_add = zx279133_lan_fdb_add,
+ 	.fdb_del = zx279133_lan_fdb_del,
+diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
+index 81bf7cf..d5570a0 100644
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -645,13 +645,12 @@ static int zx279133_eram_table_get_bits(struct zx279133_eth *eth, u32 sdt_id,
+ #define ZX279133_MF_ATTR_SMAC_LEARN	BIT(28)
+ #define ZX279133_MF_ATTR_DMAC_LOOKUP	BIT(26)
+ #define ZX279133_MF_ATTR_ISOLATE	BIT(23)
++#define ZX279133_MF_ATTR_ISWANPORT	BIT(17)
+ #define ZX279133_PORTOUT_ENTRIES	64
+ #define ZX279133_VLAN_ERAM_SDT_ID	0x00
+ #define ZX279133_PRO_ERAM_SDT_ID	0x04
+ /*
+- * SDT 6 是原厂的 portout_table（np.ko portout_table_read/write）：一个目的口一项、128 位；低 64 位是口隔离位图
+- * （bit p 置上表示源口 p 的帧不许转到这个口，port_isolate_info_set()），字 3 的 bit 31 是原厂
+- * port_outvlancheck_set() 写的出口 VLAN 检查，本驱动沿用的名字是 ZX279133_PORT_TYPE_LAN。
++ * SDT 6 是原厂的 portout_table（np.ko portout_table_read/write）：一个目的口一项、128 位；低 64 位是口隔离位图（bit p 置上表示源口 p 的帧不许转到这个口，port_isolate_info_set()），字 3 的 bit 31 是原厂 port_outvlancheck_set() 写的出口 VLAN 检查。
+  */
+ #define ZX279133_PORTOUT_ERAM_SDT_ID	0x06
+ static const u32 zx279133_vlan0_entry[ZX279133_SMMU0_WORDS] = {
+@@ -3062,6 +3061,9 @@ static int zx279133_mf_port_attr_set(struct zx279133_eth *eth, u32 mem_id,
+ 	return zx279133_mf_port_attr_update(eth, mem_id, companion, 0, bit);
+ }
+ 
++/*
++ * 内存 0（PON 口）置 iswanport 与 ppuinit；LAN 口内存 1..5 置 ppuinit、清 iswanport。NP 配置在驱动实例第一次准备硬件时写，上一个驱动实例（模块重载、kexec）设成过 lan_up 口的 LAN 口，它的 iswanport 随不随 NPPT 全局软复位清掉未核，这里清掉，免得千兆口带着它当 LAN 口用（内存 5 的字 19 另由 zx279133_lan_port_bringup() 整字重写）。
++ */
+ static int zx279133_mf_port_ppuinit(struct zx279133_eth *eth)
+ {
+ 	unsigned int mem_id;
+@@ -3072,9 +3074,10 @@ static int zx279133_mf_port_ppuinit(struct zx279133_eth *eth)
+ 		return ret;
+ 
+ 	for (mem_id = 1; mem_id <= 5; mem_id++) {
+-		ret = zx279133_mf_port_attr_set(eth, mem_id,
+-						mem_id == 5 ? 10 : mem_id,
+-						BIT(18));
++		ret = zx279133_mf_port_attr_update(eth, mem_id,
++						   mem_id == 5 ? 10 : mem_id,
++						   ZX279133_MF_ATTR_ISWANPORT,
++						   BIT(18));
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -3424,14 +3427,10 @@ static void zx279133_9132_port_enable_read(struct zx279133_eth *eth)
+ }
+ 
+ /*
+- * WAN port bring-up recovered from np.ko tm_sw_lan_up_pon_set(): when the
+- * switch-side WAN port (5, PPU memory id 6) comes up the vendor driver
+- * copies the CPU port's SPA start-PC attribute tables (1/3/4 at memory
+- * address 0), flags the port as the WAN port in the SPA attribute table
+- * and the MF extension table, installs the WAN port's 128-entry PRO table
+- * (SE ERAM table 4, 16-bit entries), and enables the LAN-up port in the
+- * NPPT globals. The CPU-originated frames then carry port 6.
++ * 把 SPA 内存 src_mem 字 0 的起始 PC（位 14..1）、流号（20..15）与属性 4（23..21）抄给 dst_mem，位 0（表项有效）与 24 以上不动：原厂 np.ko mf_port_startpc_copy()（.text+0xa1cf8）按 spa_port_attr_table（.data+0x16b0）的字段 1、4、3 各做一次读改写，这里合成一次。kmod-trace 跑原厂 tm_sw_lan_up_pon_set() 核过只动这几位（zte-f7615mv3 的 captures/20261209-wired-nat/raw/emu-lanup-vendor.txt）。
+  */
++#define ZX279133_SPA_STARTPC_MASK	GENMASK(23, 1)
++
+ static int zx279133_mf_port_startpc_copy(struct zx279133_eth *eth,
+ 					 u32 dst_mem, u32 src_mem)
+ {
+@@ -3444,7 +3443,8 @@ static int zx279133_mf_port_startpc_copy(struct zx279133_eth *eth,
+ 	ret = zx279133_spa_indirect_read(eth, dst_mem, 0, &dst);
+ 	if (ret)
+ 		return ret;
+-	dst = (dst & ~GENMASK(23, 0)) | (src & GENMASK(23, 0));
++	dst = (dst & ~ZX279133_SPA_STARTPC_MASK) |
++	      (src & ZX279133_SPA_STARTPC_MASK);
+ 
+ 	return zx279133_spa_indirect_write(eth, dst_mem, 0, dst);
+ }
+@@ -3459,9 +3459,8 @@ static int zx279133_mf_port_startpc_copy(struct zx279133_eth *eth,
+ #define ZX279133_LAN_PPU_PORT		5
+ #define ZX279133_WAN_PPU_PORT		6
+ #define ZX279133_LAN_COMPANION_PORT	10
+-/* PC 10 uses the transport VID of a LAN port as its logical PPU port. */
+-#define ZX279133_LAN_VPORT_FIRST	ZX279133_LAN_TRANSPORT_VID_MIN
+-#define ZX279133_LAN_VPORT_LAST		ZX279133_LAN_TRANSPORT_VID_MAX
++/* SPA 内存 0：PON 口，原厂缺省的全局 WAN 口 */
++#define ZX279133_PON_PPU_PORT		0
+ 
+ static const u32 zx279133_wan_proto_table[ZX279133_PRO_BLOCKS_PER_PORT]
+ 					     [ZX279133_SMMU0_WORDS] = {
+@@ -3550,181 +3549,244 @@ static int zx279133_spa_pkt_type_runtime(struct zx279133_eth *eth)
+ }
+ 
+ /*
+- * The logical LAN ports of PC 10. Their protocol actions are those of the
+- * LAN port, except that reasons 30 and 33 (frames for the router itself)
+- * also select a packet-rate limit set, and their MF extension entries carry
+- * the per-port user-defined areas the factory driver copies from its SPA
+- * attributes.
++ * LAN 口作上行（原厂叫 lan_up）：照本机原厂 np.ko tm_sw_lan_up_pon_set(1, 逻辑口)（.text+0xe48cc）把一个 LAN 口设成 NP 的上行口，tm_sw_lan_up_pon_set(0, 逻辑口) 撤销。原厂的调用者是 switch.ko 的 sw_port_set_wantype()（板子的上行方式设成 LAN 口上行，.text+0x9230）与 sw_set_p2pmode()（光口作以太网上联，.text+0x3010）；逻辑口 0..6 是 SPA 内存 1..7、逻辑口 7 是 PON 口 0（np.ko getPort()），2.5G 口 lan1 是逻辑口 4、内存 5。置位写两侧：
++ *
++ * 口这一侧（原厂 tm_port_wanpara_set()）：字 0 的起始 PC、流号与属性 4 抄成全局 WAN 口的；口属性字 19 置 iswanport（mf_port_iswanport_set()，连同伴随内存与 MF 扩展表，见 zx279133_mf_port_attr_update()）；协议动作表（SDT 4）整张抄成全局 WAN 口的（port_pro_table_copy()）。下行的 NAPT 流要入口口是 WAN 型才查得中（试验 wired-nat 的 R2 矩阵）。
++ *
++ * 全局这一侧：SDT 1 项 0 字 0 的全局 WAN 口 [13:8]（global_wanport_set()）与第二 WAN 口 [19:14]（global_wanport1_set()），NPPT +0x8000 [11:6]（spa_set_down_port_config()），NPPT +0x10 的 lan_up 口 {8, 2:0}（nppt_glb_lan_up_port_set()，bit 8 按原厂的口表 .rodata+0x6618 取，口 0..5 为 1、口 6 为 0）与使能 bit 3（nppt_glb_lan_up_en_set()）。
++ *
++ * 与原厂写法的不同，都出在本驱动的全局 WAN 口不是 PON 口 0（SDT 1 的初值把它记成 6，eth0 起来之后 NPPT 的两处也是 6），照抄会抄到内存 6 上没配过的东西、撤销会改掉置位之前的值：
++ *   - 原厂从“当前全局 WAN 口”抄字 0 与协议动作表，这里抄 PON 口 0 的字 0（微码给它的入口程序，PC 538、流号 0；LAN 口原来是 PC 10、流号 1）、写 zx279133_wan_proto_table，即原厂在 PON 方式下抄到的两样。“原厂 PON 方式下全局 WAN 口是 0”是 kmod-trace 模拟时按原厂缺省推演摆的起点，没有在原厂系统上实测读过；kmod-trace 从这个起点跑出的原厂口 0 协议动作表与 zx279133_wan_proto_table 除原因 74 的限速使能 bit 1 外逐项相同（模拟里原厂写这一位的 tm_protocol_pkt_limit_pps_set() 轮询不返回、没跑，这一位与原厂是否相同未核）。真机（试验 wired-nat 第三版，模拟条件，zte-f7615mv3 的 captures/20261209-wired-nat/raw/v3-u1-ipv4-0x2b-lanup.txt）：只经 wan_ports 设 lan1 之后内存 5 的字 0 由 0x8015 变 0x435、字 19 置上 iswanport，NAPT 流两向由 NP 转，撤销后两字回原值。
++ *   - 原厂撤销时把全局这一侧写成“没有 lan_up 口”（0、0、0、0x100、使能 0），这里写回置位之前读到的值。
++ *   - 原厂撤销时口这一侧从备用口（7..1 里第一个既不是本口、也不是全局 WAN 口的，通常是 7）抄回字 0 与协议动作表；本机微码给内存 1..7 的入口相同、原厂给它们写的协议动作表相同，这里直接写本口自己的微码入口与 zx279133_lan_proto_table，也就是 zx279133_lan_port_bringup() 给它的样子。
++ * 原厂几处分开的读改写（字 0 三个字段、SDT 1 两个字段、NPPT +0x10 的口与使能）在这里各合成一次，终值相同。
++ *
++ * 抄了 PON 口的入口程序与协议动作表之后，上行口上送 CPU 的帧按 WAN 的协议动作表选收包队列，推断会落在 eth->napi 收的那一组（WAN 队列）；描述符字 1 的源口仍是这个口的 PPU 口号，收包按它认出是 LAN 口来的帧、交给这个口（zx279133_idm_rx_lan_vport()）。第三版真机里经 lan1 上送 CPU 的帧（natpeer 收的环回帧、PPPoE 会话帧）都到了 lan1，进的哪条队列没读。待真机：外部对端（不是设备上的 natpeer）向设备本机发 ARP、ICMP；hw_fwd=1 时从上行口进来、目的 MAC 在 SDT 9 里的帧会不会被 NP 按二层直接转给 LAN 口（绕过路由与防火墙）；千兆口（内存 1..4）作上行口。
+  *
+- * 项里的字序照本机原厂 mf_ext_table_write()：第 k 个字是 SPA 字 16 + k（属性 68..71），口属性字 19 在第 3 个字
+- * （zx279133_mf_eram_sync() 上方）。取值记自 SR1010 的原厂板，那边的读数把字 19 记在第 0 个字，这里按本机的字序排。
++ * NP 只有一个 lan_up 口（NPPT +0x10、+0x8000 都只放一个口号）。原厂再置第二个口时把前一个撤掉；这里拒绝，要先撤前一个，免得一次写入悄悄改掉另一个口的角色。eth0 的上行起来时也占这个口（zx279133_wan_port_bringup()），两者互斥。原厂另有同时两个 WAN 口的 tm_sw_double_wan_set()（第二个写进 [19:14]），本机原厂模块里没有调用者，这里不做。原厂这一函数不动 MAC 表与流表；换角色之后这里撤掉已卸载的流（按旧口型建的），由 nf_flow_table 重新提交。
++ *
++ * 核对：kmod-trace 按本机原厂的初始化状态跑 tm_sw_lan_up_pon_set() 的置位、撤销、换口、撤错口（输出 zte-f7615mv3 的 captures/20261209-wired-nat/raw/emu-lanup-vendor.txt），与把这里的函数抽到主机桩、从同一个起点跑出的各处前后值（emu-lanup-driver-stub.txt）比对（emu-lanup-compare.txt）。
+  */
+-static const u32 zx279133_lan_vport_mf[][ZX279133_SMMU0_WORDS] = {
+-	{ 0, 0x2f235600, 0x00000a38, 0x1c8c2800 },	/* VID 59, lan4 */
+-	{ 0, 0x2fc36000, 0x00000a60, 0x1c8c2800 },	/* VID 60, lan3 */
+-	{ 0, 0x30636a00, 0x00000a88, 0x1c8c2800 },	/* VID 61, lan2 */
+-	{ 0, 0x31037400, 0x00000ab0, 0x1c8c2800 },	/* VID 62, lan1 */
+-	/*
+-	 * VID 63 is the 2.5G jack's, and this entry is the one number in this
+-	 * file that is not a measurement.  The factory system has four LAN
+-	 * ports and no fifth, so there is nothing on this board to read the
+-	 * fifth entry from.  What the four measured entries do is hand out the
+-	 * per-port areas in a run: word 1 steps by 0x00a00a00 and word 2 by
+-	 * 0x28 from one port to the next, and word 3 - the port attribute word
+-	 * - is the same for all four.  This entry continues both runs, which
+-	 * is what the factory system would have written had it had a fifth
+-	 * port.  If the jack's traffic turns out to be dropped on the way
+-	 * out, this entry is the first thing to look at.
+-	 */
+-	{ 0, 0x31a37e00, 0x00000ad8, 0x1c8c2800 },	/* VID 63, lan1 */
+-};
++#define ZX279133_GLOBAL_ERAM_SDT_ID	0x01
++#define ZX279133_GLOBAL_WANPORT		GENMASK(13, 8)
++#define ZX279133_GLOBAL_WANPORT1	GENMASK(19, 14)
++#define ZX279133_SPA_DOWN_PORT		GENMASK(11, 6)
++#define ZX279133_GLB_LAN_UP_PORT	(BIT(8) | GENMASK(2, 0))
++#define ZX279133_GLB_LAN_UP_EN		BIT(3)
++/* nppt_glb_lan_up_port_set() 的口表里口 0..5 的那一位，LAN 口都在其中 */
++#define ZX279133_GLB_LAN_UP_PORT_SMAC	BIT(8)
++
++static int zx279133_lan_up_regs_read(struct zx279133_eth *eth,
++				     struct zx279133_lan_up_regs *regs)
++{
++	u32 data[ZX279133_SMMU0_WORDS];
++	int ret;
+ 
+-/*
+- * The table is indexed by the transport VID, and a logical port that has no
+- * entry here reads past the end of the array and writes whatever follows it
+- * into the switch's table.  The fifth user port came with the fifth VID and
+- * the entry had to come with it; this makes the second one impossible to
+- * forget.
+- */
+-static_assert(ARRAY_SIZE(zx279133_lan_vport_mf) ==
+-	      ZX279133_LAN_VPORT_LAST - ZX279133_LAN_VPORT_FIRST + 1);
++	ret = zx279133_smmu0_read(eth,
++				  zx279133_eram_base_of(ZX279133_GLOBAL_ERAM_SDT_ID) << 7,
++				  data, ZX279133_SMMU0_WORDS,
++				  ZX279133_SMMU0_CMD_READ);
++	if (ret)
++		return ret;
++	regs->wanports = data[0] &
++			 (ZX279133_GLOBAL_WANPORT | ZX279133_GLOBAL_WANPORT1);
++	regs->down_port = readl(eth->base + ZX279133_SPA_IPV6_CRC_MODE) &
++			  ZX279133_SPA_DOWN_PORT;
++	regs->lan_up = readl(eth->base + ZX279133_GLB_OAM_EN) &
++		       (ZX279133_GLB_LAN_UP_PORT | ZX279133_GLB_LAN_UP_EN);
+ 
+-/* SDT 6: one entry per logical port; bit 31 of word 3 marks a LAN port. */
+-#define ZX279133_PORT_TYPE_LAN			BIT(31)
+-/*
+- * The port attribute word of a WAN-type logical port, as the factory system
+- * sets it for VID 59 (lan4) when that port becomes its "WAN2": 0x1c8c2800
+- * turns into 0x148e2000, the kind of value of the WAN port itself
+- * (0x148e0000).
+- * Measured for VID 59 only; the same flip for 60..62 is an inference.
+- */
+-#define ZX279133_LAN_VPORT_MF_WAN_FLIP		0x08020800
++	return 0;
++}
+ 
+-/*
+- * Make a logical LAN port LAN-type or WAN-type. The factory system turns a
+- * LAN port into a second WAN this way: it gives the port the protocol
+- * actions of the WAN port, flips its MF extension entry to the WAN kind and
+- * clears its LAN mark in SDT 6. Frames from it then take the WAN path of the
+- * PPU: the PPPoE header is removed on the way in and added on the way out,
+- * neither of which a LAN-type port does.
+- */
+-static int zx279133_lan_vport_mode_write(struct zx279133_eth *eth, u16 vport,
+-					 bool wan)
++static int zx279133_lan_up_regs_write(struct zx279133_eth *eth,
++				      const struct zx279133_lan_up_regs *regs)
+ {
+-	u32 table[ZX279133_PRO_BLOCKS_PER_PORT][ZX279133_SMMU0_WORDS];
+-	u32 addr = (zx279133_eram_base_of(ZX279133_PORTOUT_ERAM_SDT_ID) + vport) << 7;
+-	u32 mf[ZX279133_SMMU0_WORDS], type[ZX279133_SMMU0_WORDS];
++	u32 addr = zx279133_eram_base_of(ZX279133_GLOBAL_ERAM_SDT_ID) << 7;
++	u32 data[ZX279133_SMMU0_WORDS];
++	u32 reg;
+ 	int ret;
+ 
+-	memcpy(table, wan ? zx279133_wan_proto_table : zx279133_lan_proto_table,
+-	       sizeof(table));
+-	/*
+-	 * Reasons 30 and 33 (frames for the router itself) also select a
+-	 * packet-rate limit set. Reason r is half r % 2 of word (r % 8) / 2
+-	 * of block r / 8.
+-	 */
+-	table[30 / 8][(30 % 8) / 2] |= BIT(1);
+-	table[33 / 8][(33 % 8) / 2] |= BIT(17);
+-	ret = zx279133_proto_table_write(eth, vport, table);
++	ret = zx279133_smmu0_read(eth, addr, data, ZX279133_SMMU0_WORDS,
++				  ZX279133_SMMU0_CMD_READ);
++	if (ret)
++		return ret;
++	data[0] = (data[0] &
++		   ~(ZX279133_GLOBAL_WANPORT | ZX279133_GLOBAL_WANPORT1)) |
++		  regs->wanports;
++	ret = zx279133_smmu0_write(eth, addr, data, ZX279133_SMMU0_WORDS,
++				   ZX279133_SMMU0_CMD_WRITE);
+ 	if (ret)
+ 		return ret;
+ 
+-	memcpy(mf, zx279133_lan_vport_mf[vport - ZX279133_LAN_VPORT_FIRST],
+-	       sizeof(mf));
+-	if (wan) {
+-		mf[3] ^= ZX279133_LAN_VPORT_MF_WAN_FLIP;
+-		mf[2] |= BIT(0);
+-	}
+-	ret = zx279133_mf_eram_entry_write(eth, vport, mf);
++	reg = readl(eth->base + ZX279133_SPA_IPV6_CRC_MODE);
++	writel((reg & ~ZX279133_SPA_DOWN_PORT) | regs->down_port,
++	       eth->base + ZX279133_SPA_IPV6_CRC_MODE);
++	reg = readl(eth->base + ZX279133_GLB_OAM_EN);
++	writel((reg & ~(ZX279133_GLB_LAN_UP_PORT | ZX279133_GLB_LAN_UP_EN)) |
++	       regs->lan_up, eth->base + ZX279133_GLB_OAM_EN);
++
++	return 0;
++}
++
++/* 口这一侧：wan 为真时写成上行口的样子，为假时写回 LAN 口的样子 */
++static int zx279133_lan_up_port_write(struct zx279133_eth *eth, u32 ppu,
++				      bool wan)
++{
++	u32 companion = ppu == ZX279133_LAN_PPU_PORT ?
++			ZX279133_LAN_COMPANION_PORT : ppu;
++	int ret;
++
++	ret = wan ? zx279133_mf_port_startpc_copy(eth, ppu,
++						  ZX279133_PON_PPU_PORT) :
++		    zx279133_mcode_port_entry_set(eth, ppu);
++	if (ret)
++		return ret;
++	ret = zx279133_mf_port_attr_update(eth, ppu, companion,
++					   wan ? 0 : ZX279133_MF_ATTR_ISWANPORT,
++					   wan ? ZX279133_MF_ATTR_ISWANPORT : 0);
+ 	if (ret)
+ 		return ret;
+ 
+-	mutex_lock(&eth->portout_lock);
+-	ret = zx279133_smmu0_read(eth, addr, type, ARRAY_SIZE(type),
+-				  ZX279133_SMMU0_CMD_READ);
+-	if (!ret) {
+-		if (wan)
+-			type[3] &= ~ZX279133_PORT_TYPE_LAN;
+-		else
+-			type[3] |= ZX279133_PORT_TYPE_LAN;
+-		ret = zx279133_smmu0_write(eth, addr, type, ARRAY_SIZE(type),
+-					   ZX279133_SMMU0_CMD_WRITE);
+-	}
+-	mutex_unlock(&eth->portout_lock);
+-	return ret;
++	return zx279133_proto_table_write(eth, ppu,
++					  wan ? zx279133_wan_proto_table :
++						zx279133_lan_proto_table);
+ }
+ 
+-static int zx279133_lan_vport_bringup(struct zx279133_eth *eth)
++/* 硬件里的 lan_up 口已是期望值：没有上行口时硬件里也没有，有时两侧都写完了 */
++static bool zx279133_lan_up_synced(const struct zx279133_eth *eth)
+ {
+-	unsigned int port;
+-	bool wan;
++	return eth->lan_up_hw_ppu == eth->lan_up_ppu &&
++	       (!eth->lan_up_hw_ppu || eth->lan_up_hw_done);
++}
++
++/*
++ * 让硬件里的 lan_up 口与期望值 lan_up_ppu 一致，已一致时什么都不写。调用方持 datapath_lock，硬件已准备。
++ *
++ * 撤销按 lan_up_hw_ppu 把口这一侧写回 LAN 口的样子、全局这一侧写回置位之前读下的值；置位先读下全局这一侧的值（硬件里还没有上行口时才读），再写口这一侧、全局这一侧，都写完才置 lan_up_hw_done。每一步都能重写，失败时返回错误、记账停在断处：撤销没成时 lan_up_hw_ppu 留着，置位没成时 lan_up_hw_done 为假，再调一次就从断处接着做。
++ */
++int zx279133_lan_up_sync(struct zx279133_eth *eth)
++{
++	u32 want = eth->lan_up_ppu;
++	struct zx279133_lan_up_regs regs;
+ 	int ret;
+ 
+-	for (port = ZX279133_LAN_VPORT_FIRST; port <= ZX279133_LAN_VPORT_LAST;
+-	     port++) {
+-		wan = test_bit(port - ZX279133_LAN_VPORT_FIRST,
+-			       &eth->lan_wan_vports);
+-		ret = zx279133_lan_vport_mode_write(eth, port, wan);
++	lockdep_assert_held(&eth->datapath_lock);
++	if (zx279133_lan_up_synced(eth))
++		return 0;
++	if (eth->lan_up_hw_ppu && eth->lan_up_hw_ppu != want) {
++		eth->lan_up_hw_done = false;
++		ret = zx279133_lan_up_port_write(eth, eth->lan_up_hw_ppu, false);
+ 		if (ret)
+ 			return ret;
++		ret = zx279133_lan_up_regs_write(eth, &eth->lan_up_saved);
++		if (ret)
++			return ret;
++		eth->lan_up_hw_ppu = 0;
+ 	}
++	if (!want)
++		return 0;
++
++	if (!eth->lan_up_hw_ppu) {
++		ret = zx279133_lan_up_regs_read(eth, &eth->lan_up_saved);
++		if (ret)
++			return ret;
++		eth->lan_up_hw_ppu = want;
++	}
++	eth->lan_up_hw_done = false;
++	ret = zx279133_lan_up_port_write(eth, want, true);
++	if (ret)
++		return ret;
++	regs.wanports = FIELD_PREP(ZX279133_GLOBAL_WANPORT, want) |
++			FIELD_PREP(ZX279133_GLOBAL_WANPORT1, want);
++	regs.down_port = FIELD_PREP(ZX279133_SPA_DOWN_PORT, want);
++	regs.lan_up = ZX279133_GLB_LAN_UP_PORT_SMAC | want |
++		      ZX279133_GLB_LAN_UP_EN;
++	ret = zx279133_lan_up_regs_write(eth, &regs);
++	if (ret)
++		return ret;
++	eth->lan_up_hw_done = true;
+ 
+ 	return 0;
+ }
+ 
+ /*
+- * Switch one LAN port between LAN-type and WAN-type. Its offloaded flows were
+- * built for the old type, so they all go; nf_flow_table offers them again.
++ * 把 SPA 内存 ppu（LAN 口 1..5）设成或撤掉 lan_up 口。lan_up_ppu 记期望值，即这一次的请求：硬件没准备时只记下，准备时由 zx279133_lan_up_sync() 补写；写硬件失败时期望值照旧是这次的请求、返回错误，再写一次同样的请求就从断处接着写（期望值与硬件已一致时才什么都不做）。撤一个既不是期望的上行口、硬件里也没有它的口什么都不做（wan_type=1 时网桥加口对每个口都撤一次）。
++ *
++ * 期望值改变时 lan_up_gen 加一，在 lan_up_ppu 之后发布：流分类锁外先读代号、再读 lan_up_ppu，读到新代号就一定读到新的期望值（zx279133_flow_replace()）。
+  */
+-int zx279133_lan_vport_wan_set(struct zx279133_eth *eth, u16 vport, bool wan)
++int zx279133_lan_up_port_set(struct zx279133_eth *eth, u32 ppu, bool en)
+ {
+-	unsigned int bit = vport - ZX279133_LAN_VPORT_FIRST;
++	char name[IFNAMSIZ], cur[IFNAMSIZ];
++	u32 old, want;
+ 	int ret = 0;
+ 
+-	if (vport < ZX279133_LAN_VPORT_FIRST || vport > ZX279133_LAN_VPORT_LAST)
++	if (ppu < ZX279133_9132_UNI_PPU_FIRST || ppu > ZX279133_9132_OUTERPHY_PPU)
+ 		return -EINVAL;
+ 
++	zx279133_lan_port_name(eth, ppu, name);
+ 	mutex_lock(&eth->datapath_lock);
+-	if (test_bit(bit, &eth->lan_wan_vports) == wan)
++	old = eth->lan_up_ppu;
++	if (en && old && old != ppu) {
++		zx279133_lan_port_name(eth, old, cur);
++		dev_err(eth->dev,
++			"%s is already the LAN uplink and the NP has one lan_up port; write \"%s 0\" to wan_ports before making %s the uplink\n",
++			cur, cur, name);
++		ret = -EBUSY;
+ 		goto out_unlock;
+-	if (eth->hardware_prepared) {
+-		ret = zx279133_lan_vport_mode_write(eth, vport, wan);
+-		if (ret)
+-			goto out_unlock;
+ 	}
+-	if (wan)
+-		set_bit(bit, &eth->lan_wan_vports);
+-	else
+-		clear_bit(bit, &eth->lan_wan_vports);
+-	zx279133_flow_offload_reset(eth);
++	if (en && (eth->datapath_users & ZX279133_DATAPATH_USER_WAN)) {
++		dev_err(eth->dev,
++			"eth0 is open and its uplink (XMAC1, SPA memory 6) holds the NP's one lan_up port; bring eth0 down before making %s the uplink\n",
++			name);
++		ret = -EBUSY;
++		goto out_unlock;
++	}
++	if (!en && ppu != old && ppu != eth->lan_up_hw_ppu)
++		goto out_unlock;
++
++	want = en ? ppu : ppu == old ? 0 : old;
++	if (want == old &&
++	    (!eth->hardware_prepared || zx279133_lan_up_synced(eth)))
++		goto out_unlock;
++	if (want != old) {
++		WRITE_ONCE(eth->lan_up_ppu, want);
++		smp_store_release(&eth->lan_up_gen, eth->lan_up_gen + 1);
++	}
++	if (!eth->hardware_prepared)
++		goto out_unlock;
++
++	ret = zx279133_lan_up_sync(eth);
++	if (ret)
++		dev_err(eth->dev,
++			"%s %s the LAN uplink: NP write failed (%d); writing \"%s %d\" to wan_ports again retries it\n",
++			name, en ? "did not become" : "was not set back from",
++			ret, name, en);
++	/* 按旧口型建的流都撤掉；硬件没准备时流已在拆硬件时撤光 */
++	if (want != old)
++		zx279133_flow_offload_reset(eth);
+ 
+ out_unlock:
+ 	mutex_unlock(&eth->datapath_lock);
+ 	return ret;
+ }
+ 
++/* 期望或硬件里作 lan_up 口的 LAN 口（PPU 1..5），没有时 0：撤销没写成时期望值已是 0、硬件里仍有 */
++u32 zx279133_lan_up_port_held(struct zx279133_eth *eth)
++{
++	u32 ppu;
++
++	mutex_lock(&eth->datapath_lock);
++	ppu = eth->lan_up_ppu ?: eth->lan_up_hw_ppu;
++	mutex_unlock(&eth->datapath_lock);
++	return ppu;
++}
++
+ /*
+- * LAN-side PPU state: the ingress start PC of the RTL8372N path, the protocol
+- * action tables of the LAN ports and the SPA attributes of their memories.
++ * LAN 一侧的 PPU 状态：LAN 口的入口起始 PC、协议动作表与口属性。
+  *
+- * On the F7615MV3 every LAN jack enters the PPU at the microcode's port
+- * entry (start PC 10, flow 1, from the microcode's own port-flow table): the
+- * three GE jacks through SPA memories 2..4 (SMAC1..3) and the 2.5G jack
+- * through memory 5 (XMAC0).  The entry program looks the port up in the MF
+- * extension table and in the protocol action tables, and a flow it routes to
+- * the WAN can have a PPPoE header pushed, which the ordinary-Ethernet program
+- * (PC 561) never does; the per-port tables are also kept for the logical
+- * ports 59..63 (the transport VIDs).  This code came from the SR1010, where
+- * XMAC0 is the uplink to an external RTL8372N whose frames carry the
+- * transport VLAN; on this board no LAN frame does.
++ * F7615MV3 上每个 LAN 口都从微码的口入口进 PPU（起始 PC 10、流号 1，取自微码自己的口流表）：三个千兆口经 SPA 内存 2..4（SMAC1..3），2.5G 口经内存 5（XMAC0）。入口程序要在 MF 扩展表与协议动作表里查这个口，路由到 WAN 的流可以加 PPPoE 头，普通以太网的程序（PC 561）不会。
+  *
+- * The LAN carries traffic whether or not the WAN has a link, so this belongs
+- * to the shared data path and is programmed before RX is enabled. It used to
+- * be done by the WAN link-up. With no WAN link the LAN then stayed on the
+- * factory defaults (empty protocol tables), and every LAN frame went through
+- * the default path to queue 0 and CPU0. The entry PC, the protocol tables and
+- * the attributes belong together: the entry program relies on the tables, so
+- * none of them can be moved on its own.
++ * WAN 有没有链路 LAN 都在传帧，所以这属于共用的数据面，在开收包之前写。以前它放在 WAN 链路起来时做，WAN 没链路时 LAN 一直是出厂缺省（协议动作表空），LAN 的帧全部走缺省路径进队列 0、上 CPU0。入口 PC、协议动作表与口属性是一套：入口程序依赖这些表，哪一样都不能单独挪走。
+  */
+ static int zx279133_lan_port_bringup(struct zx279133_eth *eth)
+ {
+@@ -3803,9 +3865,17 @@ static int zx279133_lan_port_bringup(struct zx279133_eth *eth)
+ 	if (ret)
+ 		return ret;
+ 
+-	return zx279133_lan_vport_bringup(eth);
++	/*
++	 * NP 配置刚整套写过，硬件里没有 lan_up 口：口这一侧，内存 1..7 的字 0 由 zx279133_ppu_mcode_prepare() 按微码写回入口，内存 1..5 的 iswanport 由 zx279133_mf_port_ppuinit() 清掉，各 LAN 口的协议动作表在上面写回 LAN 表；全局这一侧，SDT 1 项 0 由 zx279133_np_ppu_init_tail() 重写，NPPT +0x10、+0x8000 被 NPPT 全局软复位清掉。期望的 lan_up 口由 zx279133_hardware_prepare() 末尾的 zx279133_lan_up_sync() 补写。
++	 */
++	eth->lan_up_hw_ppu = 0;
++	eth->lan_up_hw_done = false;
++	return 0;
+ }
+ 
++/*
++ * eth0 的上行（XMAC1，SPA 内存 6）链路起来时把它设成 NP 的上行口：原厂光口作以太网上联时的 lan_up 口就是 6（docs/15 §3.3）。全局两处（NPPT +0x8000 [11:6]、+0x10 的 lan_up 口与使能）同原厂 lan_up 的写法（“LAN 口作上行”一节的 tm_sw_lan_up_pon_set()）；口这一侧另写：内存 6 的字 0 从 PON 口抄、协议动作表写 WAN 表、口属性取原厂现场值，再写 CPU 发包的报文类型表；SDT 1 的全局 WAN 口不动（初值已是 6）。NP 只有一个 lan_up 口，eth0 与 wan_ports 设的 LAN 口互斥（zx279133_open()、zx279133_lan_up_port_set()）。
++ */
+ int zx279133_wan_port_bringup(struct zx279133_eth *eth)
+ {
+ 	u32 reg;
+diff --git a/drivers/net/ethernet/zte/zx279133-offload.c b/drivers/net/ethernet/zte/zx279133-offload.c
+index 8a335de..929990c 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -155,7 +155,7 @@ struct zx279133_flow_entry {
+ 	bool pppoe;
+ 	/* From a LAN port, out by the WAN path; else from the WAN port. */
+ 	bool upstream;
+-	/* Out of a LAN port, a second WAN, rather than the WAN port. */
++	/* 从 LAN 口进、从另一个普通 LAN 口出的路由流：Linux 路由把一个没写 wan_ports 的 LAN 口当 WAN 用（wan_ports 设的上行口算 WAN 口，不在此列） */
+ 	bool lan_routed;
+ 	/*
+ 	 * Kept out of the hardware, holding nothing there: only remembers,
+@@ -1074,7 +1074,7 @@ static void zx279133_fast_response_build(u8 *fast,
+ 	fast[30] = BIT(5) | BIT(4) | BIT(3);
+ 	if (ingress == ZX279133_FLOW_PORT_LAN) {
+ 		/*
+-		 * wan_mode（字节 29 bit 1）：本机原厂只在 LAN 口作上行（lan_up，NPPT +0x10 登记的口）时置，gemport 是那个口（zte_api_fast_l3_session_add() 给 lan_up_port | 0xf0000000，fast_hashinfo_set() 按高 4 位非 0 置 wan_mode）；走 PON 的上行不置、gemport 是 GEM 口。本驱动的 WAN 口与切成 WAN 型的 LAN 口都按 lan_up 走，所以 LAN 进来的都置。出口是普通 LAN 口的路由流（lan_routed）原厂没有对应的写法，置不置都未经实测。
++		 * wan_mode（字节 29 bit 1）：本机原厂只在 LAN 口作上行（lan_up，NPPT +0x10 登记的口）时置，gemport 是那个口（zte_api_fast_l3_session_add() 给 lan_up_port | 0xf0000000，fast_hashinfo_set() 按高 4 位非 0 置 wan_mode）；走 PON 的上行不置、gemport 是 GEM 口。本驱动的 eth0 方向不卸载（zx279133_flow_dev_port()），WAN 只有 wan_ports 设的上行口，按 lan_up 走，所以 LAN 进来的都置。出口是普通 LAN 口的路由流（lan_routed）原厂没有对应的写法，置不置都未经实测。
+ 		 */
+ 		fast[29] |= BIT(1);
+ 	}
+@@ -1086,7 +1086,7 @@ static void zx279133_fast_response_build(u8 *fast,
+ 		fast[30] |= BIT(0);
+ 	}
+ 	/*
+-	 * IPv4 流 WAN 一侧的端口总是写（同原厂 fast_hashinfo_set()）；IPv6 流原厂不改端口、不置 sport_en/dport_en（应答第 30 字节两向都是 0x38，kmod-trace 跑原厂核过，captures/20261209-wired-nat/raw/emu-v6-key-vendor.txt），只在端口真改了时才写。两个 LAN 口之间（其中一个作第二 WAN）哪一侧都可能被改写。
++	 * IPv4 流 WAN 一侧的端口总是写（同原厂 fast_hashinfo_set()）；IPv6 流原厂不改端口、不置 sport_en/dport_en（应答第 30 字节两向都是 0x38，kmod-trace 跑原厂核过，captures/20261209-wired-nat/raw/emu-v6-key-vendor.txt），只在端口真改了时才写。两个普通 LAN 口之间的路由流（lan_routed，其中一个由 Linux 路由当 WAN 用）哪一侧都可能被改写。
+ 	 */
+ 	if ((!ipv6 && ingress == ZX279133_FLOW_PORT_LAN) ||
+ 	    xlate->src_port != data->tuple.src_port) {
+@@ -1247,21 +1247,24 @@ static int zx279133_flow_lan_vid(struct zx279133_eth *eth,
+ }
+ 
+ /*
+- * 设备在数据面的哪一侧、帧从哪个口出：WAN 口给 zx279133_tx_port；LAN 口给它的 PPU 口号（原厂流表的出口口号，
+- * 不是 DSA 的传输 VID），不是单个口的 LAN 设备给 0。切成 WAN 型的 LAN 口（第二个 WAN）算 WAN。
++ * 设备在数据面的哪一侧、帧从哪个口出：LAN 口给它的 PPU 口号（原厂流表的出口口号，不是 DSA 的传输 VID），不是单个口的 LAN 设备给 0。wan_ports 设成 NP 上行口（lan_up）的 LAN 口算 WAN（zx279133_lan_up_port_set()）；lan_up_ppu 不持锁读，调用方按 lan_up_gen 核对（zx279133_flow_replace()）。
++ *
++ * eth0（XMAC1 加 PON SerDes 这一侧）进出的流不卸载，答 NONE、留在软件路径：原厂走 PON 上行时应答写 GEM 口、不置 wan_mode（zx279133_fast_response_build() 里 wan_mode 一段的说明），本驱动只有 lan_up 的写法，eth0 方向一次也没上过真机；PON 上行接上之后按原厂补（zte-f7615mv3 的 docs/TASKS.md「PON 上行（XG-PON）移植」）。
+  */
+ static enum zx279133_flow_port
+ zx279133_flow_dev_port(struct zx279133_eth *eth, struct net_device *dev,
+ 		       u16 *gemport)
+ {
+-	unsigned long wan_vports = READ_ONCE(eth->lan_wan_vports);
++	u8 lan_up = READ_ONCE(eth->lan_up_ppu);
+ 	u16 vid = 0;
+ 
+ 	if (!dev)
+ 		return ZX279133_FLOW_PORT_NONE;
+ 	if (dev == eth->ndev) {
+-		*gemport = zx279133_tx_port;
+-		return ZX279133_FLOW_PORT_WAN;
++		dev_info_once(eth->dev,
++			      "flows through %s stay in software: the PON uplink entry layout is not written yet\n",
++			      netdev_name(dev));
++		return ZX279133_FLOW_PORT_NONE;
+ 	}
+ 	if (!eth->lan_ndev ||
+ 	    (dev != eth->lan_ndev &&
+@@ -1270,7 +1273,7 @@ zx279133_flow_dev_port(struct zx279133_eth *eth, struct net_device *dev,
+ 	if (zx279133_flow_lan_vid(eth, dev, &vid))
+ 		vid = 0;
+ 	*gemport = vid ? zx279133_flow_vid_ppu(vid) : 0;
+-	if (vid && wan_vports & BIT(vid - ZX279133_LAN_TRANSPORT_VID_MIN))
++	if (vid && *gemport == lan_up)
+ 		return ZX279133_FLOW_PORT_WAN;
+ 	return ZX279133_FLOW_PORT_LAN;
+ }
+@@ -1394,8 +1397,7 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 	    !is_valid_ether_addr(data->eth.h_dest))
+ 		return -EOPNOTSUPP;
+ 	/*
+-	 * Besides LAN <-> WAN, a flow may be routed between two LAN ports,
+-	 * as when one of them serves as a second WAN.
++	 * 除了 LAN 与 WAN（wan_ports 设的上行口；eth0 方向不卸载）之间，流也可以在两个普通 LAN 口之间路由，如 Linux 路由把其中一个没写 wan_ports 的 LAN 口当 WAN 用。
+ 	 */
+ 	*egress = zx279133_flow_dev_port(offload->eth, odev, gemport);
+ 	if (*egress == ZX279133_FLOW_PORT_NONE || !*gemport ||
+@@ -1489,9 +1491,14 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 	u8 fast[ZX279133_FAST_DATA_SIZE];
+ 	bool ipv6, pppoe, snat;
+ 	u16 gemport, pppoe_sid = 0;
++	u32 lan_up_gen;
+ 	u8 ip_proto;
+ 	int ret;
+ 
++	/*
++	 * 流分类（zx279133_flow_dev_port()）在锁外读 lan_up_ppu：解析到上锁之间 wan_ports 可能换了上行口，换角色时撤掉的流里没有这一条，按旧角色组的项就会留在硬件里。解析之前记下代号、上锁之后比对，变了就返回 -EAGAIN，nf_flow_table 在这条流下一个包走软件路径时再提交。
++	 */
++	lan_up_gen = smp_load_acquire(&offload->eth->lan_up_gen);
+ 	ret = zx279133_flow_parse(offload, bind_dev, f, &data, &xlate,
+ 				  &ingress, &egress, &gemport, &ip_proto,
+ 				  &pppoe_sid, &ipv6);
+@@ -1521,16 +1528,17 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 		ret = -ENETDOWN;
+ 		goto out_free;
+ 	}
++	if (offload->eth->lan_up_gen != lan_up_gen) {
++		ret = -EAGAIN;
++		goto out_free;
++	}
+ 	peer = xa_load(&offload->flows, f->cookie);
+ 	if (peer) {
+ 		ret = peer->refused ? -EOPNOTSUPP : 0;
+ 		goto out_free;
+ 	}
+ 	/*
+-	 * The hardware adds a PPPoE header only on the way out of the WAN
+-	 * port: an entry for a session on a LAN port, a second WAN, is never
+-	 * hit. Refuse it, but remember the flow, so that its other half,
+-	 * which comes in PPPoE, is refused too.
++	 * 硬件只在出上行口（WAN 口或 wan_ports 设的上行口）时加 PPPoE 头：普通 LAN 口（Linux 路由当 WAN 用、没写 wan_ports）上的 PPPoE 会话，表项永远不中。拒绝它，但记下这条流，好让带 PPPoE 进来的另一半也被拒绝。
+ 	 */
+ 	if (entry->lan_routed && pppoe_sid) {
+ 		entry->refused = true;
+@@ -1645,10 +1653,7 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 						       &entry->reply_node,
+ 						       zx279133_flow_reply_ht_params);
+ 	/*
+-	 * A flow out of a LAN port tells where its host is: give the host the
+-	 * SDT 9 entry its frames need to reach the flow table, both for a LAN
+-	 * client and for the gateway behind a LAN port used as a second WAN.
+-	 * Without one they still work, through the CPU.
++	 * 从 LAN 口出的流说明了目的主机在哪个口：给它装上帧要进流表所需的 SDT 9 项，LAN 上的客户端与 Linux 路由当 WAN 用的普通 LAN 口后面的网关都一样。没有这一项流也照样通，只是走 CPU。
+ 	 */
+ 	if (egress == ZX279133_FLOW_PORT_LAN) {
+ 		entry->host = zx279133_host_get(offload, data.eth.h_dest,
+@@ -1992,7 +1997,7 @@ static int zx279133_flow_setup_block(struct zx279133_flow_offload *offload,
+ }
+ 
+ /*
+- * 硬件流卸载缺省开：只是让驱动接受 nftables flowtable 的 flags offload（与 tc 的流块）绑定；要不要卸载仍由用户侧定，OpenWrt 的 flow_offloading_hw 缺省关。流表的写法同原厂 fast_table_write()（缺省 SDT 0x2b + ikey，回退 SDT 14），子表登记、表项格式与放法 kmod-trace 逐字节核过。写 0 时绑定一律答 -EOPNOTSUPP。
++ * 硬件流卸载缺省开：只是让驱动接受 nftables flowtable 的 flags offload（与 tc 的流块）绑定；要不要卸载仍由用户侧定，OpenWrt 的 flow_offloading_hw 缺省关。流表的写法同原厂 fast_table_write()（缺省 SDT 0x2b + ikey，回退 SDT 14），子表登记、表项格式与放法 kmod-trace 逐字节核过。写 0 时绑定一律答 -EOPNOTSUPP。eth0 方向的流不卸载（zx279133_flow_dev_port() 上方的说明）。
+  *
+  * 真机（2026-12-09，模拟条件：lan1 的 RTL8221B 做 PCS 环回，设备上的 natpeer 假扮 WAN 侧服务器，zte-f7615mv3 的 captures/20261209-wired-nat/、captures/20261209-wired3/）：IPv4 的 UDP、TCP NAPT 两向由 NP 转（只走 SDT 14 的一版与缺省 0x2b + ikey 的一版都过），IPv6 路由流与 PPPoE 下的 IPv4 NAPT 两向由 NP 转，改写与校验和正确；100 条连接（60 UDP、40 TCP）同时卸载、回显全收；临时调小上限后 0x2b 用尽回退 SDT 14、DDR 满进 zcam、再满留在软件路径，各级都由 NP 转或照常经 CPU 转，上限放开后软件路径的流在下一次提交时进 0x2b；五轮增删之后各个池回到 0；没写 wan_ports 时两个 LAN 口之间的路由流两向也由 NP 转。下行的流在 wan_ports 设的上行口上经 iswanport 查中（补丁 479）。
+  */
+@@ -2044,27 +2049,42 @@ static struct zx279133_eth *zx279133_wan_ports_eth(struct device *dev)
+ 				      lan_service) : NULL;
+ }
+ 
++/* PPU 口 ppu（1..5）的 LAN 口名，日志用；找不到对应的网络设备时写成 "ppu<号>"。name 至少 IFNAMSIZ 字节 */
++void zx279133_lan_port_name(struct zx279133_eth *eth, u32 ppu, char *name)
++{
++	struct net_device *ndev;
++	u16 vid;
++
++	snprintf(name, IFNAMSIZ, "ppu%u", ppu);
++	rcu_read_lock();
++	for_each_netdev_rcu(&init_net, ndev)
++		if (!zx279133_flow_lan_vid(eth, ndev, &vid) &&
++		    zx279133_flow_vid_ppu(vid) == ppu) {
++			strscpy(name, ndev->name, IFNAMSIZ);
++			break;
++		}
++	rcu_read_unlock();
++}
++
+ /*
+- * wan_ports: the LAN ports switched to WAN-type, by name. Writing
+- * "<port> 1" switches one, "<port> 0" switches it back; userspace does it
+- * for the ports its firewall puts in a WAN zone.
++ * wan_ports：设成 NP 上行口（lan_up）的 LAN 口，按名字。写 "<口> 1" 把它设成上行口，写 "<口> 0" 设回 LAN 口；NP 只有一个 lan_up 口，同时只能有一个（zx279133_lan_up_port_set()）。用户态给防火墙放进 WAN 区的那个 LAN 口设，这个口不能在网桥里。写硬件失败时再写一次同样的内容就是重试。
+  */
+ static ssize_t wan_ports_show(struct device *dev,
+ 			      struct device_attribute *attr, char *buf)
+ {
+ 	struct zx279133_eth *eth = zx279133_wan_ports_eth(dev);
+-	unsigned long wan_vports;
+ 	struct net_device *ndev;
+ 	int n = 0;
++	u8 lan_up;
+ 	u16 vid;
+ 
+ 	if (!eth)
+ 		return -ENODEV;
+-	wan_vports = READ_ONCE(eth->lan_wan_vports);
++	lan_up = READ_ONCE(eth->lan_up_ppu);
+ 	rcu_read_lock();
+ 	for_each_netdev_rcu(&init_net, ndev)
+-		if (!zx279133_flow_lan_vid(eth, ndev, &vid) &&
+-		    wan_vports & BIT(vid - ZX279133_LAN_TRANSPORT_VID_MIN))
++		if (lan_up && !zx279133_flow_lan_vid(eth, ndev, &vid) &&
++		    zx279133_flow_vid_ppu(vid) == lan_up)
+ 			n += sysfs_emit_at(buf, n, "%s ", ndev->name);
+ 	rcu_read_unlock();
+ 	n += sysfs_emit_at(buf, n, "\n");
+@@ -2085,19 +2105,31 @@ static ssize_t wan_ports_store(struct device *dev,
+ 
+ 	if (!eth)
+ 		return -ENODEV;
+-	if (sscanf(buf, "%15s %u", name, &wan) != 2 || wan > 1)
++	if (sscanf(buf, "%15s %u", name, &wan) != 2 || wan > 1) {
++		dev_err(eth->dev,
++			"wan_ports takes \"<port> 1\" (make the LAN port the NP's uplink) or \"<port> 0\" (set it back)\n");
+ 		return -EINVAL;
++	}
+ 	ndev = dev_get_by_name(&init_net, name);
+-	if (!ndev)
++	if (!ndev) {
++		dev_err(eth->dev, "wan_ports: no network device %s\n", name);
+ 		return -ENODEV;
++	}
+ 	ret = zx279133_flow_lan_vid(eth, ndev, &vid);
+-	/* A bridged port is a LAN port. */
+-	if (!ret && wan && netif_is_bridge_port(ndev))
++	if (ret)
++		dev_err(eth->dev,
++			"wan_ports: %s is not a LAN port of this switch\n",
++			name);
++	else if (wan && netif_is_bridge_port(ndev)) {
++		dev_err(eth->dev,
++			"%s is a bridge port, which is a LAN port; take it out of the bridge before making it the uplink\n",
++			name);
+ 		ret = -EBUSY;
++	}
+ 	dev_put(ndev);
+ 	if (ret)
+ 		return ret == -EBUSY ? ret : -EINVAL;
+-	ret = zx279133_lan_vport_wan_set(eth, vid, wan);
++	ret = zx279133_lan_up_port_set(eth, zx279133_flow_vid_ppu(vid), wan);
+ 
+ 	return ret ? ret : count;
+ }
+diff --git a/drivers/net/ethernet/zte/zx279133-switch.c b/drivers/net/ethernet/zte/zx279133-switch.c
+index 014db8f..83cee8b 100644
+--- a/drivers/net/ethernet/zte/zx279133-switch.c
++++ b/drivers/net/ethernet/zte/zx279133-switch.c
+@@ -1514,30 +1514,7 @@ zx279133_switch_get_tag_protocol(struct dsa_switch *ds, int port,
+ }
+ 
+ /*
+- * Whether a port's traffic is LAN traffic or WAN traffic is the NPPT's
+- * business, and the NPPT keeps one set of tables per transport VID.  This
+- * is the tree's rule: a port that has joined a bridge is a LAN port, and a
+- * port that has left it is a WAN port.
+- *
+- * Whether this board wants that rule is a separate question, and the answer
+- * is not known from the tree, so it is a parameter rather than a decision.
+- *
+- * The tree's RTL8372N driver calls the same two functions, but on the
+- * SR1010 no DSA port ever leaves a bridge, so only the "join" half of the
+- * rule can ever fire there.  On this board one of the four jacks is a WAN,
+- * and the tree's np.c says what the WAN type means: a WAN-typed port has a
+- * PPPoE header removed on the way in and added on the way out, which is the
+- * factory system's "WAN over a LAN jack" and is not what a plain DHCP
+- * uplink wants.  So the default here is NOT to touch the NPPT's port type at
+- * all: the four ports keep the type the NPPT driver gave them when it
+- * brought them up, which is the ordinary-Ethernet one, and Linux's own
+- * bridge and routing do the LAN/WAN split.
+- *
+- * The parameter exists so that the other answer can be measured on the same
+- * build instead of being argued about: with wan_type=1 the tree's rule is
+- * applied as written, and a port that leaves the bridge becomes a WAN-typed
+- * port in the NPPT.  It is writable at runtime, so one RAM image can answer
+- * both ways:
++ * 口离开网桥时要不要把它设成 NP 的上行口（lan_up，zx279133_lan_up_port_set()）。缺省不设：哪个 LAN 口作上行由用户态经 NPPT 的 wan_ports 指定，Linux 自己的网桥与路由分 LAN、WAN。wan_type=1 时离开网桥的口自动设成上行口、回到网桥时设回；NP 只有一个 lan_up 口，已有上行口时后离开的口设不上（NPPT 驱动记一条错误）。上行口不进网桥：设不回、或是经 wan_ports 设的，加桥被拒绝（zx279133_switch_port_bridge_join()）。运行期可写：
+  *
+  *	echo 1 > /sys/module/zx279133_switch/parameters/wan_type
+  */
+@@ -2256,7 +2233,7 @@ module_param_cb(hw_fwd, &zx279133_switch_hw_fwd_ops, &zx279133_switch_hw_fwd,
+ MODULE_PARM_DESC(hw_fwd,
+ 		 "1: bridged LAN ports get the vendor's learn/lookup/isolation bits in the NP and the bridge FDB is synced into the NP MAC table, so known unicast between them is forwarded by the NP; 0: none of them, all frames go through the CPU (default)");
+ MODULE_PARM_DESC(wan_type,
+-		 "1: a DSA port that leaves the bridge becomes a WAN-typed NPPT port (the tree's rule); 0: leave the NPPT's port type alone (default)");
++		 "1: a DSA port that leaves the bridge becomes the NP's LAN uplink (lan_up; the NP has one); 0: only the NPPT's wan_ports sets it (default)");
+ 
+ static int zx279133_switch_port_bridge_join(struct dsa_switch *ds, int port,
+ 					     struct dsa_bridge bridge,
+@@ -2264,7 +2241,7 @@ static int zx279133_switch_port_bridge_join(struct dsa_switch *ds, int port,
+ 					     struct netlink_ext_ack *extack)
+ {
+ 	struct zx279133_switch *priv = ds->priv;
+-	int ret;
++	u16 vid = ZX279133_RTL8372N_TRANSPORT_VID_BASE + port;
+ 
+ 	/* The CPU port is the SoC's own lane, not a jack: it has no PPU
+ 	 * whose type could be changed.
+@@ -2272,12 +2249,21 @@ static int zx279133_switch_port_bridge_join(struct dsa_switch *ds, int port,
+ 	if (port == ZX279133_SWITCH_DSA_CPU_PORT)
+ 		return 0;
+ 
+-	if (zx279133_9132_wan_type) {
+-		ret = zx279133_lan_service_port_wan_set(priv->service,
+-							ZX279133_RTL8372N_TRANSPORT_VID_BASE + port,
+-							false);
+-		if (ret)
+-			return ret;
++	/*
++	 * NP 的上行口（lan_up）不进网桥：它跑 PON 口的入口程序、带 iswanport，放进网桥也不是 LAN 口的样子。wan_type=1 时离开网桥自动设成的上行口在这里先自动设回（设不回时 NPPT 驱动记错误）；之后仍是上行口的（经 wan_ports 设的，或没设回的）拒绝加桥。
++	 */
++	if (zx279133_9132_wan_type)
++		zx279133_lan_service_port_wan_set(priv->service, vid, false);
++	if (zx279133_lan_service_port_is_uplink(priv->service, vid)) {
++		const char *name = dsa_to_port(ds, port)->user->name;
++
++		NL_SET_ERR_MSG_FMT(extack,
++				   "%s is the LAN uplink: write \"%s 0\" to wan_ports",
++				   name, name);
++		dev_err(ds->dev,
++			"%s is the NP's LAN uplink; write \"%s 0\" to wan_ports before adding it to a bridge\n",
++			name, name);
++		return -EBUSY;
+ 	}
+ 	priv->br_num[port] = bridge.num;
+ 	/*
+@@ -2300,10 +2286,13 @@ static void zx279133_switch_port_bridge_leave(struct dsa_switch *ds, int port,
+ 	priv->br_num[port] = 0;
+ 	priv->vlan_filtering[port] = false;
+ 	zx279133_switch_fwd_sync(priv);
+-	if (zx279133_9132_wan_type)
+-		zx279133_lan_service_port_wan_set(priv->service,
+-						  ZX279133_RTL8372N_TRANSPORT_VID_BASE + port,
+-						  true);
++	/* 设不上时 NPPT 驱动已记了原因；wan_type=1 下网络重启时每个离开网桥的口都来设一次、除第一个外都设不上，这里只记调试级 */
++	if (zx279133_9132_wan_type &&
++	    zx279133_lan_service_port_wan_set(priv->service,
++					      ZX279133_RTL8372N_TRANSPORT_VID_BASE + port,
++					      true))
++		dev_dbg(ds->dev, "port %d left the bridge but did not become the LAN uplink (wan_type=1)\n",
++			port);
+ }
+ 
+ /*
+diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
+index 8879a6b..2a434d4 100644
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1329,15 +1329,27 @@ enum zx279133_tx_csum_fallback {
+ 	ZX279133_TX_CSUM_COUNT,
+ };
+ 
++/*
++ * NP 全局里随 lan_up 口变的三处，各只存这几位（zx279133_lan_up_sync()）：SDT 1 项 0 字 0 的全局 WAN 口与第二 WAN 口 [19:8]，NPPT +0x8000 [11:6]，NPPT +0x10 的 lan_up 口与使能 {8, 3:0}
++ */
++struct zx279133_lan_up_regs {
++	u32 wanports;
++	u32 down_port;
++	u32 lan_up;
++};
++
+ struct zx279133_eth {
+ 	struct device *dev;
+ 	struct net_device *ndev;
+ 	struct net_device *lan_ndev;
+ 	/*
+-	 * LAN ports switched to WAN-type in the PPU, one bit per transport VID
+-	 * from ZX279133_LAN_TRANSPORT_VID_MIN; written under datapath_lock.
++	 * LAN 口作上行（wan_ports）：lan_up_ppu 是期望值，即最近一次请求要设成 lan_up 口的 SPA 内存（1..5，0 为没有）；lan_up_hw_ppu 是硬件里写过上行口样子的口（写到一半失败的也算，0 为硬件里没有），lan_up_hw_done 表示它两侧都写完了；lan_up_saved 是置位之前全局那三处的值、撤销时写回；lan_up_gen 在期望值每次改变时加一（zx279133_flow_replace() 用它核对锁外读到的 lan_up_ppu）。都在 datapath_lock 下改；流分类与 wan_ports 的读不持锁读 lan_up_ppu。
+ 	 */
+-	unsigned long lan_wan_vports;
++	u8 lan_up_ppu;
++	u8 lan_up_hw_ppu;
++	bool lan_up_hw_done;
++	u32 lan_up_gen;
++	struct zx279133_lan_up_regs lan_up_saved;
+ 	/*
+ 	 * The port id the IDM TX descriptor names for a LAN frame that carries
+ 	 * no transport VID, and the value the debugfs "txp" command turns.
+@@ -1540,10 +1552,7 @@ struct zx279133_eth {
+ 	struct mutex np_ind_lock;
+ 	/* 串起 MF 口属性字 19 的读改写（zx279133_mf_port_attr_update()） */
+ 	struct mutex mf_attr_lock;
+-	/*
+-	 * 串起 SDT 6（口出表）项的读改写：LAN 口之间的转发掩码（rtnl 与 lan_control_lock 下）与 LAN 口改 WAN 类型
+-	 * （datapath_lock 下，sysfs 的 wan_ports 不持 rtnl）各改同一项的不同位
+-	 */
++	/* 串起 SDT 6（口出表）项的读改写：LAN 口之间的转发掩码（zx279133_np_lan_fwd_set()） */
+ 	struct mutex portout_lock;
+ 	/* Serializes read-modify-write of shared WANID table entries. */
+ 	struct mutex wanid_lock;
+@@ -1700,7 +1709,10 @@ void zx279133_route_set(struct zx279133_eth *eth, bool enabled);
+ int zx279133_vlan_runtime_prepare(struct zx279133_eth *eth);
+ int zx279133_wan_port_bringup(struct zx279133_eth *eth);
+ void zx279133_program_spa_uc_macs(struct zx279133_eth *eth);
+-int zx279133_lan_vport_wan_set(struct zx279133_eth *eth, u16 vport, bool wan);
++int zx279133_lan_up_port_set(struct zx279133_eth *eth, u32 ppu, bool en);
++int zx279133_lan_up_sync(struct zx279133_eth *eth);
++u32 zx279133_lan_up_port_held(struct zx279133_eth *eth);
++void zx279133_lan_port_name(struct zx279133_eth *eth, u32 ppu, char *name);
+ int zx279133_np_lan_fwd_set(struct zx279133_eth *eth, u32 ppu, u32 fwd_mask);
+ void zx279133_rx_mode_work(struct work_struct *work);
+ void zx279133_program_spa_cpu_mac(struct zx279133_eth *eth,

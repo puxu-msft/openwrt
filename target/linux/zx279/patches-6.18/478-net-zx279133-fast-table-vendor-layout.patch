@@ -1,0 +1,1538 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] net: ethernet: zte: zx279133: 流表按本机原厂 fast_table_write() 写：缺省 SDT 0x2b + ikey、回退 SDT 14，登记子表、放法、整项尾部与出口口号
+
+硬件流卸载此前一条流也命中不了：本机原厂的流表是多表哈希，表项只有落在 parser 里登记过的子表上才会被查，驱动从没登记；流表的写法出自 SK-D840N，另有几处与本机原厂不同。用 kmod-trace 的 --np-se 在主机上跑本机原厂 np.ko（先 fast_Init()，再 fast_table_write()、fast_flow_rule_del()），取出原厂的完整写法（亲验字节 + 模拟器），本补丁照它改：
+
+1. 两张表，缺省走 0x2b：原厂先分 ikey（4096 位的位图取第一个空位），把应答前 16 字节写进 ikey 表 SDT 0x2c（ERAM 命令 0x8c000000），ikey 号写进应答第 26..27 字节低 13 位，再写 SDT 0x2b（256 位，一项占 zcam 一行的两格：应答第 17..31 字节与 18 位老化号打包成第 0..14 字节，键在 15..30，尾字节 0xc0）；0x2b 放不下就把那一项 ikey 写回 0、放掉，回退到 SDT 14（512 位整项）；ikey 用尽时直接回退。删流照原厂次序：表项清零、是这张表最后一项就注销、ikey 项写 0。
+2. 子表登记（zx279133_fast_table_register()，np.c）：每张表第一项写进硬件之前登记——parser 掩码项（命令 0x8800 | 掩码地址，48 字节键的末 16 字节是流键、第 0..2 字节不比，信息字 0x2b 为 0x01000144、SDT 14 为 0x010041a4）与多表索引项（0x2b 为 0x8640、SDT 14 为 0x8630，值 = 子表个数 << 15 | 掩码地址 << 9）；最后一项撤掉后索引项写 掩码地址 << 9（子表个数 0，同原厂）。64 个掩码地址两张表共用，谁先登记谁拿 0。多表号在建表时记下。
+3. 放法：0x2b 没有 DDR，先 zcell 的 20 个候选行（每行放两项，对齐到 0..1 或 2..3 格）、再 zreg（4 块 × 4 行）；SDT 14 先 DDR（桶号 = 选择字 0 + 键 + 全 0 尾部的 CRC32 低 18 位），撞桶再 zcell 整行、再 zreg。zcam 每行的占用改成格掩码、各表共用（SDT 9 的单格项可以与 0x2b 的半行同在一行，同原厂 se_hash_get_available_mask()；这一点读原厂代码得出，模拟器没跑过两张表混合的序列，真机未见）；每张表在 zcam 里的项数上限同原厂 core_sdt_init()（SDT 14 256、0x2b 4096）。DDR 撤项照原厂 se_ddr_data_write()，桶里留下 0x80 与 63 个 0；写合并映射下第 0 字节单独先写、隔一道屏障再写其余 63 字节。清流时先撤全部表项、再注销子表、最后才放回 WANID 等软件一侧的引用（撤不成的旧项随子表注销失效，它用的 WANID 在这之前不还原、不给别的流）；撤不成（写超时）的格记下、仍占着，下一次登记之前先撤；注销没成时记下“仍登记”、掩码地址留给这张表，下一次登记沿用、清流时重试。
+4. 整项尾部：应答末字节（m_hit、pri、action）与 18 位老化号照原厂打包（末字节低 2 位、老化号、末字节高 6 位）。命中位两张表都在地址 = 老化号处读清，老化号共用一个池。
+5. 出口口号：出口是 LAN 口时应答字节 20 写 PPU 口号（1..5，原厂 fast_get_ppuport_from_sport()），不再写 DSA 的传输 VID；LAN 口作上行时写那个口并置 wan_mode。
+6. WANID：字 0 低 16 位是原厂的 m_ethtype。带 PPPoE 时写以太类型（加头 0x8864、去头写去头后的 0x0800 或 0x86dd），同原厂 wanid_table_set()；共用一项 WANID 的判据加上以太类型。不带 PPPoE 时保留初始化写的值（原厂写 0；驱动写原厂运行期镜像的初值 1996，常量由 ZX279133_WANID_L3_MTU 改名 ZX279133_WANID_ETHTYPE_INIT，带 PPPoE 之外的作用未核，已过真机，不动）。
+7. IPv6 流：应答只在端口真改了时才写端口、置 sport_en/dport_en（原厂 IPv6 应答第 30 字节两向都是 0x38）。键的 CRC32 算法与原厂 comm_sip/dip_compress() 逐字节相同（69 对地址），注释照改。
+8. 模块参数 hw_flow_offload（补丁 476 加、缺省关）缺省改开：多条流、各级回退与增删抖动在真机上都过（见下面的验证）。它只是让驱动接受 nftables flowtable 的 flags offload 绑定，卸载不卸载仍由用户侧定，OpenWrt 的 flow_offloading_hw 缺省关。
+9. debugfs zx279133-flows 开头两行汇总：第一行是两张表的项数（其中在 zcam 里的）、子表登记着时的掩码地址（项数为 0 还登记着的标 unregister-failed）与清流时没撤成、仍占着的 zcam 格数；第二行是各个池分出去的个数（ikey、SDT 14 的 DDR 桶、流计数、老化号、zcam 的格、借给流的 WANID 引用），流全撤掉、SDT 9 也空了之后都应回到 0，查泄漏用。
+
+勘误：上一版说明写“PPPoE 要走 0x2b，SDT 14 整项装不下 len_changed”，不对——两张表都不存应答第 16..18 字节，带不带 PPPoE 的表项逐字节相同，差别只在 WANID 项。
+
+主机侧核对：驱动的分配、组项、写入、撤项、登记函数原样抽到主机桩，与原厂模拟按同一串操作（388 次加、386 次删：普通增删与 ikey 复用、0x2b 撞桶 40 项进 zcell 32 项进 zreg 第 73 项回退、ikey 用尽回退、SDT 14 的 DDR 撞桶进 zcam、两表交替注销再登记、SDT 14 填满与 256 项上限）逐行比：parser 登记、SE 算法块命令字与数据字、ikey 表写、DDR 桶内容，2132 行全同（zte-f7615mv3 的 captures/20261209-wired-nat/raw/emu-ikey-seq.txt、emu-ikey-vendor-np.ko.txt、emu-ikey-driver-stub.txt、emu-ikey-compare.txt）；只走 SDT 14 的旧序列与上一版输出逐行相同。评审修改后重跑，仍 2132 行全同；另在主机桩里注入注销那笔 parser 写超时（captures/20261209-wired-nat/raw/emu-ikey-unregister-fault-seq.txt、emu-ikey-unregister-fault-driver-stub.txt）：子表记为仍登记、掩码地址 0 留给 0x2b，SDT 14 随后登记拿地址 1，0x2b 再来一项沿用地址 0 重新登记，之后注销成功放回地址 0。原厂 PPPoE、IPv6 的下表另从 zte_api_fast_l3_session_add() 顶层跑过（captures/20261209-wired-nat/raw/emu-pppoe-vendor.txt、emu-v6-key-vendor.txt）。
+
+与原厂不同的取舍（代码里就近各写一句）：0x2b 第一项放不下时原厂已登记、留一张空子表，驱动放下之后才登记（zx279133_flow_hw_add()）；原厂不检查 ikey 项的写入结果，驱动让这次插入失败、不回退 SDT 14（回退只为放不下，zx279133_flow_storage_alloc()）；原厂一个 WAN 连接一项 WANID、每加一条流按这条流整项改写，驱动按项的内容共用，比上以太类型之后 PPPoE 去头的 IPv4、IPv6 流各占一项（zx279133_wanid_fits()）；硬件层的重键原厂在写完硬件后才查，驱动写之前按键查重、返回 -EEXIST。
+
+没改、仍待核对的：应答的队列与 tcont（字节 28，驱动写 0）；WANID 字 3 的 m_rsv（原厂下行写 1，驱动保留原值）；出口是普通 LAN 口的路由流原厂没有对应写法。
+
+评审修改（独立评审之后）：清流的次序改成撤表项、注销子表、放回 WANID，注销失败记“仍登记”并保留掩码地址、清流时重试（原先清流不论注销成没成都清掉掩码地址位图，注销失败后计数已归 0、地址却仍被索引项指着）；hw_flow_offload 上方的说明照第三版真机改写；WANID 字 0 低 16 位统一叫 m_ethtype、常量改名；与原厂有意不同的三处在代码就近写明；SDT 9 与 0x2b 半行同行一条标上证据等级；新写的英文注释改中文、手工折行的注释每段并成一行；讲 len_changed 的注释挪到写它的那一处；debugfs zx279133-flows 开头加汇总行（第 9 条）；证据指针改指 zte-f7615mv3 的 captures/20261209-wired-nat/raw/。
+
+类别：长远可用方案（真机判据通过后升为最佳方案）。根因归属：我方（沿用 SK-D840N 的单表写法，没按本机原厂的多表哈希登记）。确定度：原厂写法亲验字节 + 模拟器；模拟器不建模插入结果与查表命中，只证明写法。适用范围：板型专用（本机 np.ko 的 SDT 清单与多表号；同 SoC、同 np.ko 的板子大概率同理，未验）。验证：主机桩逐字节比对；外部模块方式编译（-Werror、W=1，单独 478 与 478 + 479 都过）；真机运行期（zte-f7615mv3 的 captures/20261209-wired-nat/，模拟条件：lan1 的 RTL8221B 做 PCS 环回，设备上 natpeer 假扮 WAN 侧服务器）：只走 SDT 14 的上一版 UDP、TCP NAPT 两向由 NP 转，改写与校验和正确，TCP 的 FIN/RST 上 CPU、撤流后回 CPU；第三版（缺省 0x2b + ikey，加 479）IPv4 UDP、TCP 走 0x2b + ikey 两向由 NP 转，IPv6 路由流、PPPoE 下的 IPv4 NAPT 两向由 NP 转、加去头正确（下行要入口口置 iswanport，补丁 479 的 wan_ports）。评审修改之后的这一版（试验 wired-nat 第四版 19616a93f97，10:01–10:05，同一份 captures 的第四版一节）：同第三版两向由 NP 转，TTL 与 IPv6 跳数两向减一（PPPoE 下同样），TCP 撤流后 debugfs 汇总回到 2 项。与 470–477、479 合栈（captures/20261209-wired3/，模拟条件同上）：试验 wired3caps（16f37d60502，合栈加只在试验里的三个上限参数）上 100 条连接（60 UDP、40 TCP）同时卸载，200 项都在 0x2b，回显 4000/4000，CPU 只收到各条 UDP 流的第一个包与 TCP 的控制段；撤流后两张表都注销、各池回到 0；上限临时调成 ikey 4、DDR 4、SDT 14 的 zcam 4 时 20 个方向里 4 个进 0x2b、4 个进 SDT 14 的 DDR、4 个进 SDT 14 的 zcam，硬件命中随流量涨，其余 8 个留在软件路径、回显照收，跑着时放开上限，软件路径的流在下一次提交（约 1 s 内）进 0x2b；五轮各 40 条连接的增删之后各池回到 0；不写 wan_ports 时两个 LAN 口之间的路由流两向也由 NP 转（0x2b，TTL 63）。试验 wired3（8b89b328f0d，即本补丁的定型版本）上 IPv4 UDP 200、TCP 200（FIN 收尾）、IPv6 UDP 200、PPPoE 下 UDP 200 各一轮，回显全收、TTL 与跳数 63，CPU 只收到第一个包与 TCP 的控制段。定型件（试验 wired3 cbfa5dcf7d7，2026-12-10，captures/20261209-wired3/raw/f1–f5）补测：已卸载的 UDP 流上 20 个 3000 字节的报文（主机分成首片与两个后续片）的首片与后续片全部上 CPU（f_up1 20、f_upn 40）、由软件完整转出（f_out1 20、f_outn 40），流仍在硬件里；同一流上 TTL 1 的包上 CPU、不被 NP 转出，但 NP 上送前已改写了源地址（上送的包源地址已不是主机的），内核在路由之前就丢了、不回 ICMP Time Exceeded（只有软件 flowtable 时同样的包回 5/5），登记在 zte-f7615mv3 的 docs/TASKS.md「NP 流卸载的覆盖面」。没测：真对端（WAN 侧服务器跑在设备 CPU 上，吞吐没有意义）；TCP 控制段走原因 83 还是 84 没分开；下行的分片；PPPoE 加头之后超过口 MTU 的包。
+---
+diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
+index 9a4eae7..81bf7cf 100644
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -778,7 +778,11 @@ int zx279133_program_wanid_cpu_mac(struct zx279133_eth *eth, const u8 *addr)
+ 	return zx279133_program_one_wanid_cpu_mac(eth, 16, addr);
+ }
+ 
++/*
++ * WANID 项的字段，取自本机 np.ko 的 wanid_table_set() 与 wanid_table_print_entry() 的字段名（kmod-trace 从 zte_api_fast_l3_session_add() 顶层跑原厂 PPPoE 流核过，zte-f7615mv3 的 captures/20261209-wired-nat/raw/emu-pppoe-vendor.txt）：字 0 = m_sessionid << 16 | m_ethtype，字 3 的 bit 27:26 = m_pppoe（1 加头、2 去头）。原厂加头写 0x8864、去头写去头后的以太类型（IPv4 0x0800、IPv6 0x86dd），不带 PPPoE 的流写 0。本驱动不带 PPPoE 时 m_ethtype 保留初始化写的 ZX279133_WANID_ETHTYPE_INIT（原厂运行期镜像的初值 1996，见 zx279133_np_ppu_init_tail()；带 PPPoE 之外的作用未核，已过真机的写法不改）。
++ */
+ #define ZX279133_WANID_PPPOE_SID	GENMASK(31, 16)
++#define ZX279133_WANID_ETHTYPE		GENMASK(15, 0)
+ #define ZX279133_WANID_PPPOE_MODE	GENMASK(27, 26)
+ 
+ static int zx279133_wanid_write(struct zx279133_eth *eth, unsigned int wanid,
+@@ -790,6 +794,10 @@ static int zx279133_wanid_write(struct zx279133_eth *eth, unsigned int wanid,
+ 	memcpy(data, base, sizeof(data));
+ 	data[0] &= ~ZX279133_WANID_PPPOE_SID;
+ 	data[0] |= FIELD_PREP(ZX279133_WANID_PPPOE_SID, profile->sid);
++	if (profile->pppoe) {
++		data[0] &= ~ZX279133_WANID_ETHTYPE;
++		data[0] |= FIELD_PREP(ZX279133_WANID_ETHTYPE, profile->ethtype);
++	}
+ 	if (profile->sip)
+ 		data[1] = profile->sip;
+ 	data[2] = get_unaligned_be32(profile->mac + 2);
+@@ -802,9 +810,9 @@ static int zx279133_wanid_write(struct zx279133_eth *eth, unsigned int wanid,
+ }
+ 
+ /*
+- * A flow may share an entry whose MAC and PPPoE rewrite match its own. The
+- * source address matters only to flows that source-NAT, so a flow that does
+- * not ignores it, and an entry nobody source-NATs through takes a new one.
++ * 一条流可以共用 MAC、PPPoE 模式与会话号、以太类型都与它相同的项。源地址只对做 SNAT 的流要紧：不做 SNAT 的流不看它，没有 SNAT 流在用的项可以给新来的 SNAT 流改写源地址。
++ *
++ * 与原厂有意不同：原厂一个 WAN 连接一项 WANID，每加一条流都按这条流把整项改写一遍（wanid_table_set()）；这里按项的内容共用，比上以太类型之后，PPPoE 去头的 IPv4、IPv6 流各占一项（0x0800、0x86dd）。
+  */
+ static bool zx279133_wanid_fits(const struct zx279133_wanid_slot *slot,
+ 				const struct zx279133_wanid_profile *profile)
+@@ -812,6 +820,7 @@ static bool zx279133_wanid_fits(const struct zx279133_wanid_slot *slot,
+ 	return ether_addr_equal(slot->profile.mac, profile->mac) &&
+ 	       slot->profile.pppoe == profile->pppoe &&
+ 	       slot->profile.sid == profile->sid &&
++	       slot->profile.ethtype == profile->ethtype &&
+ 	       (!profile->sip || !slot->snat_users ||
+ 		slot->profile.sip == profile->sip);
+ }
+@@ -932,7 +941,7 @@ static int zx279133_wanid_show(struct seq_file *s, void *unused)
+ 		put_unaligned_be16(data[3], mac);
+ 		put_unaligned_be32(data[2], mac + 2);
+ 		sip = cpu_to_be32(data[1]);
+-		seq_printf(s, "%2u %08x %08x %08x %08x mtu %lu sid %lu sip %pI4 mac %pM pppoe %lu users %u snat %u\n",
++		seq_printf(s, "%2u %08x %08x %08x %08x ethtype %#06lx sid %lu sip %pI4 mac %pM pppoe %lu users %u snat %u\n",
+ 			   i, data[0], data[1], data[2], data[3],
+ 			   data[0] & GENMASK(15, 0),
+ 			   FIELD_GET(ZX279133_WANID_PPPOE_SID, data[0]),
+@@ -2807,12 +2816,9 @@ int zx279133_9132_debugfs_init(struct zx279133_eth *eth)
+ }
+ #endif
+ 
+-#define ZX279133_FAST_IKEY_SDT_ID	0x2c
+-#define ZX279133_FAST_STAT_BASE_BLOCK	0x9081
+-#define ZX279133_FAST_STAT_ENTRY_STRIDE	64
+-#define ZX279133_SMMU0_CMD_READ64	0x08000000
+-#define ZX279133_SMMU0_CMD_READ_CLEAR	0x40000000
+-
++/*
++ * ikey 表（ERAM 的 SDT 0x2c，128 位一项）的第 index 项写成 data 这 4 个字，同原厂 fast_ikey_table_write()（se_eram_table_set(0x2c, index, 4, 应答)）：0x2b 一支的应答前 16 字节，按小端字原样；原厂先读一次再整项写，128 位整项的写与读回无关，这里直接写。
++ */
+ int zx279133_fast_ikey_write(struct zx279133_eth *eth, u32 index,
+ 			     const u32 *data)
+ {
+@@ -2823,6 +2829,11 @@ int zx279133_fast_ikey_write(struct zx279133_eth *eth, u32 index,
+ 				    ZX279133_SMMU0_CMD_WRITE);
+ }
+ 
++#define ZX279133_FAST_STAT_BASE_BLOCK	0x9081
++#define ZX279133_FAST_STAT_ENTRY_STRIDE	64
++#define ZX279133_SMMU0_CMD_READ64	0x08000000
++#define ZX279133_SMMU0_CMD_READ_CLEAR	0x40000000
++
+ static int zx279133_fast_stat_counter_read(struct zx279133_eth *eth,
+ 					   u32 index, u64 *counter)
+ {
+@@ -2937,17 +2948,16 @@ static int zx279133_np_ppu_init_tail(struct zx279133_eth *eth)
+ 		return ret;
+ 
+ 	/*
+-	 * The vendor cspd runtime WANID image uses a 1996-byte L3 limit.
+-	 * Keep that vendor-compatible CPU-WAN limit; it is not a 9K datapath
+-	 * configuration. WANIDs 0 and 1 still carry the two CPU MACs.
++	 * WANID 各项的 m_ethtype（字 0 低 16 位）写原厂运行期镜像（cspd）里的初值 1996（ZX279133_WANID_ETHTYPE_INIT，带 PPPoE 之外的作用未核）；WANID 0、1 另带两个 CPU MAC。
+ 	 */
+ 	for (i = 0; i < ZX279133_WANID_COUNT; i++) {
+ 		ret = zx279133_smmu0_read(eth, (16386 + i) << 7, data, 4,
+ 					  ZX279133_SMMU0_CMD_READ);
+ 		if (ret)
+ 			return ret;
+-		data[0] = (data[0] & ~GENMASK(15, 0)) |
+-			  ZX279133_WANID_L3_MTU;
++		data[0] = (data[0] & ~ZX279133_WANID_ETHTYPE) |
++			  FIELD_PREP(ZX279133_WANID_ETHTYPE,
++				     ZX279133_WANID_ETHTYPE_INIT);
+ 		ret = zx279133_smmu0_write(eth, (16386 + i) << 7, data, 4,
+ 					   ZX279133_SMMU0_CMD_WRITE);
+ 		if (ret)
+@@ -4028,6 +4038,10 @@ static int zx279133_se_hash_sdt_create(struct zx279133_eth *eth, u32 sdt_no,
+ 			return -ENOSPC;
+ 		eth->se_multi_idx_map |= BIT(t);
+ 		t <<= 4;
++		if (sdt_no == ZX279133_FAST_256B_SDT_ID)
++			eth->se_fast_multi_idx[ZX279133_FAST_256B] = t;
++		else if (sdt_no == ZX279133_FAST_512B_SDT_ID)
++			eth->se_fast_multi_idx[ZX279133_FAST_512B] = t;
+ 		field = (t >> 5) & 0xf;
+ 	} else {
+ 		u32 key_base = key_base_tab[width];
+@@ -4073,6 +4087,53 @@ static int zx279133_se_hash_sdt_create(struct zx279133_eth *eth, u32 sdt_no,
+ 	return 0;
+ }
+ 
++/*
++ * 流表的两张 SDT（0x2b、14）都是多表哈希：表项落在哪张子表、比键的哪几个字节，由 parser 里的两样登记决定——掩码项（命令 0x8800 | 掩码地址：48 字节键的掩码 12 个字 + 信息字）与这张 SDT 的多表索引项（命令 0x8600 | 多表号：子表个数 << 15 | 掩码地址 << 9）。没有登记时这张 SDT 一张子表也没有，查表全不中。原厂 np.ko 的 __se_hash_multi_table_set() 在一张多表 SDT 第一次插入时登记（掩码地址取 64 个里第一个空的，两张表共用这一份地址，分配在调用方），se_hash_multi_table_del*() 删掉最后一条后把索引项的子表个数写成 0、掩码地址留在原位，掩码项不动、地址放回。写法取自 kmod-trace 的 --np-se 先跑 fast_Init() 再按序列跑原厂 fast_table_write() 与 fast_flow_rule_del()（亲验字节，序列与输出见 zte-f7615mv3 的 captures/20261209-wired-nat/raw/emu-ikey-seq.txt、emu-ikey-vendor-np.ko.txt）：掩码项的第 j 个字是 48 字节掩码第 32 + 4j..35 + 4j 字节的小端（j = 0..3），其余 8 个字是前 32 字节的掩码、全 0（字序未核，全 0 时无关）。信息字由 __se_hash_multi_table_set() 0x88f4c..0x88fd8 拼成：位 0..8 是原厂键掩码结构里的属性（位 7..8 是位宽码，256 位 2、512 位 3；位 3..6 是 0x2b 8、14 4，位 0..2 都是 4，含义未核），位 9..13 是子表号 tbl_id（每种位宽各自从 0 分，两张表各是自己位宽里唯一的子表，都是 0；注销再登记仍是 0，模拟器核过），位 14、24 取自这张 SDT 的描述字（即本驱动建表时 node[1] bit 25 = 建表参数 tf 的 bit 0、node[0] bit 11 = 老化），推断是 DDR 使能（14 有、0x2b 没有，与原厂 0x2b 不进 DDR 相符）与老化使能（两张都有）。数值以模拟器跑出的为准。
++ */
++#define ZX279133_SE_MULTI_KEYMASK_CMD	0x8800
++#define ZX279133_SE_MULTI_INDEX_CMD	0x8600
++#define ZX279133_SE_MULTI_INDEX_ONE	BIT(15)
++#define ZX279133_SE_MULTI_INDEX_ADDR_SHIFT	9
++#define ZX279133_FAST_KEYMASK_WORDS	13
++
++static const u32 zx279133_fast_keymask_info[ZX279133_FAST_TABLES] = {
++	[ZX279133_FAST_256B] = 0x01000144,
++	[ZX279133_FAST_512B] = 0x010041a4,
++};
++
++int zx279133_fast_table_register(struct zx279133_eth *eth,
++				 enum zx279133_fast_table table,
++				 u32 keymask_addr, bool on)
++{
++	u32 keymask[ZX279133_FAST_KEYMASK_WORDS] = {};
++	u32 index = keymask_addr << ZX279133_SE_MULTI_INDEX_ADDR_SHIFT;
++	int ret = 0;
++
++	mutex_lock(&eth->np_ind_lock);
++	if (on) {
++		/* 流键 16 字节在 48 字节键的末尾：第 0..2 字节不比，3..15（端口、地址、协议）全比 */
++		keymask[0] = 0xff000000;
++		keymask[1] = 0xffffffff;
++		keymask[2] = 0xffffffff;
++		keymask[3] = 0xffffffff;
++		keymask[ZX279133_FAST_KEYMASK_WORDS - 1] =
++			zx279133_fast_keymask_info[table];
++		ret = zx279133_se_parser_write(eth,
++					       ZX279133_SE_MULTI_KEYMASK_CMD |
++					       keymask_addr,
++					       keymask, ARRAY_SIZE(keymask));
++		index |= ZX279133_SE_MULTI_INDEX_ONE;
++	}
++	if (!ret)
++		ret = zx279133_se_parser_write(eth,
++					       ZX279133_SE_MULTI_INDEX_CMD |
++					       eth->se_fast_multi_idx[table],
++					       &index, 1);
++	mutex_unlock(&eth->np_ind_lock);
++
++	return ret;
++}
++
+ static int zx279133_se_plcr_write(struct zx279133_eth *eth, u32 addr,
+ 				  u32 value)
+ {
+diff --git a/drivers/net/ethernet/zte/zx279133-offload.c b/drivers/net/ethernet/zte/zx279133-offload.c
+index 5fa468e..8a335de 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -25,17 +25,21 @@
+ 
+ #define ZX279133_FAST_KEY_SIZE		16
+ #define ZX279133_FAST_DATA_SIZE		32
+-#define ZX279133_FAST_IKEY_SIZE		16
+-#define ZX279133_FAST_IKEY_DEPTH	4096
+ #define ZX279133_ZCAM_BLOCKS		4
+ #define ZX279133_ZCAM_CELLS		5
+ #define ZX279133_ZCAM_ADDRS		256
+ #define ZX279133_ZCAM_ENTRY_SIZE	64
+-#define ZX279133_ZCAM_SLOTS		(ZX279133_ZCAM_BLOCKS * \
++#define ZX279133_ZCELL_SLOTS		(ZX279133_ZCAM_BLOCKS * \
+ 					 ZX279133_ZCAM_CELLS * \
+ 					 ZX279133_ZCAM_ADDRS)
+-/* np.ko core_sdt_init() gives SDT14 256 ZCAM entries before DDR overflow. */
+-#define ZX279133_FAST_FULL_ZCAM_LIMIT	256
++/*
++ * zcam 的行编号：先是 zcell（4 块 × 5 格 × 256 行，按哈希选候选行），之后是 zreg（每块 4 行，不按哈希、谁都能放）。原厂每行一个 4 格的占用字节、各张表共用（se_hash_zcam_get_zcell/zreg_available_space()），zreg 行 r 的命令字地址是 0x0d + r、格号段为 0、带 bit 13（se_hash_zcam_table_zreg_id_correct()，g_pon_cputype 为 1 时；模拟器跑出的命令字核过）。
++ */
++#define ZX279133_ZREG_ROWS		4
++#define ZX279133_ZCAM_SLOTS		(ZX279133_ZCELL_SLOTS + \
++					 ZX279133_ZCAM_BLOCKS * ZX279133_ZREG_ROWS)
++#define ZX279133_ZREG_ADDR_BASE		0x0d
++#define ZX279133_ZCAM_CMD_ZREG		BIT(13)
+ #define ZX279133_DDR_BUCKET_SHIFT	6
+ #define ZX279133_DDR_BUCKET_SIZE		BIT(ZX279133_DDR_BUCKET_SHIFT)
+ #define ZX279133_DDR_BUCKETS		(ZX279133_SE_HASH_REQUIRED_SIZE >> \
+@@ -46,12 +50,17 @@
+ #define ZX279133_SE_ALG_WR_CMD		0x50004
+ #define ZX279133_SE_ALG_WR_DATA		0x50008
+ #define ZX279133_SE_HASH_AGCLK		BIT(2)
+-#define ZX279133_FAST_MULTI_SELECTOR	0x01
+-#define ZX279133_FAST_MULTI_FOOTER	0xc1
+-#define ZX279133_FAST_FULL_SELECTOR	0x00
+-#define ZX279133_FAST_FULL_FOOTER	0xe0
++/*
++ * 流表的表项：哈希输入的选择字与尾字节的低 5 位是子表号 tbl_id（两张表都是 0，zx279133_fast_table_register()），尾字节高 3 位是有效 | 位宽码（512 位 3、256 位 2）。
++ */
++#define ZX279133_FAST_SELECTOR		0x00
++#define ZX279133_FAST_512B_FOOTER	0xe0
++#define ZX279133_FAST_256B_FOOTER	0xc0
++
++/* parser 的多表掩码项有 64 个地址（原厂 hash_multi_idx_addr_alloc/free() 的位图） */
++#define ZX279133_SE_KEYMASK_ADDRS	64
+ 
+-/* 一行 zcam 512 位分成 4 个 128 位的格，SDT 9 的一项占一格 */
++/* 一行 zcam 512 位分成 4 个 128 位的格：SDT 9 的一项占一格，0x2b 的一项占对齐的两格，SDT 14 的一项占整行 */
+ #define ZX279133_ZCAM_QUARTERS		4
+ /* SDT 9：CRC 的选择字与字 3 的有效、类型位 */
+ #define ZX279133_L2_SELECTOR		0x00
+@@ -124,12 +133,14 @@ struct zx279133_flow_entry {
+ 	/* An upstream entry is indexed by the key its reply will have. */
+ 	struct rhash_head reply_node;
+ 	u8 reply_key[ZX279133_FAST_KEY_SIZE];
+-	u8 zblock;
+-	u8 zcell;
+-	u8 zaddr;
++	/* 在哪张流表（SDT 0x2b 或 14）；0x2b 的项另占 ikey 表的第 ikey 项 */
++	enum zx279133_fast_table table;
++	u16 ikey;
++	/* 不在 DDR 时：zcam 的行（zcell 或 zreg，见 ZX279133_ZCAM_SLOTS）与起始格 */
++	u16 zslot;
++	u8 quarter;
+ 	u32 ddr_bucket;
+ 	u32 age;
+-	u16 ikey;
+ 	u16 stat;
+ 	u8 wanid;
+ 	struct zx279133_l2_entry *host;
+@@ -152,7 +163,6 @@ struct zx279133_flow_entry {
+ 	 */
+ 	bool refused;
+ 	bool reply_indexed;
+-	bool full;
+ 	bool in_ddr;
+ };
+ 
+@@ -166,17 +176,26 @@ struct zx279133_flow_offload {
+ 	struct list_head block_cb_list;
+ 	struct rhashtable l2_entries;
+ 	struct list_head l2_list;
+-	DECLARE_BITMAP(zcam_used, ZX279133_ZCAM_SLOTS);
+-	/* 每行哪几格放着 SDT 9 的项；非 0 的行在 zcam_used 里也置位，流表的项占整行、不与它们合用一行 */
++	/* 每行哪几格有项（各张表共用，同原厂的占用字节）；zcam_l2_quarters 是其中 SDT 9 的格 */
++	u8 zcam_quarters[ZX279133_ZCAM_SLOTS];
+ 	u8 zcam_l2_quarters[ZX279133_ZCAM_SLOTS];
+ 	/* 有 SDT 9 的项该撤没撤成（zcam 写超时），下一次 SDT 9 操作时重试 */
+ 	bool l2_unsettled;
+ 	unsigned long *ddr_used;
+-	DECLARE_BITMAP(ikey_used, ZX279133_FAST_IKEY_DEPTH);
+ 	DECLARE_BITMAP(age_used, ZX279133_FAST_AGE_DEPTH);
+ 	DECLARE_BITMAP(stat_used, ZX279133_FAST_STAT_DEPTH);
+-	u32 ddr_entries;
+-	u16 fast_full_zcam_used;
++	DECLARE_BITMAP(ikey_used, ZX279133_FAST_IKEY_DEPTH);
++	/* 每张流表在硬件里的项数：从 0 变 1 时登记子表、回到 0 时注销（zx279133_fast_table_get/put()） */
++	unsigned int fast_entries[ZX279133_FAST_TABLES];
++	/* 每张流表放在 zcam（zcell 与 zreg）里的项数，受 zx279133_fast_zcam_limit[] 限 */
++	unsigned int fast_zcam_entries[ZX279133_FAST_TABLES];
++	/* 登记着的子表用的掩码地址；64 个掩码地址两张表共用、取第一个空的 */
++	u8 fast_keymask_addr[ZX279133_FAST_TABLES];
++	/* 子表还登记在 parser 里：项数为 0 时是注销没成（zx279133_fast_table_unregister()），掩码地址仍归这张表，下一次登记沿用、清流时重试注销 */
++	bool fast_registered[ZX279133_FAST_TABLES];
++	DECLARE_BITMAP(keymask_used, ZX279133_SE_KEYMASK_ADDRS);
++	/* 清流时没撤成的流表项占的格（zcam 写超时）：仍占着 zcam_quarters，下一次登记子表之前先撤掉（zx279133_fast_stale_settle()） */
++	u8 zcam_stale[ZX279133_ZCAM_SLOTS];
+ };
+ 
+ static const struct rhashtable_params zx279133_flow_key_ht_params = {
+@@ -263,9 +282,7 @@ static u32 zx279133_crc32(u32 poly, const u8 *data, size_t len)
+ }
+ 
+ /*
+- * zcam 第 block 块的桶号来源：选择字、键与全 0 的尾部做 CRC16，偶数块 0x1021、奇数块 0x8005；第 cell 格候选行是
+- * crc >> cell 的低 8 位。SDT 9 经本机 np.ko 在模拟器里核过（4 个键、首选位；填满块 0 的 5 个候选行后落到块 1，
+- * 两种 CRC 都撞上的键填满块 0、1 后落到块 2），流表的取法出自 SK-D840N 的 np.ko。
++ * zcam 第 block 块的桶号来源：选择字、键与全 0 的尾部做 CRC16，偶数块 0x1021、奇数块 0x8005；第 cell 格候选行是 crc >> cell 的低 8 位。SDT 9 经本机 np.ko 在模拟器里核过（4 个键、首选位；填满块 0 的 5 个候选行后落到块 1，两种 CRC 都撞上的键填满块 0、1 后落到块 2）；流表两张 SDT 同一算法（0x2b：两种 CRC 都相同的 72 个键依次填满块 0..3 各 5 格的同一组候选行、每行两项，再进 zreg；SDT 14 在 DDR 撞桶后同样。模拟器核过，见 zte-f7615mv3 的 captures/20261209-wired-nat/raw/emu-ikey-vendor-np.ko.txt）。
+  */
+ static u16 zx279133_zcam_crc(int block, u8 selector, const u8 *key)
+ {
+@@ -277,139 +294,141 @@ static u16 zx279133_zcam_crc(int block, u8 selector, const u8 *key)
+ 			      sizeof(hash_input));
+ }
+ 
+-static int zx279133_zcam_alloc(struct zx279133_flow_offload *offload,
+-			       const u8 *key, u8 selector, u8 *zblock,
+-			       u8 *zcell, u8 *zaddr)
++/*
++ * 第 slot 行里放得下 n 格（n = 1、2、4）的第一个位置，按 n 格对齐，放不下返回 -ENOSPC。同原厂 se_hash_get_available_mask()：0x2b 的项只放 0..1 或 2..3 格，可与同一行里 SDT 9 的单格项共用一行（共用一行这一点读原厂代码得出，模拟器没跑过两张表混合的序列，真机未见）。
++ */
++static int zx279133_zcam_fit(const struct zx279133_flow_offload *offload,
++			     unsigned int slot, unsigned int n)
++{
++	u8 mask = GENMASK(n - 1, 0);
++	unsigned int q;
++
++	for (q = 0; q < ZX279133_ZCAM_QUARTERS; q += n)
++		if (!(offload->zcam_quarters[slot] & mask << q))
++			return q;
++	return -ENOSPC;
++}
++
++/* 写 zcam 第 slot 行的命令字低 14 位：zcell 是行号 | 格 << 8，zreg 是 0x0d + 寄存器号 | bit 13，再并上块号 */
++static u32 zx279133_zcam_row_cmd(unsigned int slot)
++{
++	unsigned int block, rest;
++	u32 cmd;
++
++	if (slot < ZX279133_ZCELL_SLOTS) {
++		block = slot / (ZX279133_ZCAM_CELLS * ZX279133_ZCAM_ADDRS);
++		rest = slot % (ZX279133_ZCAM_CELLS * ZX279133_ZCAM_ADDRS);
++		cmd = rest % ZX279133_ZCAM_ADDRS |
++		      rest / ZX279133_ZCAM_ADDRS << 8;
++	} else {
++		rest = slot - ZX279133_ZCELL_SLOTS;
++		block = rest / ZX279133_ZREG_ROWS;
++		cmd = ZX279133_ZCAM_CMD_ZREG |
++		      (ZX279133_ZREG_ADDR_BASE + rest % ZX279133_ZREG_ROWS);
++	}
++
++	return cmd | (block & 1) << 11 | (block >> 1) << 12;
++}
++
++/*
++ * 每张流表在 zcam（zcell 与 zreg 合计）里至多放几项，到了就不再找 zcam：原厂 core_sdt_init() 给每张 SDT 的上限，sdt_zcam_hash_check() 在找 zcell、zreg 之前比（SDT 14 是 256；0x2b 是 .data+0x11af4，core_db_init() 写成 4096，与 ikey 个数相同，到不了）。模拟器核过：SDT 14 在 zcam 里已有 256 项时，DDR 撞桶的第 258 个键写不进（zte-f7615mv3 的 captures/20261209-wired-nat/raw/emu-ikey-seq.txt 的“壬”一段，原厂输出 emu-ikey-vendor-np.ko.txt）。
++ */
++static const unsigned int zx279133_fast_zcam_limit[ZX279133_FAST_TABLES] = {
++	[ZX279133_FAST_256B] = ZX279133_FAST_IKEY_DEPTH,
++	[ZX279133_FAST_512B] = 256,
++};
++
++/* 流表的一项在 zcam 里占几格：0x2b 两格，SDT 14 整行 */
++static unsigned int zx279133_fast_zcam_width(enum zx279133_fast_table table)
++{
++	return table == ZX279133_FAST_256B ? 2 : ZX279133_ZCAM_QUARTERS;
++}
++
++static u8 zx279133_flow_zcam_quarters(const struct zx279133_flow_entry *entry)
+ {
++	return GENMASK(zx279133_fast_zcam_width(entry->table) - 1, 0) <<
++	       entry->quarter;
++}
++
++/*
++ * 流表的项在 zcam 里找位置，同原厂 se_hash_zcam_get_zcell_available_space() 再 se_hash_zcam_get_zreg_available_space()：zcell 按块、格的次序试候选行，都放不下再按块、寄存器的次序试 16 行 zreg。
++ */
++static int zx279133_flow_zcam_alloc(struct zx279133_flow_offload *offload,
++				    struct zx279133_flow_entry *entry)
++{
++	unsigned int n = zx279133_fast_zcam_width(entry->table);
+ 	unsigned int slot;
++	int block, cell, q;
+ 	u16 crc;
+-	int block, cell;
+ 
++	if (offload->fast_zcam_entries[entry->table] >=
++	    zx279133_fast_zcam_limit[entry->table])
++		return -ENOSPC;
+ 	for (block = 0; block < ZX279133_ZCAM_BLOCKS; block++) {
+-		crc = zx279133_zcam_crc(block, selector, key);
++		crc = zx279133_zcam_crc(block, ZX279133_FAST_SELECTOR,
++					entry->key);
+ 		for (cell = 0; cell < ZX279133_ZCAM_CELLS; cell++) {
+-			*zaddr = crc >> cell;
+-			slot = zx279133_zcam_slot(block, cell, *zaddr);
+-			if (test_and_set_bit(slot, offload->zcam_used))
+-				continue;
+-			*zblock = block;
+-			*zcell = cell;
+-			return 0;
++			slot = zx279133_zcam_slot(block, cell, (u8)(crc >> cell));
++			q = zx279133_zcam_fit(offload, slot, n);
++			if (q >= 0)
++				goto found;
+ 		}
+ 	}
++	for (slot = ZX279133_ZCELL_SLOTS; slot < ZX279133_ZCAM_SLOTS; slot++) {
++		q = zx279133_zcam_fit(offload, slot, n);
++		if (q >= 0)
++			goto found;
++	}
+ 
+ 	return -ENOSPC;
++
++found:
++	entry->zslot = slot;
++	entry->quarter = q;
++	entry->in_ddr = false;
++	offload->zcam_quarters[slot] |= zx279133_flow_zcam_quarters(entry);
++	offload->fast_zcam_entries[entry->table]++;
++
++	return 0;
+ }
+ 
+ static int zx279133_ddr_alloc(struct zx279133_flow_offload *offload,
+-			      struct zx279133_flow_entry *entry, u8 selector)
++			      struct zx279133_flow_entry *entry)
+ {
+ 	u8 hash_input[49] = {};
+ 	u32 crc;
+ 
+-	hash_input[0] = selector;
++	hash_input[0] = ZX279133_FAST_SELECTOR;
+ 	memcpy(hash_input + 1, entry->key, ZX279133_FAST_KEY_SIZE);
+ 	crc = zx279133_crc32(ZX279133_HASH_CRC32_POLY, hash_input, sizeof(hash_input));
+ 	entry->ddr_bucket = crc & (ZX279133_DDR_BUCKETS - 1);
+ 	if (test_and_set_bit(entry->ddr_bucket, offload->ddr_used))
+ 		return -ENOSPC;
+ 	entry->in_ddr = true;
+-	if (!offload->ddr_entries)
+-		dev_info(offload->eth->dev,
+-			 "SDT14 fast-flow overflow entered DDR bulk 0 at bucket %u\n",
+-			 entry->ddr_bucket);
+-	offload->ddr_entries++;
+ 
+ 	return 0;
+ }
+ 
+-static int zx279133_flow_slot_alloc(struct zx279133_flow_offload *offload,
+-				    struct zx279133_flow_entry *entry,
+-				    u8 selector)
+-{
+-	int ret;
+-
+-	if (!entry->full ||
+-	    offload->fast_full_zcam_used < ZX279133_FAST_FULL_ZCAM_LIMIT) {
+-		ret = zx279133_zcam_alloc(offload, entry->key, selector,
+-					  &entry->zblock, &entry->zcell,
+-					  &entry->zaddr);
+-		if (!ret) {
+-			if (entry->full)
+-				offload->fast_full_zcam_used++;
+-			return 0;
+-		}
+-		if (!entry->full)
+-			return ret;
+-	}
+-
+-	ret = zx279133_ddr_alloc(offload, entry, selector);
+-	if (ret != -ENOSPC)
+-		return ret;
+-
+-	/* The external table has one 512-bit slot per CRC32 result.  Resolve a
+-	 * collision through the ZCAM's 4 blocks x 5 CRC16 candidates.
+-	 */
+-	ret = zx279133_zcam_alloc(offload, entry->key, selector,
+-				  &entry->zblock, &entry->zcell, &entry->zaddr);
+-	if (!ret)
+-		offload->fast_full_zcam_used++;
+-
+-	return ret;
+-}
+-
++/* zx279133_flow_storage_alloc() 分到的都放回去：DDR 桶或 zcam 的格，0x2b 的项连同 ikey 号 */
+ static void zx279133_flow_slot_release(struct zx279133_flow_offload *offload,
+ 				       const struct zx279133_flow_entry *entry)
+ {
++	if (entry->table == ZX279133_FAST_256B)
++		__clear_bit(entry->ikey, offload->ikey_used);
+ 	if (entry->in_ddr) {
+ 		__clear_bit(entry->ddr_bucket, offload->ddr_used);
+-		offload->ddr_entries--;
+ 		return;
+ 	}
+ 
+-	clear_bit(zx279133_zcam_slot(entry->zblock, entry->zcell,
+-				     entry->zaddr), offload->zcam_used);
+-	if (entry->full)
+-		offload->fast_full_zcam_used--;
++	offload->zcam_quarters[entry->zslot] &= ~zx279133_flow_zcam_quarters(entry);
++	offload->fast_zcam_entries[entry->table]--;
+ }
+ 
+ /*
+- * As np.ko's fast_table_write(): a multi entry, whose response starts in the
+- * IKEY table, while the ZCAM and the 4096 IKEYs have room, else a full SDT14
+- * entry, which can overflow into the DDR bulk. The LAN entry program adds a
+- * PPPoE header from either.
+- */
+-static int zx279133_flow_storage_alloc(struct zx279133_flow_offload *offload,
+-				       struct zx279133_flow_entry *entry)
+-{
+-	int ret;
+-
+-	if (!entry->full) {
+-		ret = zx279133_flow_slot_alloc(offload, entry,
+-					       ZX279133_FAST_MULTI_SELECTOR);
+-		if (!ret) {
+-			ret = zx279133_fast_index_alloc(offload->ikey_used,
+-							ZX279133_FAST_IKEY_DEPTH,
+-							&entry->ikey);
+-			if (!ret)
+-				return 0;
+-			zx279133_flow_slot_release(offload, entry);
+-		}
+-		if (ret != -ENOSPC)
+-			return ret;
+-		entry->full = true;
+-	}
+-
+-	return zx279133_flow_slot_alloc(offload, entry,
+-					ZX279133_FAST_FULL_SELECTOR);
+-}
+-
+-/*
+- * 从 quarter 格起写 words 个字（4 的倍数）。AGCLK 的读改写与 SMMU0 的访问（它改同一个寄存器的 bit 0）同在
+- * np_ind_lock 下，免得两边交错时把对方的位写丢。
++ * 写 zcam 第 slot 行（zcell 或 zreg），从 quarter 格起写 words 个字（4 的倍数）。AGCLK 的读改写与 SMMU0 的访问（它改同一个寄存器的 bit 0）同在 np_ind_lock 下，免得两边交错时把对方的位写丢。
+  */
+ static int zx279133_zcam_write(struct zx279133_flow_offload *offload,
+-			       u8 zblock, u8 zcell, u8 zaddr, u8 quarter,
++			       unsigned int slot, u8 quarter,
+ 			       const u32 *table, unsigned int words)
+ {
+ 	struct zx279133_eth *eth = offload->eth;
+@@ -431,8 +450,8 @@ static int zx279133_zcam_write(struct zx279133_flow_offload *offload,
+ 		writel(table[i], eth->pps_base + ZX279133_SE_ALG_WR_DATA +
+ 		       16 * quarter + 4 * i);
+ 
+-	cmd = zaddr | (zblock >> 1) << 12 | (zblock & 1) << 11 |
+-		zcell << 8 | ((BIT(words / 4) - 1) << quarter & 0xf) << 16;
++	cmd = zx279133_zcam_row_cmd(slot) |
++	      ((BIT(words / 4) - 1) << quarter & 0xf) << 16;
+ 	writel(cmd, eth->pps_base + ZX279133_SE_ALG_WR_CMD);
+ 
+ out_restore_clock:
+@@ -462,14 +481,16 @@ static int zx279133_l2_write(struct zx279133_flow_offload *offload,
+ 
+ 	if (!clear)
+ 		zx279133_l2_entry_build(w, l2);
+-	ret = zx279133_zcam_write(offload, l2->zblock, l2->zcell, l2->zaddr,
++	ret = zx279133_zcam_write(offload,
++				  zx279133_zcam_slot(l2->zblock, l2->zcell,
++						     l2->zaddr),
+ 				  l2->quarter, w, ARRAY_SIZE(w));
+ 	if (!ret)
+ 		l2->in_hw = !clear;
+ 	return ret;
+ }
+ 
+-/* 候选行里第一个空格，行已被流表的项占了的跳过；次序同原厂（块、格、行内的格依次） */
++/* 候选行里第一个空格（与流表的项共用一行时只用它们没占的格，同原厂各表共用的占用字节，读原厂代码得出，模拟器没跑过两张表混合的序列，真机未见）；次序同原厂（块、格、行内的格依次） */
+ static int zx279133_l2_slot_alloc(struct zx279133_flow_offload *offload,
+ 				  struct zx279133_l2_entry *l2)
+ {
+@@ -485,17 +506,13 @@ static int zx279133_l2_slot_alloc(struct zx279133_flow_offload *offload,
+ 		crc = zx279133_zcam_crc(block, ZX279133_L2_SELECTOR, key);
+ 		for (cell = 0; cell < ZX279133_ZCAM_CELLS; cell++) {
+ 			u8 zaddr = crc >> cell;
+-			u8 *quarters;
+ 
+ 			slot = zx279133_zcam_slot(block, cell, zaddr);
+-			quarters = &offload->zcam_l2_quarters[slot];
+-			if (!*quarters && test_bit(slot, offload->zcam_used))
+-				continue;
+-			q = ffz(*quarters);
++			q = ffz(offload->zcam_quarters[slot]);
+ 			if (q >= ZX279133_ZCAM_QUARTERS)
+ 				continue;
+-			*quarters |= BIT(q);
+-			set_bit(slot, offload->zcam_used);
++			offload->zcam_quarters[slot] |= BIT(q);
++			offload->zcam_l2_quarters[slot] |= BIT(q);
+ 			l2->zblock = block;
+ 			l2->zcell = cell;
+ 			l2->zaddr = zaddr;
+@@ -514,8 +531,7 @@ static void zx279133_l2_slot_release(struct zx279133_flow_offload *offload,
+ 					       l2->zaddr);
+ 
+ 	offload->zcam_l2_quarters[slot] &= ~BIT(l2->quarter);
+-	if (!offload->zcam_l2_quarters[slot])
+-		clear_bit(slot, offload->zcam_used);
++	offload->zcam_quarters[slot] &= ~BIT(l2->quarter);
+ }
+ 
+ static void zx279133_l2_free(struct zx279133_flow_offload *offload,
+@@ -643,15 +659,12 @@ static int zx279133_l2_place(struct zx279133_flow_offload *offload,
+ }
+ 
+ /*
+- * 流的出口是 LAN 口（gemport 是它的传输 VID）时给目的主机一项 VID 0 的表项。网桥 FDB 同步已装的项口以网桥为准，
+- * 只为流装的项跟着流的出口走。
++ * 流的出口是 LAN 口（PPU 口 ppu）时给目的主机一项 VID 0 的表项。网桥 FDB 同步已装的项口以网桥为准，只为流装的项跟着流的出口走。
+  */
+ static struct zx279133_l2_entry *
+ zx279133_host_get(struct zx279133_flow_offload *offload, const u8 *mac,
+-		  u16 gemport)
++		  u8 ppu)
+ {
+-	u8 ppu = gemport - ZX279133_LAN_TRANSPORT_VID_MIN +
+-		 ZX279133_9132_UNI_PPU_FIRST;
+ 	struct zx279133_l2_entry *l2;
+ 
+ 	zx279133_l2_settle_all(offload);
+@@ -763,6 +776,9 @@ int zx279133_l2_fdb_hit(struct zx279133_eth *eth, const u8 *mac, u16 vid,
+ 	return ret;
+ }
+ 
++/*
++ * 同原厂 se_ddr_data_write()（写 SDT 14 的 DDR 桶时带标志 1）：整项倒序写进桶里，第 0 字节先清 bit 7，其余字节写完之后再置 bit 7。撤项也走这一条、写全 0 的项，桶里留下 0x80 与 63 个 0（原厂删除后的样子，kmod-trace 核过）。原厂写的是可缓存内存、整行回写，这里是写合并映射：第 0 字节（尾字节，含有效与位宽位）单独先写、隔一道屏障再写其余 63 字节，免得撤项时硬件看到“尾字节还有效、键已清掉一半”的中间状态。
++ */
+ static void zx279133_ddr_write(struct zx279133_flow_offload *offload,
+ 			       u32 bucket, const u32 *table)
+ {
+@@ -775,39 +791,176 @@ static void zx279133_ddr_write(struct zx279133_flow_offload *offload,
+ 	for (i = 0; i < ARRAY_SIZE(ddr_table); i++)
+ 		ddr_table[i] = src[ARRAY_SIZE(ddr_table) - 1 - i];
+ 	ddr_table[0] &= ~BIT(7);
+-	memcpy_toio(dst, ddr_table, sizeof(ddr_table));
+-	/* Publish the complete body before making the table valid. */
++	writeb(ddr_table[0], dst);
+ 	wmb();
+-	writeb(ddr_table[0] | BIT(7), dst);
+-	/* Complete the valid-bit write before reporting the rule in hardware. */
++	memcpy_toio(dst + 1, ddr_table + 1, sizeof(ddr_table) - 1);
++	/* 其余字节都写完了，再置 bit 7 */
+ 	wmb();
+-}
+-
+-static void zx279133_ddr_clear(struct zx279133_flow_offload *offload,
+-			       u32 bucket)
+-{
+-	u8 __iomem *dst = offload->eth->se_hash_mem +
+-			  (bucket << ZX279133_DDR_BUCKET_SHIFT);
+-
+-	writeb(0, dst);
+-	/* Invalidate the table before clearing data that SE may still read. */
+-	wmb();
+-	memset_io(dst + 1, 0, ZX279133_DDR_BUCKET_SIZE - 1);
+-	/* Complete the clear before returning the bucket to the allocator. */
++	writeb(ddr_table[0] | BIT(7), dst);
++	/* bit 7 的写落定之后才算写完 */
+ 	wmb();
+ }
+ 
++/*
++ * 流表的一项写进它的位置：DDR 桶（只有 SDT 14 的项）或 zcam 的格（0x2b 两格、SDT 14 整行）。table 是组好的表项（0x2b 只用前 32 字节）；写全 0 就是撤项（DDR 桶里留下 0x80 与 63 个 0，zcam 的格全 0，同原厂删项）。
++ */
+ static int zx279133_flow_table_write(struct zx279133_flow_offload *offload,
+ 				     const struct zx279133_flow_entry *entry,
+-				     const u32 *table, unsigned int words)
++				     const u32 *table)
+ {
+ 	if (entry->in_ddr) {
+ 		zx279133_ddr_write(offload, entry->ddr_bucket, table);
+ 		return 0;
+ 	}
+ 
+-	return zx279133_zcam_write(offload, entry->zblock, entry->zcell,
+-				    entry->zaddr, 0, table, words);
++	return zx279133_zcam_write(offload, entry->zslot, entry->quarter, table,
++				   4 * zx279133_fast_zcam_width(entry->table));
++}
++
++/*
++ * 重试撤掉清流时没撤成的流表项（zcam 里的格）；都撤掉了返回 0。登记子表之前调用，免得旧项随登记重新生效。整行一起写，两格的按对齐的两格写，不碰同一行里 SDT 9 的格。
++ */
++static int zx279133_fast_stale_settle(struct zx279133_flow_offload *offload)
++{
++	static const u32 table[ZX279133_ZCAM_ENTRY_SIZE / sizeof(u32)];
++	unsigned int slot, q, n;
++	u8 mask;
++	int ret;
++
++	if (!memchr_inv(offload->zcam_stale, 0, sizeof(offload->zcam_stale)))
++		return 0;
++	for (slot = 0; slot < ZX279133_ZCAM_SLOTS; slot++) {
++		n = offload->zcam_stale[slot] == GENMASK(3, 0) ?
++		    ZX279133_ZCAM_QUARTERS : 2;
++		for (q = 0; q < ZX279133_ZCAM_QUARTERS; q += n) {
++			mask = GENMASK(n - 1, 0) << q;
++			if (!(offload->zcam_stale[slot] & mask))
++				continue;
++			ret = zx279133_zcam_write(offload, slot, q, table, 4 * n);
++			if (ret)
++				return ret;
++			offload->zcam_stale[slot] &= ~mask;
++			offload->zcam_quarters[slot] &= ~mask;
++		}
++	}
++
++	return 0;
++}
++
++/*
++ * 把 ikey 表的第 ikey 项写回 0，同原厂 fast_ikey_free()（删掉 0x2b 的项之后，以及 0x2b 放不下、退回分到的 ikey 时）。写不成不要紧：已经没有 0x2b 的项指着它，下一次分到这个 ikey 时先整项重写。
++ */
++static void zx279133_flow_ikey_clear(struct zx279133_flow_offload *offload,
++				     u16 ikey)
++{
++	static const u32 zero[ZX279133_SMMU0_WORDS];
++
++	zx279133_fast_ikey_write(offload->eth, ikey, zero);
++}
++
++/*
++ * 给一项流找位置，同原厂 fast_table_write()：有空的 ikey 就分第一个空的（原厂 fast_ikey_used_table，至多 4096 个），先把应答前 16 字节写进 ikey 表，再给 0x2b 找位置（只在 zcam，这张表没有 DDR）；0x2b 放不下就把 ikey 项写回 0、放掉，回退 SDT 14：先 DDR（桶号是选择字 + 键 + 全 0 尾部的 CRC32 低 18 位，一桶一项），桶被占了再 zcam。原厂 __se_hash_table_set_by_sdt_info() 对 SDT 14 按 DDR、zcell、zreg 的次序找空间，别的哈希表按 se_hash_init() 的缺省次序 zcell、DDR、zreg。kmod-trace 的 --np-se 先跑 fast_Init() 再按序列跑原厂 fast_table_write() 核过（zte-f7615mv3 的 captures/20261209-wired-nat/raw/emu-ikey-vendor-np.ko.txt）：0x2b 先 zcell 后 zreg，同候选行的 72 项放满后第 73 项回退 14；ikey 用尽时直接回退、不写 ikey 表；SDT 14 的 DDR 桶号与本函数相同，撞桶的进 zcam 整行，再满进 zreg。
++ */
++static int zx279133_flow_storage_alloc(struct zx279133_flow_offload *offload,
++				       struct zx279133_flow_entry *entry,
++				       const u8 *fast)
++{
++	u32 ikey_data[ZX279133_SMMU0_WORDS];
++	unsigned long ikey;
++	int ret;
++
++	ikey = find_first_zero_bit(offload->ikey_used, ZX279133_FAST_IKEY_DEPTH);
++	if (ikey < ZX279133_FAST_IKEY_DEPTH) {
++		memcpy(ikey_data, fast, sizeof(ikey_data));
++		/*
++		 * 与原厂有意不同：原厂不看 ikey 项写没写成，这里写不成就让这次插入失败（nf_flow_table 之后再提交）。不放 0x2b：表项会指着没写成的 ikey 项；也不回退 SDT 14：回退是给放不下（容量）的，写超时是 SE 的间接访问出了问题。
++		 */
++		ret = zx279133_fast_ikey_write(offload->eth, ikey, ikey_data);
++		if (ret)
++			return ret;
++		entry->table = ZX279133_FAST_256B;
++		entry->ikey = ikey;
++		if (!zx279133_flow_zcam_alloc(offload, entry)) {
++			__set_bit(ikey, offload->ikey_used);
++			return 0;
++		}
++		zx279133_flow_ikey_clear(offload, ikey);
++	}
++
++	entry->table = ZX279133_FAST_512B;
++	ret = zx279133_ddr_alloc(offload, entry);
++	if (ret != -ENOSPC)
++		return ret;
++
++	return zx279133_flow_zcam_alloc(offload, entry);
++}
++
++static const u32 zx279133_fast_sdt_id[ZX279133_FAST_TABLES] = {
++	[ZX279133_FAST_256B] = ZX279133_FAST_256B_SDT_ID,
++	[ZX279133_FAST_512B] = ZX279133_FAST_512B_SDT_ID,
++};
++
++/*
++ * 这张流表的第一项写进硬件之前登记子表，同原厂 __se_hash_multi_table_set() 在一张多表 SDT 第一次插入时登记：先撤掉清流时没撤成的旧项，掩码地址取第一个空的（两张表共用，谁先登记谁拿 0；注销时放回，模拟器核过 0x2b、14 交替注销再登记时的地址）。上次注销没成、子表仍登记着的，照原地址重写一遍。
++ */
++static int zx279133_fast_table_get(struct zx279133_flow_offload *offload,
++				   enum zx279133_fast_table table)
++{
++	unsigned long addr;
++	int ret;
++
++	if (offload->fast_entries[table])
++		goto out;
++	ret = zx279133_fast_stale_settle(offload);
++	if (ret)
++		return ret;
++	addr = offload->fast_registered[table] ?
++	       offload->fast_keymask_addr[table] :
++	       find_first_zero_bit(offload->keymask_used,
++				   ZX279133_SE_KEYMASK_ADDRS);
++	if (addr == ZX279133_SE_KEYMASK_ADDRS)
++		return -ENOSPC;
++	ret = zx279133_fast_table_register(offload->eth, table, addr, true);
++	if (ret)
++		return ret;
++	__set_bit(addr, offload->keymask_used);
++	offload->fast_keymask_addr[table] = addr;
++	offload->fast_registered[table] = true;
++out:
++	offload->fast_entries[table]++;
++
++	return 0;
++}
++
++/*
++ * 注销这张表的子表（多表索引项的子表个数写 0、掩码地址照旧），同原厂删掉最后一条；成了放回掩码地址。没成时子表仍登记着、只是空的，查表照样不中：记下仍登记，地址留给这张表（不给别的表，免得这张表的索引项指着别人的掩码项），下一次登记沿用，清流时（zx279133_flow_entries_clear()）重试。
++ */
++static int zx279133_fast_table_unregister(struct zx279133_flow_offload *offload,
++					  enum zx279133_fast_table table)
++{
++	int ret;
++
++	ret = zx279133_fast_table_register(offload->eth, table,
++					   offload->fast_keymask_addr[table],
++					   false);
++	if (ret) {
++		dev_warn(offload->eth->dev,
++			 "failed to unregister flow table SDT %#x (%d); retried when the flows are cleared\n",
++			 zx279133_fast_sdt_id[table], ret);
++		return ret;
++	}
++	offload->fast_registered[table] = false;
++	__clear_bit(offload->fast_keymask_addr[table], offload->keymask_used);
++
++	return 0;
++}
++
++/* 这张流表撤掉一项之后调用：撤的是硬件里最后一项时注销子表 */
++static void zx279133_fast_table_put(struct zx279133_flow_offload *offload,
++				    enum zx279133_fast_table table)
++{
++	if (!--offload->fast_entries[table])
++		zx279133_fast_table_unregister(offload, table);
+ }
+ 
+ static void zx279133_put_ipv4(u8 *dst, __be32 addr)
+@@ -853,8 +1006,8 @@ static void zx279133_fast_key_build_v6(u8 *key,
+ 	put_unaligned(ntohs(data->tuple.dst_port), (u16 *)(key + 3));
+ 	put_unaligned(ntohs(data->tuple.src_port), (u16 *)(key + 5));
+ 
+-	/* SPA full-tuple mode covers destination then source for DIP32 and
+-	 * source then destination for SIP32, using big-endian CRC-32.
++	/*
++	 * 同本机 np.ko 的 comm_dip_compress()/comm_sip_compress()（SPA 的 IPv6 CRC 模式 0，NPPT +0x8000 bit 31 清零，原厂 tm_set_ipv6_crc_compress_mode(0) 同样）：DIP32 = CRC32(dip‖sip)、SIP32 = CRC32(sip‖dip)，多项式 0x04c11db7、初值 0、不反射；不写压缩表。kmod-trace 跑原厂两个函数与本函数比过 69 对地址逐字节相同（zte-f7615mv3 的 captures/20261209-wired-nat/raw/emu-v6-crc-vendor-vs-driver.txt）；微码查表是否按同一算法，待真机。
+ 	 */
+ 	crc = zx279133_ipv6_crc32(0, data->dst_v6.s6_addr, sizeof(data->dst_v6));
+ 	crc = zx279133_ipv6_crc32(crc, data->src_v6.s6_addr, sizeof(data->src_v6));
+@@ -889,20 +1042,24 @@ static void zx279133_fast_reply_key_build(u8 *key,
+ 	}
+ }
+ 
++/*
++ * 应答 32 字节，字段位置同本机 np.ko 的 fast_table_entry_print()：0 sport、2 flowid（低 10 位）、4 dip、8..13 dmac、14 dport、16 len_changed（低 26 位，改变的字节数的一半）、20 gemport（出口：下行是出口 UNI 的 PPU 口号，原厂 fast_get_ppuport_from_sport() 把逻辑口 0..4 换成 PPU 1..5；上行是 GEM 口，LAN 口作上行时是那个口）、23 低 5 位 wanid、26..27 低 13 位 ikey 号（组 0x2b 的表项时才填，zx279133_fast_256b_table_build()）、28 队列与 tcont、29 sip_en/dscp/限速/flow_stat_en/wan_mode、30 vlan 动作/mode/dmac_en/smac_en/dport_en/sport_en/dip_en、31 m_hit/pri/action。MAC 与 IPv4 低字节在前，同原厂 fast_hashinfo_set()。
++ */
+ static void zx279133_fast_response_build(u8 *fast,
+ 					 const struct zx279133_flow_data *data,
+ 					 const struct zx279133_flow_tuple *xlate,
+ 					 enum zx279133_flow_port ingress,
+ 					 enum zx279133_flow_port egress,
+-					 u16 gemport, u16 ikey, u16 stat,
+-					 bool has_stat, bool pppoe, u8 wanid)
++					 u16 gemport, u16 stat,
++					 bool has_stat, bool pppoe, bool ipv6,
++					 u8 wanid)
+ {
+ 	int i;
+ 
+-	/* The response stores MAC addresses and IPv4 values least-significant
+-	 * byte first, exactly as np.ko's fast_hashinfo_set() emits them.
+-	 */
+ 	memset(fast, 0, ZX279133_FAST_DATA_SIZE);
++	/*
++	 * len_changed：两向带 PPPoE 都写 4（同原厂，8 字节的 PPPoE 头记一半）。0x2b 与 SDT 14 两张表都不存应答第 16..18 字节，这个值进不了硬件，长度变化由 WANID 项的 PPPoE 模式决定（推断；真机上加头、去头都正确，zte-f7615mv3 的 captures/20261209-wired-nat/raw/v3-u4-pppoe.txt）。
++	 */
+ 	if (pppoe)
+ 		put_unaligned(4, (u32 *)(fast + 16));
+ 	put_unaligned(stat, (u16 *)(fast + 2));
+@@ -912,22 +1069,13 @@ static void zx279133_fast_response_build(u8 *fast,
+ 	put_unaligned(gemport, (u16 *)(fast + 20));
+ 	/* Bits 4:0 select the WANID entry that supplies the source MAC. */
+ 	fast[23] = wanid;
+-	put_unaligned(ikey, (u16 *)(fast + 26));
+ 	if (has_stat)
+ 		fast[29] |= BIT(4);
+ 	fast[30] = BIT(5) | BIT(4) | BIT(3);
+ 	if (ingress == ZX279133_FLOW_PORT_LAN) {
+ 		/*
+-		 * The LAN entry program has already removed the RTL8372N
+-		 * transport tag, so the frame keeps its VLAN action and only a
+-		 * PPPoE push changes its length (eight bytes, stored halved).
+-		 * wan_mode (bit 1) sends it out the WAN path, where the push
+-		 * takes the session from the WANID entry and the frame leaves
+-		 * by the port at byte 20, a LAN port too. Without it the egress
+-		 * port is cleared and the frame is lost, whichever port it is
+-		 * for.
++		 * wan_mode（字节 29 bit 1）：本机原厂只在 LAN 口作上行（lan_up，NPPT +0x10 登记的口）时置，gemport 是那个口（zte_api_fast_l3_session_add() 给 lan_up_port | 0xf0000000，fast_hashinfo_set() 按高 4 位非 0 置 wan_mode）；走 PON 的上行不置、gemport 是 GEM 口。本驱动的 WAN 口与切成 WAN 型的 LAN 口都按 lan_up 走，所以 LAN 进来的都置。出口是普通 LAN 口的路由流（lan_routed）原厂没有对应的写法，置不置都未经实测。
+ 		 */
+-		put_unaligned(pppoe ? 4 : 0, (u32 *)(fast + 16));
+ 		fast[29] |= BIT(1);
+ 	}
+ 
+@@ -938,77 +1086,83 @@ static void zx279133_fast_response_build(u8 *fast,
+ 		fast[30] |= BIT(0);
+ 	}
+ 	/*
+-	 * The port on the WAN side is always written, as np.ko does. Between
+-	 * two LAN ports either side may be translated, when one of them is a
+-	 * second WAN.
++	 * IPv4 流 WAN 一侧的端口总是写（同原厂 fast_hashinfo_set()）；IPv6 流原厂不改端口、不置 sport_en/dport_en（应答第 30 字节两向都是 0x38，kmod-trace 跑原厂核过，captures/20261209-wired-nat/raw/emu-v6-key-vendor.txt），只在端口真改了时才写。两个 LAN 口之间（其中一个作第二 WAN）哪一侧都可能被改写。
+ 	 */
+-	if (ingress == ZX279133_FLOW_PORT_LAN ||
++	if ((!ipv6 && ingress == ZX279133_FLOW_PORT_LAN) ||
+ 	    xlate->src_port != data->tuple.src_port) {
+ 		put_unaligned(ntohs(xlate->src_port), (u16 *)fast);
+ 		fast[30] |= BIT(1);
+ 	}
+-	if (ingress == ZX279133_FLOW_PORT_WAN ||
++	if ((!ipv6 && ingress == ZX279133_FLOW_PORT_WAN) ||
+ 	    xlate->dst_port != data->tuple.dst_port) {
+ 		put_unaligned(ntohs(xlate->dst_port), (u16 *)(fast + 14));
+ 		fast[30] |= BIT(2);
+ 	}
+ }
+ 
+-static void zx279133_fast_multi_table_build(u32 *table, const u8 *fast,
+-					    const u8 *key, u32 age)
++/*
++ * 原厂 se_hash_table_write() 给带老化的表组项时的打包：应答 data（len 字节）整体错开 2 位，末字节的低 2 位（action）接着打包，之后是 18 位老化号、末字节的高 6 位（m_hit、pri），共 len + 3 字节；表项里放的是其中第 3 字节起的 len 字节，打包后的前 18 位应答（data 第 0、1 字节与第 2 字节的低 2 位）不进表项。out 得到这 len 字节。
++ */
++static void zx279133_fast_pack(u8 *out, const u8 *data, unsigned int len,
++			       u32 age)
+ {
+-	u8 packed[18] = {};
+-	u8 *bytes = (u8 *)table;
++	u8 packed[ZX279133_FAST_DATA_SIZE + 3] = {};
++	unsigned int i;
+ 	u32 tail;
+-	int i;
+ 
+-	/* fast_table_write() packs response bytes 17..31 around the age index. */
+-	for (i = 0; i < 14; i++) {
+-		packed[i] |= (fast[17 + i] & 0x3) << 6;
+-		packed[i + 1] |= fast[17 + i] >> 2;
++	for (i = 0; i < len - 1; i++) {
++		packed[i] |= (data[i] & 0x3) << 6;
++		packed[i + 1] |= data[i] >> 2;
+ 	}
+-	tail = (u32)age << 8 | (fast[31] & 0x3) << 6 |
+-	       (u32)(fast[31] & ~0x3) << 24;
+-	packed[14] |= tail;
+-	packed[15] = tail >> 8;
+-	packed[16] = tail >> 16;
+-	packed[17] = tail >> 24;
+-
+-	memset(table, 0, ZX279133_ZCAM_ENTRY_SIZE / 2);
+-	memcpy(bytes, packed + 3, 15);
+-	memcpy(bytes + 15, key, ZX279133_FAST_KEY_SIZE);
+-	bytes[31] = ZX279133_FAST_MULTI_FOOTER;
++	tail = (data[len - 1] & GENMASK(1, 0)) << 6 |
++	       (age & GENMASK(17, 0)) << 8 |
++	       (u32)(data[len - 1] >> 2) << 26;
++	for (i = 0; i < sizeof(tail); i++)
++		packed[len - 1 + i] |= tail >> (8 * i);
++	memcpy(out, packed + 3, len);
+ }
+ 
+-static void zx279133_fast_full_table_build(u32 *table, const u8 *fast,
++/*
++ * SDT 14 的 64 字节表项，同原厂 fast_table_write() 走 SDT 14 那一支再经 __se_hash_table_set_by_sdt_info()、se_hash_table_write()：应答先换掉字 0 与字 4、清掉第 26 字节与第 27 字节低 5 位（ikey 号，这一支不用），再按 zx279133_fast_pack() 打包；第 15..46 字节是打包后的应答，47..62 是键，63 是尾字节。kmod-trace 的 --np-se 跑原厂 fast_table_write() 逐字节核过（不跑 fast_Init() 的回退一支，与跑过 fast_Init() 后 ikey 用尽或 0x2b 放不下的回退相同）。写 DDR 时整项倒序（zx279133_ddr_write()），写 zcam 时照原样。
++ */
++static void zx279133_fast_512b_table_build(u32 *table, const u8 *fast,
+ 					   const u8 *key, u32 age)
+ {
+ 	u32 response[ZX279133_FAST_DATA_SIZE / sizeof(u32)];
+-	u8 packed[ZX279133_FAST_DATA_SIZE + 3] = {};
+-	u8 *bytes = (u8 *)table;
+ 	u8 *response_bytes = (u8 *)response;
+-	unsigned int i;
+-	u32 tail;
++	u8 *bytes = (u8 *)table;
+ 
+-	/* fast_table_write() applies this conversion and the 18-bit age prefix
+-	 * before its age-enabled SDT14 fallback.
+-	 */
+ 	memcpy(response, fast, sizeof(response));
+ 	swap(response[0], response[4]);
+ 	response_bytes[26] = 0;
+ 	response_bytes[27] &= 0xe0;
+-	for (i = 0; i < ZX279133_FAST_DATA_SIZE - 1; i++) {
+-		packed[i] |= (response_bytes[i] & 0x3) << 6;
+-		packed[i + 1] |= response_bytes[i] >> 2;
+-	}
+-	tail = (age & GENMASK(17, 0)) << 13 |
+-	       (response_bytes[31] & GENMASK(6, 0)) << 6;
+-	for (i = 0; i < sizeof(tail); i++)
+-		packed[31 + i] += tail >> (8 * i);
+ 	memset(table, 0, ZX279133_ZCAM_ENTRY_SIZE);
+-	memcpy(bytes + 15, packed + 3, ZX279133_FAST_DATA_SIZE);
++	zx279133_fast_pack(bytes + 15, response_bytes, ZX279133_FAST_DATA_SIZE,
++			   age);
+ 	memcpy(bytes + 47, key, ZX279133_FAST_KEY_SIZE);
+-	bytes[63] = ZX279133_FAST_FULL_FOOTER;
++	bytes[63] = ZX279133_FAST_512B_FOOTER;
++}
++
++/*
++ * SDT 0x2b 的 32 字节表项，同原厂 fast_table_write() 走 0x2b 那一支：ikey 号写进应答第 26..27 字节（小端）的低 13 位、高 3 位留原值，应答第 0..15 字节在 ikey 表里（zx279133_flow_storage_alloc()），第 17..31 字节按 zx279133_fast_pack() 打包进表项第 0..14 字节，15..30 是键，31 是尾字节。第 16 字节两处都不存，第 17、18 字节与第 19 字节的低 2 位打包时丢掉：len_changed（第 16..19 字节的低 26 位）在这一支整个不进硬件。kmod-trace 的 --np-se 先跑 fast_Init() 再跑原厂 fast_table_write() 逐字节核过（应答各字节、老化号、ikey 号都不同的一百多项，zte-f7615mv3 的 captures/20261209-wired-nat/raw/emu-ikey-vendor-np.ko.txt）。只进 zcam，照原样写。
++ */
++#define ZX279133_FAST_256B_DATA_OFF	17
++
++static void zx279133_fast_256b_table_build(u32 *table, const u8 *fast,
++					   const u8 *key, u32 age, u16 ikey)
++{
++	u8 response[ZX279133_FAST_DATA_SIZE];
++	u8 *bytes = (u8 *)table;
++
++	memcpy(response, fast, sizeof(response));
++	response[26] = ikey;
++	response[27] = (response[27] & ~GENMASK(4, 0)) | (ikey >> 8 & GENMASK(4, 0));
++	memset(table, 0, ZX279133_ZCAM_ENTRY_SIZE / 2);
++	zx279133_fast_pack(bytes, response + ZX279133_FAST_256B_DATA_OFF,
++			   ZX279133_FAST_DATA_SIZE - ZX279133_FAST_256B_DATA_OFF,
++			   age);
++	memcpy(bytes + 15, key, ZX279133_FAST_KEY_SIZE);
++	bytes[31] = ZX279133_FAST_256B_FOOTER;
+ }
+ 
+ static void zx279133_flow_mangle_eth(const struct flow_action_entry *act,
+@@ -1068,6 +1222,12 @@ static int zx279133_flow_mangle_ipv4(const struct flow_action_entry *act,
+ 	return 0;
+ }
+ 
++/* LAN 口的传输 VID（59..63）对应的 PPU 口号（1..5），同交换驱动给 SDT 9 的口号 */
++static u8 zx279133_flow_vid_ppu(u16 vid)
++{
++	return vid - ZX279133_LAN_TRANSPORT_VID_MIN + ZX279133_9132_UNI_PPU_FIRST;
++}
++
+ static int zx279133_flow_lan_vid(struct zx279133_eth *eth,
+ 				 struct net_device *dev, u16 *vid)
+ {
+@@ -1087,9 +1247,8 @@ static int zx279133_flow_lan_vid(struct zx279133_eth *eth,
+ }
+ 
+ /*
+- * Where a device is in the data path, and the port its frames leave by: the
+- * WAN port, or the transport VID of a LAN port. A LAN port switched to
+- * WAN-type, a second WAN, counts as WAN; 0 when a LAN device is not one port.
++ * 设备在数据面的哪一侧、帧从哪个口出：WAN 口给 zx279133_tx_port；LAN 口给它的 PPU 口号（原厂流表的出口口号，
++ * 不是 DSA 的传输 VID），不是单个口的 LAN 设备给 0。切成 WAN 型的 LAN 口（第二个 WAN）算 WAN。
+  */
+ static enum zx279133_flow_port
+ zx279133_flow_dev_port(struct zx279133_eth *eth, struct net_device *dev,
+@@ -1110,7 +1269,7 @@ zx279133_flow_dev_port(struct zx279133_eth *eth, struct net_device *dev,
+ 		return ZX279133_FLOW_PORT_NONE;
+ 	if (zx279133_flow_lan_vid(eth, dev, &vid))
+ 		vid = 0;
+-	*gemport = vid;
++	*gemport = vid ? zx279133_flow_vid_ppu(vid) : 0;
+ 	if (vid && wan_vports & BIT(vid - ZX279133_LAN_TRANSPORT_VID_MIN))
+ 		return ZX279133_FLOW_PORT_WAN;
+ 	return ZX279133_FLOW_PORT_LAN;
+@@ -1278,6 +1437,45 @@ static bool zx279133_flow_key_exists(struct zx279133_flow_offload *offload,
+ 				      zx279133_flow_key_ht_params);
+ }
+ 
++/*
++ * 把一项流写进硬件，同原厂 fast_table_write()：找位置并定下进哪张表（zx279133_flow_storage_alloc()，0x2b 一支先写 ikey 表），按那张表组项，这张表的第一项先登记子表，再写表项。硬件写的次序同原厂：ikey 项、子表登记、表项。失败时分到的都放回去。
++ *
++ * 与原厂有意不同的一处：原厂 __se_hash_multi_table_set() 先登记子表、再找位置，0x2b 的第一项放不下（回退 SDT 14）时 0x2b 已经登记、留下一张空子表；这里放下之后才登记，表里一项都没有时不登记。
++ */
++static int zx279133_flow_hw_add(struct zx279133_flow_offload *offload,
++				struct zx279133_flow_entry *entry, const u8 *fast)
++{
++	u32 table[ZX279133_ZCAM_ENTRY_SIZE / sizeof(u32)];
++	int ret;
++
++	ret = zx279133_flow_storage_alloc(offload, entry, fast);
++	if (ret)
++		return ret;
++	if (entry->table == ZX279133_FAST_256B)
++		zx279133_fast_256b_table_build(table, fast, entry->key,
++					       entry->age, entry->ikey);
++	else
++		zx279133_fast_512b_table_build(table, fast, entry->key,
++					       entry->age);
++	ret = zx279133_fast_table_get(offload, entry->table);
++	if (ret)
++		goto err_release;
++	ret = zx279133_flow_table_write(offload, entry, table);
++	if (ret)
++		goto err_put;
++
++	return 0;
++
++err_put:
++	zx279133_fast_table_put(offload, entry->table);
++err_release:
++	if (entry->table == ZX279133_FAST_256B)
++		zx279133_flow_ikey_clear(offload, entry->ikey);
++	zx279133_flow_slot_release(offload, entry);
++
++	return ret;
++}
++
+ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 				 struct zx279133_flow_block *block,
+ 				 struct flow_cls_offload *f)
+@@ -1289,10 +1487,7 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 	struct zx279133_flow_entry *entry, *peer;
+ 	enum zx279133_flow_port ingress, egress;
+ 	u8 fast[ZX279133_FAST_DATA_SIZE];
+-	u32 ikey[ZX279133_FAST_IKEY_SIZE / sizeof(u32)];
+-	u32 table[ZX279133_ZCAM_ENTRY_SIZE / sizeof(u32)];
+-	bool ipv6, pppoe, full, snat;
+-	unsigned int table_words;
++	bool ipv6, pppoe, snat;
+ 	u16 gemport, pppoe_sid = 0;
+ 	u8 ip_proto;
+ 	int ret;
+@@ -1393,17 +1588,11 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 		}
+ 		pppoe = peer->pppoe;
+ 	}
+-	/* PPPoE pop stays out of the finite IKEY table in a full entry. */
+ 	entry->pppoe = pppoe;
+-	entry->full = pppoe && !entry->upstream;
+ 	entry->has_age = true;
+-	ret = zx279133_flow_storage_alloc(offload, entry);
+-	if (ret)
+-		goto out_free;
+-	full = entry->full;
+ 	ret = zx279133_fast_age_alloc(offload, &entry->age);
+ 	if (ret)
+-		goto out_release_storage;
++		goto out_free;
+ 	ret = zx279133_fast_index_alloc(offload->stat_used,
+ 					ZX279133_FAST_STAT_DEPTH, &entry->stat);
+ 	if (!ret) {
+@@ -1421,42 +1610,33 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 	if (pppoe && entry->upstream) {
+ 		profile.pppoe = ZX279133_WANID_PPPOE_PUSH;
+ 		profile.sid = pppoe_sid;
++		profile.ethtype = ETH_P_PPP_SES;
+ 	} else if (pppoe) {
+ 		profile.pppoe = ZX279133_WANID_PPPOE_POP;
++		profile.ethtype = ipv6 ? ETH_P_IPV6 : ETH_P_IP;
+ 	}
+ 	ret = zx279133_wanid_get(offload->eth, !entry->upstream, &profile,
+ 				 &entry->wanid);
+ 	if (ret)
+ 		goto out_release_stat;
+ 	zx279133_fast_response_build(fast, &data, &xlate, ingress, egress,
+-				     gemport, entry->ikey, entry->stat,
+-				     entry->has_stat, pppoe, entry->wanid);
+-	if (full) {
+-		zx279133_fast_full_table_build(table, fast, entry->key,
+-					       entry->age);
+-	} else {
+-		memcpy(ikey, fast, sizeof(ikey));
+-		zx279133_fast_multi_table_build(table, fast, entry->key, entry->age);
+-		ret = zx279133_fast_ikey_write(offload->eth, entry->ikey, ikey);
+-		if (ret)
+-			goto out_put_wanid;
+-	}
++				     gemport, entry->stat, entry->has_stat,
++				     pppoe, ipv6, entry->wanid);
+ 	ret = xa_err(xa_store(&offload->flows, f->cookie, entry, GFP_KERNEL));
+ 	if (ret)
+-		goto out_clear_ikey;
++		goto out_put_wanid;
+ 	ret = rhashtable_insert_fast(&offload->key_flows, &entry->key_node,
+ 				     zx279133_flow_key_ht_params);
+ 	if (ret) {
+ 		xa_erase(&offload->flows, f->cookie);
+-		goto out_clear_ikey;
++		goto out_put_wanid;
+ 	}
+-	table_words = full ? ARRAY_SIZE(table) : ARRAY_SIZE(ikey) * 2;
+-	ret = zx279133_flow_table_write(offload, entry, table, table_words);
++	ret = zx279133_flow_hw_add(offload, entry, fast);
+ 	if (ret) {
+ 		rhashtable_remove_fast(&offload->key_flows, &entry->key_node,
+ 				       zx279133_flow_key_ht_params);
+ 		xa_erase(&offload->flows, f->cookie);
+-		goto out_clear_ikey;
++		goto out_put_wanid;
+ 	}
+ 	/* An unindexed entry only keeps its reply in software. */
+ 	if (entry->upstream)
+@@ -1482,11 +1662,6 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 	mutex_unlock(&offload->eth->datapath_lock);
+ 	return 0;
+ 
+-out_clear_ikey:
+-	if (!full) {
+-		memset(ikey, 0, sizeof(ikey));
+-		zx279133_fast_ikey_write(offload->eth, entry->ikey, ikey);
+-	}
+ out_put_wanid:
+ 	zx279133_wanid_put(offload->eth, entry->wanid, snat);
+ out_release_stat:
+@@ -1494,10 +1669,6 @@ out_release_stat:
+ 		__clear_bit(entry->stat, offload->stat_used);
+ out_release_age:
+ 	__clear_bit(entry->age, offload->age_used);
+-out_release_storage:
+-	if (!full)
+-		__clear_bit(entry->ikey, offload->ikey_used);
+-	zx279133_flow_slot_release(offload, entry);
+ out_free:
+ 	mutex_unlock(&offload->lock);
+ 	mutex_unlock(&offload->eth->datapath_lock);
+@@ -1505,30 +1676,22 @@ out_free:
+ 	return ret;
+ }
+ 
++/*
++ * 撤掉一项，同原厂 fast_flow_rule_del()：表项写回空（DDR 桶写成撤项的样子、zcam 的格写全 0），撤的是这张表在硬件里的最后一项时注销子表，0x2b 的项最后把 ikey 表项写回 0（原厂 se_hash_multi_table_del_by_hash_node() 再 fast_ikey_free()，次序模拟器核过）。只有 zcam 写会失败，失败时什么都没撤。位置与 ikey 号由调用方放回（zx279133_flow_slot_release()）。
++ */
+ static int
+ zx279133_flow_entry_hw_clear(struct zx279133_flow_offload *offload,
+ 			     const struct zx279133_flow_entry *entry)
+ {
+-	u32 ikey[ZX279133_FAST_IKEY_SIZE / sizeof(u32)] = {};
+-	u32 table[ZX279133_ZCAM_ENTRY_SIZE / sizeof(u32)] = {};
++	static const u32 table[ZX279133_ZCAM_ENTRY_SIZE / sizeof(u32)];
+ 	int ret;
+ 
+-	if (entry->in_ddr) {
+-		zx279133_ddr_clear(offload, entry->ddr_bucket);
+-		ret = 0;
+-	} else {
+-		ret = zx279133_zcam_write(offload, entry->zblock, entry->zcell,
+-					  entry->zaddr, 0, table,
+-					  entry->full ? ARRAY_SIZE(table) :
+-							 ARRAY_SIZE(ikey) * 2);
+-	}
++	ret = zx279133_flow_table_write(offload, entry, table);
+ 	if (ret)
+ 		return ret;
+-	if (!entry->full) {
+-		ret = zx279133_fast_ikey_write(offload->eth, entry->ikey, ikey);
+-		if (ret)
+-			return ret;
+-	}
++	zx279133_fast_table_put(offload, entry->table);
++	if (entry->table == ZX279133_FAST_256B)
++		zx279133_flow_ikey_clear(offload, entry->ikey);
+ 
+ 	return 0;
+ }
+@@ -1563,8 +1726,6 @@ static int zx279133_flow_entry_remove(struct zx279133_flow_offload *offload,
+ 	zx279133_flow_entry_unindex(offload, entry);
+ 	xa_erase(&offload->flows, cookie);
+ 	zx279133_flow_slot_release(offload, entry);
+-	if (!entry->full)
+-		__clear_bit(entry->ikey, offload->ikey_used);
+ 	__clear_bit(entry->age, offload->age_used);
+ 	if (entry->has_stat)
+ 		__clear_bit(entry->stat, offload->stat_used);
+@@ -1688,29 +1849,48 @@ static void zx279133_flow_block_release(void *cb_priv)
+ 	kfree(cb_priv);
+ }
+ 
++/*
++ * 撤掉全部流。clear_hardware 为真时硬件留着用，次序是：先把表项从硬件撤掉，再注销子表（撤不成的项随子表一起失效；上次注销没成的这里重试），最后才放回 WANID 等软件一侧的引用，免得撤不成的旧项还生效时它用的 WANID 先被还原或给了别的流。撤不成的 zcam 格记进 zcam_stale，下一次登记之前再撤；注销也没成的，子表连同旧项留在硬件里，它们用过的 WANID 照样放回（两次写都超时才会出现，记为已知边界）。clear_hardware 为假时（解绑）不碰硬件，只放软件一侧。
++ */
+ static void
+ zx279133_flow_entries_clear(struct zx279133_flow_offload *offload,
+ 			    bool clear_hardware)
+ {
+ 	struct zx279133_l2_entry *l2, *next;
+ 	struct zx279133_flow_entry *entry;
++	enum zx279133_fast_table table;
+ 	unsigned long index;
+ 	unsigned int slot;
+ 
+ 	mutex_lock(&offload->lock);
+-	xa_for_each(&offload->flows, index, entry) {
+-		if (entry->refused) {
+-			zx279133_flow_entry_unindex(offload, entry);
+-			kfree(entry);
+-			continue;
+-		}
+-		if (clear_hardware &&
+-		    zx279133_flow_entry_hw_clear(offload, entry))
++	if (clear_hardware) {
++		xa_for_each(&offload->flows, index, entry) {
++			if (entry->refused ||
++			    !zx279133_flow_entry_hw_clear(offload, entry))
++				continue;
+ 			dev_warn(offload->eth->dev,
+ 				 "failed to clear hardware flow %lu\n", index);
+-		zx279133_wanid_put(offload->eth, entry->wanid, entry->snat);
+-		rhashtable_remove_fast(&offload->key_flows, &entry->key_node,
+-				       zx279133_flow_key_ht_params);
++			/* 只有 zcam 写会失败：那几格留着、记下，登记之前再撤 */
++			offload->zcam_stale[entry->zslot] |=
++				zx279133_flow_zcam_quarters(entry);
++		}
++		for (table = 0; table < ZX279133_FAST_TABLES; table++)
++			if (offload->fast_registered[table])
++				zx279133_fast_table_unregister(offload, table);
++	} else {
++		memset(offload->fast_registered, 0,
++		       sizeof(offload->fast_registered));
++		bitmap_zero(offload->keymask_used, ZX279133_SE_KEYMASK_ADDRS);
++		memset(offload->zcam_stale, 0, sizeof(offload->zcam_stale));
++	}
++	xa_for_each(&offload->flows, index, entry) {
++		if (!entry->refused) {
++			zx279133_wanid_put(offload->eth, entry->wanid,
++					   entry->snat);
++			rhashtable_remove_fast(&offload->key_flows,
++					       &entry->key_node,
++					       zx279133_flow_key_ht_params);
++		}
+ 		zx279133_flow_entry_unindex(offload, entry);
+ 		kfree(entry);
+ 	}
+@@ -1727,18 +1907,18 @@ zx279133_flow_entries_clear(struct zx279133_flow_offload *offload,
+ 	}
+ 	xa_destroy(&offload->flows);
+ 	xa_init(&offload->flows);
+-	bitmap_zero(offload->zcam_used, ZX279133_ZCAM_SLOTS);
+ 	for (slot = 0; slot < ZX279133_ZCAM_SLOTS; slot++)
+-		if (offload->zcam_l2_quarters[slot])
+-			__set_bit(slot, offload->zcam_used);
++		offload->zcam_quarters[slot] = offload->zcam_l2_quarters[slot] |
++					       offload->zcam_stale[slot];
+ 	bitmap_zero(offload->ddr_used, ZX279133_DDR_BUCKETS);
+ 	bitmap_zero(offload->ikey_used, ZX279133_FAST_IKEY_DEPTH);
+ 	bitmap_zero(offload->age_used, ZX279133_FAST_AGE_DEPTH);
+ 	list_for_each_entry(l2, &offload->l2_list, list)
+ 		__set_bit(l2->age, offload->age_used);
+ 	bitmap_zero(offload->stat_used, ZX279133_FAST_STAT_DEPTH);
+-	offload->fast_full_zcam_used = 0;
+-	offload->ddr_entries = 0;
++	memset(offload->fast_entries, 0, sizeof(offload->fast_entries));
++	memset(offload->fast_zcam_entries, 0,
++	       sizeof(offload->fast_zcam_entries));
+ 	mutex_unlock(&offload->lock);
+ }
+ 
+@@ -1812,15 +1992,14 @@ static int zx279133_flow_setup_block(struct zx279133_flow_offload *offload,
+ }
+ 
+ /*
+- * 硬件流卸载缺省关：本机原厂的 SDT 14 是多表哈希（np.ko 的 fast_table_write() 走 se_hash_multi_table_set()，
+- * 对它调 se_hash_table_set() 报 “multi_hash is enable”），这里的 FULL/MULTI 写法出自 SK-D840N 的单表格式，
+- * 流大概率一条也命中不了，conntrack 却显示已卸载，还占 SDT 9 与 zcam。对齐之前（zte-f7615mv3 的 docs/TASKS.md
+- * 「NP 一段未与本机原厂核对的项」⑥）只供试验时打开。
++ * 硬件流卸载缺省开：只是让驱动接受 nftables flowtable 的 flags offload（与 tc 的流块）绑定；要不要卸载仍由用户侧定，OpenWrt 的 flow_offloading_hw 缺省关。流表的写法同原厂 fast_table_write()（缺省 SDT 0x2b + ikey，回退 SDT 14），子表登记、表项格式与放法 kmod-trace 逐字节核过。写 0 时绑定一律答 -EOPNOTSUPP。
++ *
++ * 真机（2026-12-09，模拟条件：lan1 的 RTL8221B 做 PCS 环回，设备上的 natpeer 假扮 WAN 侧服务器，zte-f7615mv3 的 captures/20261209-wired-nat/、captures/20261209-wired3/）：IPv4 的 UDP、TCP NAPT 两向由 NP 转（只走 SDT 14 的一版与缺省 0x2b + ikey 的一版都过），IPv6 路由流与 PPPoE 下的 IPv4 NAPT 两向由 NP 转，改写与校验和正确；100 条连接（60 UDP、40 TCP）同时卸载、回显全收；临时调小上限后 0x2b 用尽回退 SDT 14、DDR 满进 zcam、再满留在软件路径，各级都由 NP 转或照常经 CPU 转，上限放开后软件路径的流在下一次提交时进 0x2b；五轮增删之后各个池回到 0；没写 wan_ports 时两个 LAN 口之间的路由流两向也由 NP 转。下行的流在 wan_ports 设的上行口上经 iswanport 查中（补丁 479）。
+  */
+-static bool zx279133_hw_flow_offload;
++static bool zx279133_hw_flow_offload = true;
+ module_param_named(hw_flow_offload, zx279133_hw_flow_offload, bool, 0644);
+ MODULE_PARM_DESC(hw_flow_offload,
+-		 "1: accept nftables flowtable / tc flower hardware offload (experimental: the SDT 14 layout is not yet the ZX279133 vendor's); 0: refuse it (default)");
++		 "1: accept nftables flowtable / tc flower hardware offload (default); 0: refuse it");
+ 
+ int zx279133_flow_offload_setup_tc(struct zx279133_eth *eth,
+ 				   struct net_device *ndev,
+@@ -1833,7 +2012,7 @@ int zx279133_flow_offload_setup_tc(struct zx279133_eth *eth,
+ 	if (!READ_ONCE(zx279133_hw_flow_offload) &&
+ 	    f->command == FLOW_BLOCK_BIND) {
+ 		dev_info_once(eth->dev,
+-			      "hardware flow offload refused: the SDT 14 flow table is not aligned with the vendor's yet (module parameter hw_flow_offload)\n");
++			      "hardware flow offload refused (module parameter hw_flow_offload)\n");
+ 		return -EOPNOTSUPP;
+ 	}
+ 	return zx279133_flow_setup_block(eth->flow_offload, ndev, type_data);
+@@ -1945,31 +2124,81 @@ static void zx279133_flow_offload_cleanup(void *data)
+ }
+ 
+ #ifdef CONFIG_DEBUG_FS
+-/* One line per hardware flow, with the SDT29 counters read live. */
++/* 表项在哪：DDR 桶号，或 zcam 的 块/格/行/起始格，或 zreg 的 块/寄存器/起始格 */
++static void zx279133_flow_where_show(struct seq_file *s,
++				     const struct zx279133_flow_entry *entry)
++{
++	unsigned int slot = entry->zslot;
++
++	if (entry->in_ddr)
++		seq_printf(s, " ddr %u", entry->ddr_bucket);
++	else if (slot < ZX279133_ZCELL_SLOTS)
++		seq_printf(s, " zcam %u/%u/%u/%u",
++			   slot / (ZX279133_ZCAM_CELLS * ZX279133_ZCAM_ADDRS),
++			   slot / ZX279133_ZCAM_ADDRS % ZX279133_ZCAM_CELLS,
++			   slot % ZX279133_ZCAM_ADDRS, entry->quarter);
++	else
++		seq_printf(s, " zreg %u/%u/%u",
++			   (slot - ZX279133_ZCELL_SLOTS) / ZX279133_ZREG_ROWS,
++			   (slot - ZX279133_ZCELL_SLOTS) % ZX279133_ZREG_ROWS,
++			   entry->quarter);
++}
++
++/*
++ * 第一行是两张流表的汇总：硬件里的项数（其中在 zcam 里的）、子表登记着时的掩码地址（项数为 0 还登记着的是注销没成、待重试），以及清流时没撤成、仍占着的 zcam 格数。第二行是各个池分出去的个数：ikey、SDT 14 的 DDR 桶、流计数、老化号（流与 SDT 9 共用）、zcam 的格（各表合计）与借给流的 WANID 引用，流全撤掉、SDT 9 也空了之后都应回到 0（查泄漏用；撤不成、仍占着的 stale 格计在 zcam 格里，个数见第一行）。之后每条流一行：键、方向、表号（0x2b 带 ikey 号）、位置，流计数（SDT 29）现读；最后是 SDT 9 的项。
++ */
+ static int zx279133_flows_show(struct seq_file *s, void *unused)
+ {
+ 	struct zx279133_flow_offload *offload = s->private;
+ 	struct zx279133_flow_entry *entry;
++	enum zx279133_fast_table table;
+ 	struct zx279133_l2_entry *l2;
++	unsigned int slot, stale = 0, quarters = 0, wanid_users = 0, i;
+ 	unsigned long index;
+ 	u64 packets, bytes;
+ 
+ 	mutex_lock(&offload->lock);
++	for (slot = 0; slot < ZX279133_ZCAM_SLOTS; slot++) {
++		stale += hweight8(offload->zcam_stale[slot]);
++		quarters += hweight8(offload->zcam_quarters[slot]);
++	}
++	for (table = 0; table < ZX279133_FAST_TABLES; table++) {
++		seq_printf(s, "sdt %#x entries %u zcam %u",
++			   zx279133_fast_sdt_id[table],
++			   offload->fast_entries[table],
++			   offload->fast_zcam_entries[table]);
++		if (!offload->fast_registered[table])
++			seq_puts(s, " unregistered; ");
++		else
++			seq_printf(s, " keymask %u%s; ",
++				   offload->fast_keymask_addr[table],
++				   offload->fast_entries[table] ?
++				   "" : " unregister-failed");
++	}
++	seq_printf(s, "stale zcam quarters %u\n", stale);
++	mutex_lock(&offload->eth->wanid_lock);
++	for (i = 0; i < ZX279133_WANID_COUNT; i++)
++		wanid_users += offload->eth->wanid[i].users;
++	mutex_unlock(&offload->eth->wanid_lock);
++	seq_printf(s, "used ikey %u ddr %u stat %u age %u zcam quarters %u wanid users %u\n",
++		   bitmap_weight(offload->ikey_used, ZX279133_FAST_IKEY_DEPTH),
++		   bitmap_weight(offload->ddr_used, ZX279133_DDR_BUCKETS),
++		   bitmap_weight(offload->stat_used, ZX279133_FAST_STAT_DEPTH),
++		   bitmap_weight(offload->age_used, ZX279133_FAST_AGE_DEPTH),
++		   quarters, wanid_users);
+ 	xa_for_each(&offload->flows, index, entry) {
+ 		if (entry->refused) {
+ 			seq_printf(s, "%16phN lan refused pppoe\n", entry->key);
+ 			continue;
+ 		}
+-		seq_printf(s, "%16phN %s %s wanid %u pppoe %d snat %d age %u",
++		seq_printf(s, "%16phN %s wanid %u pppoe %d snat %d age %u sdt %#x",
+ 			   entry->key, entry->lan_routed ? "lan" :
+-			   entry->upstream ? "up" : "down",
+-			   entry->full ? "full" : "multi", entry->wanid,
+-			   entry->pppoe, entry->snat, entry->age);
+-		if (entry->in_ddr)
+-			seq_printf(s, " ddr %u", entry->ddr_bucket);
+-		else
+-			seq_printf(s, " zcam %u/%u/%u", entry->zblock,
+-				   entry->zcell, entry->zaddr);
++			   entry->upstream ? "up" : "down", entry->wanid,
++			   entry->pppoe, entry->snat, entry->age,
++			   zx279133_fast_sdt_id[entry->table]);
++		if (entry->table == ZX279133_FAST_256B)
++			seq_printf(s, " ikey %u", entry->ikey);
++		zx279133_flow_where_show(s, entry);
+ 		if (entry->has_stat &&
+ 		    !zx279133_fast_stats_read(offload->eth, entry->stat,
+ 					      &packets, &bytes))
+diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
+index 3104972..8879a6b 100644
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -718,7 +718,8 @@ enum {
+ #define ZX279133_SPA_TRAP_DMAC_COUNT	4
+ #define ZX279133_WANID_COUNT		32
+ #define ZX279133_WANID_CPU_MAC_COUNT	2
+-#define ZX279133_WANID_L3_MTU		1996
++/* WANID 项字 0 低 16 位（原厂字段 m_ethtype）的初值：原厂运行期镜像里是 1996；带 PPPoE 时这里写以太类型，不带 PPPoE 时的作用未核 */
++#define ZX279133_WANID_ETHTYPE_INIT	1996
+ /* WANID bit 4 selects the downstream (WAN-to-LAN) half of the table. */
+ #define ZX279133_WANID_DOWNSTREAM	BIT(4)
+ #define ZX279133_WANID_PPPOE_PUSH	1
+@@ -853,6 +854,20 @@ enum {
+ #define ZX279133_SMMU0_ADDR_MASK	GENMASK(27, 0)
+ #define ZX279133_SMMU0_RAM_MASK	GENMASK(1, 0)
+ #define ZX279133_SMMU0_WORDS		4
++/*
++ * SE 的快转流表，两张多表哈希，同原厂 np.ko 的 fast_table_write()：缺省写 256 位的 SDT 0x2b，应答的前 16 字节放进 ERAM 的 ikey 表 SDT 0x2c（128 位 × 4096 项），表项里只存 ikey 号与其余的应答；分不到 ikey 或 0x2b 放不下时回退 512 位的 SDT 14，整条应答在表项里。
++ */
++#define ZX279133_FAST_256B_SDT_ID	0x2b
++#define ZX279133_FAST_512B_SDT_ID	0x0e
++#define ZX279133_FAST_IKEY_SDT_ID	0x2c
++#define ZX279133_FAST_IKEY_DEPTH	4096
++
++enum zx279133_fast_table {
++	ZX279133_FAST_256B,
++	ZX279133_FAST_512B,
++	ZX279133_FAST_TABLES,
++};
++
+ #define ZX279133_FAST_STAT_DEPTH	1024
+ #define ZX279133_FAST_AGE_DEPTH	BIT(18)
+ #define ZX279133_AGCLK_VALUE_MASK	GENMASK(12, 0)
+@@ -1277,6 +1292,8 @@ struct zx279133_wanid_profile {
+ 	u8 mac[ETH_ALEN];
+ 	u32 sip;
+ 	u16 sid;
++	/* 加 PPPoE 头时写 0x8864，去头时写去头后的以太类型（0x0800 或 0x86dd）；不带 PPPoE 时不用（zx279133_wanid_write()） */
++	u16 ethtype;
+ 	u8 pppoe;
+ };
+ 
+@@ -1396,6 +1413,8 @@ struct zx279133_eth {
+ 	u32 se_hash_alg_depth_saved[2];
+ 	u32 se_hash_id_map[4];
+ 	u32 se_multi_idx_map;
++	/* 两张流表（SDT 0x2b、14）建表时分到的多表号（多表索引项的地址），zx279133_fast_table_register() 用 */
++	u32 se_fast_multi_idx[ZX279133_FAST_TABLES];
+ 	u32 smct_saved[18];
+ 	u32 sdet_saved[2];
+ 	u32 nppu_early_saved[5];
+@@ -1704,6 +1723,9 @@ static inline int zx279133_9132_debugfs_init(struct zx279133_eth *eth)
+ 	return 0;
+ }
+ #endif
++int zx279133_fast_table_register(struct zx279133_eth *eth,
++				 enum zx279133_fast_table table,
++				 u32 keymask_addr, bool on);
+ int zx279133_fast_ikey_write(struct zx279133_eth *eth, u32 index,
+ 			     const u32 *data);
+ int zx279133_fast_stats_read(struct zx279133_eth *eth, u16 flow_id,
