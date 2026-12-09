@@ -1,0 +1,72 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] net: ethernet: zte: zx279133: 千兆口也写协议动作表，同原厂给 LAN 方向的每个口写一张
+
+补丁 476 置 hw_fwd=1 之后，源 MAC 装进 SDT 9 的主机从千兆口发往设备本机（网桥 MAC）的 IPv4/IPv6 被 NP 吞掉、不上 CPU，ARP 与别的以太类型照常，2.5G 口进来的 ICMP 不吞（2026-12-09 真机，zte-f7615mv3 的 captures/20261209-wired-lan1/）。根因是千兆口没写入口口的协议动作表（写表前后的真机 A/B 核对，见下）。发往本机 MAC 的 IP 帧走三层，查流表不中记原因 84 LOOKUP_MISS（单改对照核过起作用的是它，见下），上不上 CPU、进哪个队列由入口口的协议动作表（SE ERAM SDT 4，每口 128 个原因各一项，16 位 = act << 14 | 队列 << 10 | 限速档 << 2 | 限速使能 << 1）决定；驱动只给口 0、5、10、逻辑口 59..63 写了 LAN 表、给 WAN 口 6 写了 WAN 表，千兆口所在的 SPA 内存 1..4 是空表，84 不上 CPU，帧没有出口就丢了。2.5G 口（内存 5）有表，所以不吞。原厂 switch.ko 的 chip_tm_init() 经 zte_api_pp_prot_trap_init() 与 zte_api_pp_global_init() 给 LAN 方向的每个口写同一张表（np.ko tm_protocol_pktdeal_set() 写口 1..48、58..61，跳过 WAN 口与 49..57）；按 chip_tm_init() 的次序跑原厂函数，最终口 1..6、10、14 是同一张 LAN 表、口 0 是 WAN 表。
+
+本补丁：zx279133_lan_port_bringup() 对 PPU 口 1..5 与伴随口 10 循环写 zx279133_lan_proto_table（新表 zx279133_lan_pro_ports）；口 0 照旧写 LAN 表（SR1010 上 RTL8372N 入口的沿用，本机原厂口 0 是 PON 的 WAN 表，不在这里改）。写的时机不变：数据通路准备阶段、开收之前，与 hw_fwd 无关，原厂也是初始化时一次写好。
+
+副作用：hw_fwd=0 时千兆口的帧不再全走缺省路径进队列 0，按原因分到各个 CPU 队列（原厂 LAN 表：ICMPv4/v6 进队列 4，L3_LOCAL 进 5，LOOKUP_MISS 进 0，未知源、目的 MAC 进 2，其余多为 6），与口 5 一直以来的情形相同；千兆口进来的 ICMP、TCP 控制帧、ARP、DHCP 等按原厂表一律上 CPU，hw_fwd=1 时也由软件网桥转（原厂行为），LAN 口之间的已知单播判 NP 转发要用 UDP、TCP 数据流测，不能用 ping。
+
+表值：用 kmod-trace 按 chip_tm_init() 的次序跑原厂函数取最终的 SDT 4（口 1..6、10、14 同一张 LAN 表），与 zx279133_lan_proto_table 的 act、队列、限速档逐项相同；限速使能 bit 1 有四项不同（r0、r1、r2、r74 我方带、模拟不带；模拟略去了轮询硬件的 tm_protocol_pkt_limit_pps_set()，推断原厂 r30、r33 带），与上不上 CPU 无关，未对齐。
+
+我方与原厂覆盖面仍不同的三个口，本补丁不改：口 0 写 LAN 表（SR1010 上 RTL8372N 入口的沿用，本机原厂口 0 是 PON 的 WAN 表）；口 6 写 WAN 表（SR1010 的外部 WAN 输入，zx279133_wan_port_bringup()；原厂运行期口 6 的 MF 口属性是 WAN 口的 0x148e0000，那时的协议动作表没读过）；口 14（内存 0 即 PON 的伴随项）不写。本机面板口经内存 2..5 进 NP（内存 5 另有伴随内存 10），口 14 只随 PON 走帧，口 6 本机没有对应的面板口，推断有线一线两口都不走帧（未读这两个口的计数）。
+
+类别：长远可用方案。根因归属：我方（漏写原厂对每个 LAN 口都写的表）。确定度：原厂的写法与覆盖面亲验字节 + 模拟器；我方缺写亲验源码；缺表是根因由写表前后的真机 A/B 核对；起作用的是原因 84（captures/20261209-wired-lan1/ 的根因核对：单改口 2 的表项，只补原因 84 LOOKUP_MISS 就恢复，只补 81 L3_LOCAL 无效）。bit 1 与原厂对齐、口 0 与口 6、14 照原厂之后升为最佳方案。适用范围：板型专用（本机的口号与表值；同 SoC、同微码的板子大概率同理，未验）。验证：主机侧编译（内核 -Werror，W=1）；真机（2026-12-09，只接 iTV 口一根线，主机与同一根线上命名空间里的 macvlan 作两台主机，zte-f7615mv3 的 captures/）：写表之前（试验 wired-lan1，20261209-wired-lan1/）口 1..4 的 16 块读回全 0、hw_fwd=1 时千兆口到本机的 IP 被吞；写表之后（试验 wired-lan2 0073d8ea40b，20261209-wired-lan2/）口 0..5、10 各 16 块读回等于 zx279133_lan_proto_table，hw_fwd=1、两台主机装进 SDT 9 之后 ping 20/20、ssh 通、Icmp InEchos 随 ping 涨，hw_fwd=0 时千兆口的广播与 ARP 照常上 CPU；与 470–479 合栈（试验 wired3 8b89b328f0d，20261209-wired3/）复测 hw_fwd=1 时千兆口到本机的 ping 与 ssh、hw_fwd=0 时双向 ARP 与广播，结果相同（SDT 4 没再读）。（更正：先前写“推断的根因”“未上机”与“核对否定这一根因时撤掉本补丁”。）bit 1 的四项差别与原厂 GPON/XG-PON 板的全局二层未命中动作（原厂 2、我方 1）登记在 docs/TASKS.md「NP 一段未与本机原厂核对的项」②，不在本补丁里改。
+---
+diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
+index dd48f1e..9a4eae7 100644
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -3493,6 +3493,15 @@ static const u32 zx279133_lan_proto_table[ZX279133_PRO_BLOCKS_PER_PORT]
+ 	{ 0x58185818, 0x58185818, 0x58185818, 0x58185818 },
+ };
+ 
++/*
++ * 写 LAN 表的 PPU 口：SPA 内存 1..5 是本机的 LAN 口（1 是没有面板口的 lan0，2..4 是千兆口，5 是 2.5G 口），内存 10 是内存 5 的伴随项。原厂 switch.ko chip_tm_init() 经 zte_api_pp_prot_trap_init() 与 zte_api_pp_global_init() 给 LAN 方向的每个口写同一张表（np.ko tm_protocol_pktdeal_set() 写口 1..48、58..61，跳过 WAN 口与 49..57），表的 act、队列、限速档与 zx279133_lan_proto_table 逐项相同（限速使能 bit 1 有四项不同，未对齐）。按 chip_tm_init() 的次序跑原厂函数，口 1..6、10、14 是这张 LAN 表、口 0 是 WAN 表；我方覆盖面与之不同的三个口：口 0 写 LAN 表（SR1010 上 RTL8372N 入口的沿用），口 6 写 WAN 表（SR1010 的外部 WAN 输入，zx279133_wan_port_bringup()；原厂运行期口 6 的 MF 口属性是 WAN 口的 0x148e0000，那时的协议动作表没读过），口 14（内存 0 即 PON 的伴随项）不写。本机面板口经内存 2..5 进 NP（内存 5 另有伴随内存 10），口 14 只随 PON 走帧，口 6 本机没有对应的面板口，推断有线一线不走帧（未读这两个口的计数）。
++ *
++ * 千兆口原来没写：源 MAC 已在 SDT 9 的主机从千兆口发往本机的 IP 帧被 NP 吞掉、不上 CPU（交换驱动 hw_fwd=1 时实测断网，zte-f7615mv3 的 captures/20261209-wired-lan1/ 读回口 1..4 全 0）；写了之后单线上机不再吞（captures/20261209-wired-lan2/：口 0..5、10 的 SDT 4 读回等于 LAN 表，hw_fwd=1 时千兆口到本机的 ping、ssh 照常）。缺表是根因由写表前后的 A/B 核对；起作用的是原因 84：这些帧走三层、查流表不中记原因 84 LOOKUP_MISS，空表下不上 CPU（captures/20261209-wired-lan1/ 的根因核对：单改口 2 的表项，只补原因 84 LOOKUP_MISS 就恢复，只补 81 L3_LOCAL 无效）。（更正：先前把整条因果链写成“待上机核对”。）写了之后 hw_fwd=0 时千兆口的帧也按原因分到各个 CPU 队列，不再全进队列 0，与口 5 一样。
++ */
++static const u8 zx279133_lan_pro_ports[] = {
++	1, 2, 3, 4, ZX279133_LAN_PPU_PORT, ZX279133_LAN_COMPANION_PORT,
++};
++
+ static int
+ zx279133_proto_table_write(struct zx279133_eth *eth, u32 port,
+ 			   const u32 table[][ZX279133_SMMU0_WORDS])
+@@ -3709,6 +3718,7 @@ out_unlock:
+  */
+ static int zx279133_lan_port_bringup(struct zx279133_eth *eth)
+ {
++	unsigned int i;
+ 	int ret;
+ 
+ 	/* Word 0 (start PC 10, flow 1) is the microcode's port-flow entry. */
+@@ -3717,21 +3727,18 @@ static int zx279133_lan_port_bringup(struct zx279133_eth *eth)
+ 		return ret;
+ 
+ 	/*
+-	 * RTL8372N ingress reaches the PPU through port 0; ports 5 and 10 cover
+-	 * the CPU-facing and companion LAN paths.
++	 * 口 0 是 SR1010 上 RTL8372N 的入口，沿用 LAN 表；本机原厂口 0 是 PON 的 WAN 表，归位另做（zte-f7615mv3 的 docs/TASKS.md「NP 一段未与本机原厂核对的项」②）。
+ 	 */
+ 	ret = zx279133_proto_table_write(eth, ZX279133_LAN_INGRESS_PPU_PORT,
+ 					 zx279133_lan_proto_table);
+ 	if (ret)
+ 		return ret;
+-	ret = zx279133_proto_table_write(eth, ZX279133_LAN_PPU_PORT,
+-					 zx279133_lan_proto_table);
+-	if (ret)
+-		return ret;
+-	ret = zx279133_proto_table_write(eth, ZX279133_LAN_COMPANION_PORT,
+-					 zx279133_lan_proto_table);
+-	if (ret)
+-		return ret;
++	for (i = 0; i < ARRAY_SIZE(zx279133_lan_pro_ports); i++) {
++		ret = zx279133_proto_table_write(eth, zx279133_lan_pro_ports[i],
++						 zx279133_lan_proto_table);
++		if (ret)
++			return ret;
++	}
+ 
+ 	ret = zx279133_mcode_port_entry_set(eth, 10);
+ 	if (ret)
