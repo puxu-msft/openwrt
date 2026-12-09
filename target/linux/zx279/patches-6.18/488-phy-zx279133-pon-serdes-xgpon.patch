@@ -1,0 +1,506 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] phy: zte: zx279133 PON SerDes：加 XG-PON 模式（PHY_MODE_PON），同一时刻只归一个 MAC，硬件核对
+
+PON SerDes 原来只会以太网（SGMII、2.5GBASE-X，给 eth0 的 XMAC1）。本补丁加 XG-PON ONU 模式，由 XG-PON MAC 驱动（补丁 489）以 phy_set_mode_ext(PHY_MODE_PON, PHY_PON_XGPON) 选、phy_power_on() 上电：
+- 用补丁 487 给 Generic PHY 框架加的 PHY_MODE_PON 与 phy-pon.h。
+- 模式表：每种模式带 49 字配置、TOPCRM+0x10 [5:4] 的 PON PLL 来源与 PLL 配置两字（0x10e100c0/c4）。XG-PON 取原厂 serdes_mode 6（mode_xgpon_nsyn_cfg）：PLL 来源 2、配置 0x00202054/0x042673e2，49 字与 SGMII 表只差 13 个（+0x04、+0x1c、+0x20、+0x24、+0x40、+0x48、+0x4c、+0x64、+0x6c、+0x70、+0x74、+0x80、+0x94）。次序、复位、锁定判据与以太网相同（TOPCRM+0xc [9:8] = 2 所有模式都写）。
+- 锁定：XG-PON 模式公共 PLL（+0xd0 bit0）不锁就上电失败（MAC 驱动据此不放行发射），CDR（+0xe4 bit1）跟下行信号走，不锁只告警；以太网模式照旧。
+- 交给 PON MAC：phy_configure(pon.mac_control = true) 清 +0x90 [14:13] 与 +0x40 bit15，照原厂 zte_xgpon.ko 的 gponsdk_initModule@0x28–0x44（MAC 初始化后，与 plat_132.ko 的 serdes_unlock 同操作）；false 置回。
+- 硬件核对：`phy_validate(PHY_MODE_PON, PHY_PON_XGPON, opts)` 读硬件核上着电、TOPCRM+0x10 [5:4] 与 PLL 配置两字（配置 0 去掉 bit30）是这个模式的值、公共 PLL 锁定，opts 给了 pon.mac_control 时再核已交给 MAC；PON MAC 放行发射之前用，不信软件里的模式记录。
+- 互斥：上着电时换成别的模式返回 -EBUSY。PON MAC 以 XG-PON 占着时 eth0 打开（471 的 zx279133_wan_mac_prepare()）在第一步选 SGMII 时失败，471 先选模式、被占着就直接返回，路由、XMAC1、SerDes 电源都不动。F7615MV3 上 eth0 由补丁 494 拒绝打开（板级 zte,pon-serdes-optical），board.d 也不再退到 eth0。
+- 禁用 sysfs 解绑：运行中解绑会给在用的 SerDes 断电，与 docs/07 ⑤ tvr 那次挂死同型。
+- PON 模式的上电逐段打一行（PLL、复位、49 字、等锁定），挂死时 pstore 里最后一行就是挂住的那段。
+- debugfs：/sys/kernel/debug/phy/<phy>/status 读模式、TOPCRM 与 PLL 字，上着电时再读锁定与启动位、49 字配置的读回（与写入不同的逐字列出），上机对照原厂序列用。
+
+与原厂核对（F7615MV3）：本机原厂 plat_132.ko 的 zx_pon_clk_reset_init(6) 经 unicorn 逐条执行（仿真写序列的重建见 zte-f7615mv3 的 docs/15-PON-XGPON.md 附录 A），PLL、复位、49 字与锁定的写读序列与本补丁一致，写值与原厂开机日志的 val 打印逐字相同（docs/15-PON-XGPON.md §3.2）；原厂交接实测 +0xc=0x06711277、+0x10=0x00000021、0x40202054/0x042673e2 与这里的写值对上（+0xc0 只差 bit30，推断是只读状态位，这里与以太网一样原样保留）。与原厂不同：原厂 TOPCRM+0xc [9:8] 先写 3 再写 2，这里直接写 2（以太网模式同样，已上机）；原厂 PLL 不锁只打印。
+类别：长远可用方案；根因在我方（缺 XG-PON 模式）。适用范围：SoC 专用（ZX279133 的 PON SerDes），只在 F7615MV3 的原厂模块上核过。PHY_MODE_PON 与 phy-pon.h 是给 Generic PHY 框架加的通用接口。
+验证层级：真机（F7615MV3，试验 pon-e3、pon-e4，2026-12-08，无光纤，上行关，zte-f7615mv3 的 captures/20261208-pon-e/）：XG-PON 上电后 TOPCRM +0x0c=0x06711277、+0x10=0x21、PLL 0x40202054/0x042673e2 与原厂交接实测逐字相同，公共 PLL 约 176 ms 锁定，49 字读回只差 +0x40、+0x54、+0x90 三个启动位；上电时 +0xe4=0x01000706（alos 0、CDR 1），交给 MAC 后 0x00001305（alos 1、CDR 0）。phy_validate（含 PLL 配置 0 的核对）与 sysfs 解绑的禁用只过了内核编译。
+定型口径：未经光纤验证——没接过光纤、没对 OLT 跑过，数据通路只验到无光 sanity 与主机测试；发射一律拒绝放行（489 的 tx_armed 门，ben_verified 恒假）。新底上机：2026-12-10 04:46–05:04 在组主分支 1d541fa2232 加本栈（试验 pon-m4）上跑了一轮，没接光纤（zte-f7615mv3 的 captures/20261210-pon-m4/）：boot-userland、业务 pon（XG-PON 无光 sanity）、业务 nat pass，业务 lan 与主线持平（udp_loss 在主线与试验件上同为测法判不了）；NPPT+0x10 开机 0x000f8146，479 的 wan_ports 把 lan1 设成上行口后 0x000f814d、撤销后回 0x000f8146，与 495 置的 [19:14] 互不覆盖；475 的 MF 镜像内存 0 第 3 字等于 SPA 字 19（0x00060000）。本补丁所在的组主分支 7590d9ffbc1 比那一轮多 0199（478 的 flow_stats，与 PON 无交集）与 0200（econet 的 board.d，与 zx279 无关），推送后在新主线上由 verifyflow 再补核一轮组合。本补丁：业务 pon 的 serdes 判据过（mode=XG-PON powered=1、PLL 配置 0x40202054/0x042673e2）；有光信号时的锁定与 CDR 没验过。历史出处：上面那条（试验 pon-e3、pon-e4）。
+
+--- a/drivers/phy/zte/phy-zx279133-pon-serdes.c
++++ b/drivers/phy/zte/phy-zx279133-pon-serdes.c
+@@ -2,6 +2,7 @@
+ 
+ #include <linux/bitfield.h>
+ #include <linux/clk.h>
++#include <linux/debugfs.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+ #include <linux/mfd/syscon.h>
+@@ -13,12 +14,15 @@
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+ #include <linux/reset.h>
++#include <linux/seq_file.h>
+ 
+ #define ZX279133_TOPCRM_PON_MUX_CTRL		0x0c
+ #define ZX279133_TOPCRM_PON_PLL_SEL		0x10
+ #define ZX279133_TOPCRM_PON_ETH_SEL		BIT(9)
+ #define ZX279133_TOPCRM_PON_MODE_MASK		GENMASK(9, 8)
+ #define ZX279133_TOPCRM_PON_PLL_SEL_MASK	GENMASK(5, 4)
++#define ZX279133_TOPCRM_PON_PLL_SEL_ETH		0
++#define ZX279133_TOPCRM_PON_PLL_SEL_PON		2	/* GPON 族与 EPON 族的 PON PLL 来源 */
+ 
+ #define ZX279133_PON_PLL_CFG0			0x0
+ #define ZX279133_PON_PLL_CFG1			0x4
+@@ -26,6 +30,9 @@
+ #define ZX279133_PON_PLL_CFG0_FW_BIT		BIT(30)
+ #define ZX279133_PON_PLL_CFG1_LATCH		BIT(28)
+ #define ZX279133_PON_PLL_CFG1_ETH		0x04000000
++/* XG-PON（原厂 serdes_mode 6，GPON 与 XG-PON-syn 同值）：plat_132.ko 的 pon_pll_cfg()，unicorn 执行原厂函数的写序列 */
++#define ZX279133_PON_PLL_CFG0_PON		0x00202054
++#define ZX279133_PON_PLL_CFG1_PON		0x042673e2
+ 
+ #define ZX279133_PON_SERDES_ACTIVATE0		0x40
+ #define ZX279133_PON_SERDES_ACTIVATE0_EN	BIT(15)
+@@ -45,6 +52,16 @@
+ #define ZX279133_PON_SERDES_POLL_US		2000
+ #define ZX279133_PON_SERDES_LOCK_TIMEOUT_US	2000000
+ 
++struct zx279133_pon_serdes_mode {
++	const char *name;
++	enum phy_mode mode;
++	int submode;
++	const u32 *profile;	/* 49 字，整字写 SerDes +0x00..+0xc0 */
++	u32 pll_sel;		/* TOPCRM+0x10 [5:4] */
++	u32 pll_cfg0;		/* 0x10e100c0（bit 30 原样保留） */
++	u32 pll_cfg1;		/* 0x10e100c4 */
++};
++
+ struct zx279133_pon_serdes {
+ 	struct device *dev;
+ 	void __iomem *serdes;
+@@ -53,10 +70,12 @@ struct zx279133_pon_serdes {
+ 	struct regmap *topcrm;
+ 	struct clk *pclk;
+ 	struct reset_control_bulk_data resets[2];
+-	/* Protects interface selection and the powered lifecycle. */
++	/* Protects mode selection and the powered lifecycle. */
+ 	struct mutex lock;
+-	phy_interface_t interface;
++	const struct zx279133_pon_serdes_mode *mode;
+ 	bool powered;
++	bool mac_control;	/* PON 模式下已交给 PON MAC（phy_configure 的 pon.mac_control） */
++	u32 rx_status;		/* 上电时读到的 +0xe4（bit0 alos、bit1 CDR 锁定） */
+ };
+ 
+ /* CPU133 mode 9 and mode 15 share this recovered 2.5GBASE-X profile. */
+@@ -97,33 +116,57 @@ static const u32 zx279133_pon_serdes_sgmii_profile[] = {
+ 	0x00000000,
+ };
+ 
++/*
++ * XG-PON ONU（原厂 serdes_mode 6，mode_xgpon_nsyn_cfg）：本机原厂 plat_132.ko 经 unicorn 执行 zx_pon_clk_reset_init(6) 记下的整字写序列，
++ * 与原厂开机日志的 val 打印逐字相同（zte-f7615mv3 的 docs/15-PON-XGPON.md §3.2；仿真写序列的重建见同文附录 A）。
++ * 与上面的 SGMII 表只差 +0x04、+0x1c、+0x20、+0x24、+0x40、+0x48、+0x4c、+0x64、+0x6c、+0x70、+0x74、+0x80、+0x94 这 13 个字。
++ * nsyn 推断是上行用本地 PLL（syn 跟随下行恢复时钟），原厂缺省 nsyn。
++ */
++static const u32 zx279133_pon_serdes_xgpon_profile[] = {
++	0xe0000004, 0x50a840a1, 0x013e860f, 0x0210c073,
++	0x00000048, 0x00000000, 0x00ff8000, 0x00238520,
++	0x80000200, 0x00030000, 0x0c633830, 0x00000007,
++	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
++	0x05a85100, 0x00000000, 0x0f002b2a, 0x60002200,
++	0x34000003, 0x00000100, 0x00000080, 0x00000000,
++	0x200554a8, 0x63f48091, 0x01000000, 0x10cb3f00,
++	0xa9404000, 0x10670002, 0x000000da, 0xf20000c8,
++	0x103f103f, 0x01000200, 0x00020001, 0x10000000,
++	0x0000001c, 0x802dc100, 0x000000ff, 0x55555500,
++	0x55555555, 0x00555555, 0x30000818, 0x40002000,
++	0x0000000c, 0x01000000, 0x00000080, 0x00010000,
++	0x00000000,
++};
++
+ static_assert(ARRAY_SIZE(zx279133_pon_serdes_2500basex_profile) ==
+ 	      ZX279133_PON_SERDES_PROFILE_WORDS);
+ static_assert(ARRAY_SIZE(zx279133_pon_serdes_sgmii_profile) ==
+ 	      ZX279133_PON_SERDES_PROFILE_WORDS);
++static_assert(ARRAY_SIZE(zx279133_pon_serdes_xgpon_profile) ==
++	      ZX279133_PON_SERDES_PROFILE_WORDS);
+ 
+-static const u32 *zx279133_pon_serdes_profile(phy_interface_t interface)
+-{
+-	switch (interface) {
+-	case PHY_INTERFACE_MODE_SGMII:
+-		return zx279133_pon_serdes_sgmii_profile;
+-	case PHY_INTERFACE_MODE_2500BASEX:
+-		return zx279133_pon_serdes_2500basex_profile;
+-	default:
+-		return NULL;
+-	}
+-}
++static const struct zx279133_pon_serdes_mode zx279133_pon_serdes_modes[] = {
++	{ "SGMII", PHY_MODE_ETHERNET, PHY_INTERFACE_MODE_SGMII,
++	  zx279133_pon_serdes_sgmii_profile, ZX279133_TOPCRM_PON_PLL_SEL_ETH,
++	  ZX279133_PON_PLL_CFG0_ETH, ZX279133_PON_PLL_CFG1_ETH },
++	{ "2.5GBASE-X", PHY_MODE_ETHERNET, PHY_INTERFACE_MODE_2500BASEX,
++	  zx279133_pon_serdes_2500basex_profile, ZX279133_TOPCRM_PON_PLL_SEL_ETH,
++	  ZX279133_PON_PLL_CFG0_ETH, ZX279133_PON_PLL_CFG1_ETH },
++	{ "XG-PON", PHY_MODE_PON, PHY_PON_XGPON,
++	  zx279133_pon_serdes_xgpon_profile, ZX279133_TOPCRM_PON_PLL_SEL_PON,
++	  ZX279133_PON_PLL_CFG0_PON, ZX279133_PON_PLL_CFG1_PON },
++};
+ 
+-static const char *zx279133_pon_serdes_mode_name(phy_interface_t interface)
++static const struct zx279133_pon_serdes_mode *
++zx279133_pon_serdes_find_mode(enum phy_mode mode, int submode)
+ {
+-	switch (interface) {
+-	case PHY_INTERFACE_MODE_SGMII:
+-		return "SGMII";
+-	case PHY_INTERFACE_MODE_2500BASEX:
+-		return "2.5GBASE-X";
+-	default:
+-		return "unknown";
+-	}
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(zx279133_pon_serdes_modes); i++)
++		if (zx279133_pon_serdes_modes[i].mode == mode &&
++		    zx279133_pon_serdes_modes[i].submode == submode)
++			return &zx279133_pon_serdes_modes[i];
++	return NULL;
+ }
+ 
+ static void zx279133_pon_serdes_write_profile(struct zx279133_pon_serdes *priv,
+@@ -146,15 +189,25 @@ static void zx279133_pon_serdes_write_profile(struct zx279133_pon_serdes *priv,
+ }
+ 
+ /*
+- * 把 PON SerDes 切到以太网，次序与取值同原厂 plat_132.ko 的 pon_pll_cfg() 模式 8–16 一支（只差 PLL 配置 0 的 bit 30 这里原样保留）。只写、不存旧值，断电、解绑与上电失败都不写回：原厂只在按模式（重新）配置时写这几个字，没有先存后写回的路径。断电时写回第一次上电时读到的值，在 F7615MV3 上与“从原厂交接来的开机里给 SerDes 断电后读 NPPT 挂死”同时出现，推断它是触发（判据与证据见 zte-f7615mv3 的 docs/07 ⑤）。
++ * 按模式配置 PON PLL，次序与取值同原厂 plat_132.ko 的 pon_pll_cfg()：以太网是模式 8–16 一支，XG-PON 是模式 6（GPON 族一支）；只差 PLL 配置 0 的 bit 30 这里原样保留（原厂写 0，原厂交接来的开机读到置位，推断是只读状态位）。只写、不存旧值，断电、解绑与上电失败都不写回：原厂只在按模式（重新）配置时写这几个字，没有先存后写回的路径。断电时写回第一次上电时读到的值，在 F7615MV3 上与“从原厂交接来的开机里给 SerDes 断电后读 NPPT 挂死”同时出现，推断它是触发（判据与证据见 zte-f7615mv3 的 docs/07 ⑤）。
+  */
++static u32 zx279133_pon_serdes_topcrm(struct zx279133_pon_serdes *priv, unsigned int reg)
++{
++	u32 v = 0;
++
++	regmap_read(priv->topcrm, reg, &v);
++	return v;
++}
++
+ static int zx279133_pon_serdes_configure_pll(struct zx279133_pon_serdes *priv)
+ {
++	const struct zx279133_pon_serdes_mode *mode = priv->mode;
+ 	u32 val;
+ 	int ret;
+ 
+ 	ret = regmap_update_bits(priv->topcrm, ZX279133_TOPCRM_PON_PLL_SEL,
+-				 ZX279133_TOPCRM_PON_PLL_SEL_MASK, 0);
++				 ZX279133_TOPCRM_PON_PLL_SEL_MASK,
++				 FIELD_PREP(ZX279133_TOPCRM_PON_PLL_SEL_MASK, mode->pll_sel));
+ 	if (ret)
+ 		return ret;
+ 
+@@ -163,10 +216,9 @@ static int zx279133_pon_serdes_configure_pll(struct zx279133_pon_serdes *priv)
+ 	       priv->topcrm_mode + ZX279133_PON_PLL_CFG1);
+ 	val = readl(priv->topcrm_mode + ZX279133_PON_PLL_CFG0);
+ 	val &= ZX279133_PON_PLL_CFG0_FW_BIT;
+-	val |= ZX279133_PON_PLL_CFG0_ETH;
++	val |= mode->pll_cfg0;
+ 	writel(val, priv->topcrm_mode + ZX279133_PON_PLL_CFG0);
+-	writel(ZX279133_PON_PLL_CFG1_ETH,
+-	       priv->topcrm_mode + ZX279133_PON_PLL_CFG1);
++	writel(mode->pll_cfg1, priv->topcrm_mode + ZX279133_PON_PLL_CFG1);
+ 
+ 	return regmap_update_bits(priv->topcrm, ZX279133_TOPCRM_PON_MUX_CTRL,
+ 				  ZX279133_TOPCRM_PON_MODE_MASK,
+@@ -195,29 +247,39 @@ static int zx279133_pon_serdes_reset(struct zx279133_pon_serdes *priv)
+ 	return 0;
+ }
+ 
++/*
++ * 选模式。PON SerDes 同一时刻只能归一个 MAC：上着电时换成别的模式返回 -EBUSY（如 PON MAC 以 XG-PON 用着时 eth0 要 SGMII），
++ * 要换先由占用者断电。
++ */
+ static int zx279133_pon_serdes_set_mode(struct phy *phy, enum phy_mode mode,
+ 					int submode)
+ {
+ 	struct zx279133_pon_serdes *priv = phy_get_drvdata(phy);
++	const struct zx279133_pon_serdes_mode *m =
++		zx279133_pon_serdes_find_mode(mode, submode);
++	int ret = 0;
+ 
+-	if (mode != PHY_MODE_ETHERNET)
+-		return -EOPNOTSUPP;
+-
+-	if (submode != PHY_INTERFACE_MODE_2500BASEX &&
+-	    submode != PHY_INTERFACE_MODE_SGMII)
++	if (!m)
+ 		return -EOPNOTSUPP;
+ 
+ 	mutex_lock(&priv->lock);
+-	priv->interface = submode;
++	if (priv->powered && priv->mode != m) {
++		dev_warn(priv->dev, "in use in %s mode, %s refused\n",
++			 priv->mode->name, m->name);
++		ret = -EBUSY;
++	} else {
++		priv->mode = m;
++	}
+ 	mutex_unlock(&priv->lock);
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ static int zx279133_pon_serdes_power_on(struct phy *phy)
+ {
+ 	struct zx279133_pon_serdes *priv = phy_get_drvdata(phy);
+-	const u32 *profile;
++	const struct zx279133_pon_serdes_mode *mode;
++	bool pon;
+ 	u32 val;
+ 	int ret;
+ 
+@@ -227,37 +289,59 @@ static int zx279133_pon_serdes_power_on(struct phy *phy)
+ 		goto out_unlock;
+ 	}
+ 
+-	profile = zx279133_pon_serdes_profile(priv->interface);
+-	if (!profile) {
+-		dev_err(priv->dev, "unsupported SerDes interface %s\n",
+-			phy_modes(priv->interface));
++	mode = priv->mode;
++	if (!mode) {
++		dev_err(priv->dev, "no SerDes mode selected\n");
+ 		ret = -EINVAL;
+ 		goto out_unlock;
+ 	}
++	pon = mode->mode == PHY_MODE_PON;
+ 
++	/* PON 模式的上电逐段打一行，挂死时 pstore 里最后一行就是挂住的那一段 */
+ 	ret = clk_prepare_enable(priv->pclk);
+ 	if (ret)
+ 		goto out_unlock;
+ 
++	if (pon)
++		dev_info(priv->dev, "%s power-on: PLL (TOPCRM +0x10 %#x, +0x0c %#x, cfg %#x/%#x)\n",
++			 mode->name, zx279133_pon_serdes_topcrm(priv, ZX279133_TOPCRM_PON_PLL_SEL),
++			 zx279133_pon_serdes_topcrm(priv, ZX279133_TOPCRM_PON_MUX_CTRL),
++			 readl(priv->topcrm_mode + ZX279133_PON_PLL_CFG0),
++			 readl(priv->topcrm_mode + ZX279133_PON_PLL_CFG1));
+ 	ret = zx279133_pon_serdes_configure_pll(priv);
+ 	if (ret)
+ 		goto err_disable_clk;
+ 
++	if (pon)
++		dev_info(priv->dev, "%s power-on: reset\n", mode->name);
+ 	ret = zx279133_pon_serdes_reset(priv);
+ 	if (ret)
+ 		goto err_disable_clk;
+ 
+-	zx279133_pon_serdes_write_profile(priv, profile,
++	if (pon)
++		dev_info(priv->dev, "%s power-on: 49-word profile\n", mode->name);
++	zx279133_pon_serdes_write_profile(priv, mode->profile,
+ 					  ZX279133_PON_SERDES_PROFILE_WORDS);
+-
++	if (pon)
++		dev_info(priv->dev, "%s power-on: waiting for lock\n", mode->name);
++
++	/*
++	 * 锁定判据与原厂 zx_pon_clk_reset_init() 相同：公共 PLL（+0xd0 bit0，2 ms × ≤1001）→ 读一次 alos（+0xe4 bit0）→ 等 CDR（+0xe4 bit1）。
++	 * 原厂失败只打印；这里 XG-PON 模式公共 PLL 不锁就上电失败（PON MAC 据此不放行发射），以太网模式照旧只告警。
++	 * XG-PON 的 CDR 跟下行信号走，不作上电判据：原厂无光纤时 alos=0、CDR 也报锁定（docs/15 §3.2），只记下来。
++	 */
+ 	ret = readl_poll_timeout(priv->serdes + ZX279133_PON_SERDES_PLL_STATUS,
+ 				 val, val & ZX279133_PON_SERDES_PLL_LOCK,
+ 				 ZX279133_PON_SERDES_POLL_US,
+ 				 ZX279133_PON_SERDES_LOCK_TIMEOUT_US);
++	if (ret && pon) {
++		dev_err(priv->dev, "common PLL did not lock in %s mode\n", mode->name);
++		goto err_assert_reset;
++	}
+ 	if (ret)
+ 		dev_warn(priv->dev,
+ 			 "common PLL status did not assert in %s mode\n",
+-			 zx279133_pon_serdes_mode_name(priv->interface));
++			 mode->name);
+ 
+ 	val = readl(priv->serdes + ZX279133_PON_SERDES_RX_STATUS);
+ 	if (!(val & ZX279133_PON_SERDES_RX_LOS)) {
+@@ -265,17 +349,21 @@ static int zx279133_pon_serdes_power_on(struct phy *phy)
+ 					 val, val & ZX279133_PON_SERDES_CDR_LOCK,
+ 					 ZX279133_PON_SERDES_POLL_US,
+ 					 ZX279133_PON_SERDES_LOCK_TIMEOUT_US);
+-		if (ret) {
++		if (ret && pon) {
++			dev_warn(priv->dev, "CDR not locked (no downstream signal?)\n");
++		} else if (ret) {
+ 			dev_err(priv->dev, "CDR did not lock with RX signal present\n");
+ 			goto err_assert_reset;
+ 		}
+ 	}
++	priv->rx_status = readl(priv->serdes + ZX279133_PON_SERDES_RX_STATUS);
+ 
+ 	dev_info(priv->dev, "%s SerDes ready, status %#x/%#x\n",
+-		 zx279133_pon_serdes_mode_name(priv->interface),
++		 mode->name,
+ 		 readl(priv->serdes + ZX279133_PON_SERDES_PLL_STATUS),
+-		 readl(priv->serdes + ZX279133_PON_SERDES_RX_STATUS));
++		 priv->rx_status);
+ 	priv->powered = true;
++	priv->mac_control = false;
+ 	ret = 0;
+ 	goto out_unlock;
+ 
+@@ -304,12 +392,124 @@ static int zx279133_pon_serdes_power_off(struct phy *phy)
+ 
+ 	clk_disable_unprepare(priv->pclk);
+ 	priv->powered = false;
++	priv->mac_control = false;
++
++out_unlock:
++	mutex_unlock(&priv->lock);
++	return ret;
++}
+ 
++/*
++ * PON 模式下把 SerDes 交给 PON MAC（opts->pon.mac_control）：清 +0x90 [14:13] 与 +0x40 bit15，照原厂 zte_xgpon.ko 的
++ * gponsdk_initModule@0x28–0x44（fi_Configure_Init 之后，与 plat_132.ko 的 serdes_unlock 同操作）；收回时把两处照上电时置回。
++ * 这几位的语义未解（推断：上电配置期间由寄存器把持 SerDes 的启动，交还后由 PON MAC 控制）。只在 PON 模式且上着电时可用。
++ */
++static int zx279133_pon_serdes_configure(struct phy *phy,
++					 union phy_configure_opts *opts)
++{
++	struct zx279133_pon_serdes *priv = phy_get_drvdata(phy);
++	bool on = opts->pon.mac_control;
++	u32 v;
++	int ret = 0;
++
++	mutex_lock(&priv->lock);
++	if (!priv->powered || priv->mode->mode != PHY_MODE_PON) {
++		ret = -EINVAL;
++		goto out_unlock;
++	}
++	v = readl(priv->serdes + ZX279133_PON_SERDES_MODE_CTRL) &
++	    ~ZX279133_PON_SERDES_MODE_MASK;
++	writel(on ? v : v | ZX279133_PON_SERDES_MODE_EN,
++	       priv->serdes + ZX279133_PON_SERDES_MODE_CTRL);
++	v = readl(priv->serdes + ZX279133_PON_SERDES_ACTIVATE0);
++	writel(on ? v & ~ZX279133_PON_SERDES_ACTIVATE0_EN :
++		    v | ZX279133_PON_SERDES_ACTIVATE0_EN,
++	       priv->serdes + ZX279133_PON_SERDES_ACTIVATE0);
++	priv->mac_control = on;
+ out_unlock:
+ 	mutex_unlock(&priv->lock);
+ 	return ret;
+ }
+ 
++/*
++ * 核对硬件此刻就在 PON 的这个模式（给 PON MAC 放行发射之前用，软件里的模式记录可能被别的消费者的调用插在中间）：上着电，
++ * TOPCRM+0x10 [5:4] 与 PLL 配置两字（配置 0 去掉 bit30）是这个模式的值，公共 PLL 锁定（+0xd0 bit0）；opts 给了 pon.mac_control 时再核已交给 MAC（+0x90 [14:13] 与 +0x40 bit15 清零）。
++ * 对上返回 0，对不上 -EIO，模式不对 -EINVAL。
++ */
++static int zx279133_pon_serdes_validate(struct phy *phy, enum phy_mode mode, int submode,
++					union phy_configure_opts *opts)
++{
++	struct zx279133_pon_serdes *priv = phy_get_drvdata(phy);
++	const struct zx279133_pon_serdes_mode *m = zx279133_pon_serdes_find_mode(mode, submode);
++	u32 sel;
++	int ret = 0;
++
++	if (!m || mode != PHY_MODE_PON)
++		return -EINVAL;
++	mutex_lock(&priv->lock);
++	if (!priv->powered || priv->mode != m) {
++		ret = -EINVAL;
++		goto out_unlock;
++	}
++	sel = zx279133_pon_serdes_topcrm(priv, ZX279133_TOPCRM_PON_PLL_SEL);
++	if (FIELD_GET(ZX279133_TOPCRM_PON_PLL_SEL_MASK, sel) != m->pll_sel ||
++	    (readl(priv->topcrm_mode + ZX279133_PON_PLL_CFG0) & ~ZX279133_PON_PLL_CFG0_FW_BIT) != m->pll_cfg0 ||
++	    readl(priv->topcrm_mode + ZX279133_PON_PLL_CFG1) != m->pll_cfg1 ||
++	    !(readl(priv->serdes + ZX279133_PON_SERDES_PLL_STATUS) & ZX279133_PON_SERDES_PLL_LOCK))
++		ret = -EIO;
++	else if (opts && opts->pon.mac_control &&
++		 ((readl(priv->serdes + ZX279133_PON_SERDES_MODE_CTRL) & ZX279133_PON_SERDES_MODE_MASK) ||
++		  (readl(priv->serdes + ZX279133_PON_SERDES_ACTIVATE0) & ZX279133_PON_SERDES_ACTIVATE0_EN)))
++		ret = -EIO;
++out_unlock:
++	mutex_unlock(&priv->lock);
++	return ret;
++}
++
++/*
++ * debugfs（/sys/kernel/debug/phy/<phy>/status）：模式与上电状态，TOPCRM 的 PON 时钟与 PLL 字，上着电时再读 SerDes 的锁定与启动位、
++ * 49 字配置的读回（与写入值不同的逐字列出）。不上电时 SerDes 的 pclk 关着，不读 SerDes。上机核对原厂序列用。
++ */
++static int zx279133_pon_serdes_status_show(struct seq_file *s, void *unused)
++{
++	struct zx279133_pon_serdes *priv = s->private;
++	u32 mux = 0, sel = 0;
++	unsigned int i, diff = 0;
++
++	mutex_lock(&priv->lock);
++	regmap_read(priv->topcrm, ZX279133_TOPCRM_PON_MUX_CTRL, &mux);
++	regmap_read(priv->topcrm, ZX279133_TOPCRM_PON_PLL_SEL, &sel);
++	seq_printf(s, "mode=%s powered=%d mac_control=%d\n",
++		   priv->mode ? priv->mode->name : "none", priv->powered,
++		   priv->mac_control);
++	seq_printf(s, "topcrm +0x0c=%#010x +0x10=%#010x pll_cfg0=%#010x pll_cfg1=%#010x\n",
++		   mux, sel, readl(priv->topcrm_mode + ZX279133_PON_PLL_CFG0),
++		   readl(priv->topcrm_mode + ZX279133_PON_PLL_CFG1));
++	if (priv->powered) {
++		seq_printf(s, "serdes +0x40=%#010x +0x54=%#010x +0x90=%#010x +0xd0=%#010x +0xe4=%#010x (at power-on %#010x)\n",
++			   readl(priv->serdes + ZX279133_PON_SERDES_ACTIVATE0),
++			   readl(priv->serdes + ZX279133_PON_SERDES_ACTIVATE1),
++			   readl(priv->serdes + ZX279133_PON_SERDES_MODE_CTRL),
++			   readl(priv->serdes + ZX279133_PON_SERDES_PLL_STATUS),
++			   readl(priv->serdes + ZX279133_PON_SERDES_RX_STATUS),
++			   priv->rx_status);
++		for (i = 0; i < ZX279133_PON_SERDES_PROFILE_WORDS; i++) {
++			u32 v = readl(priv->serdes + i * sizeof(u32));
++
++			if (v != priv->mode->profile[i]) {
++				seq_printf(s, "profile +0x%02x wrote %#010x read %#010x\n",
++					   i * 4, priv->mode->profile[i], v);
++				diff++;
++			}
++		}
++		seq_printf(s, "profile readback: %u of %u words differ\n", diff,
++			   ZX279133_PON_SERDES_PROFILE_WORDS);
++	}
++	mutex_unlock(&priv->lock);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(zx279133_pon_serdes_status);
++
+ static void zx279133_pon_serdes_cleanup(void *data)
+ {
+ 	struct zx279133_pon_serdes *priv = data;
+@@ -319,6 +519,7 @@ static void zx279133_pon_serdes_cleanup(void *data)
+ 		reset_control_bulk_assert(ARRAY_SIZE(priv->resets), priv->resets);
+ 		clk_disable_unprepare(priv->pclk);
+ 		priv->powered = false;
++		priv->mac_control = false;
+ 	}
+ 	mutex_unlock(&priv->lock);
+ }
+@@ -327,6 +528,8 @@ static const struct phy_ops zx279133_pon_serdes_ops = {
+ 	.set_mode = zx279133_pon_serdes_set_mode,
+ 	.power_on = zx279133_pon_serdes_power_on,
+ 	.power_off = zx279133_pon_serdes_power_off,
++	.configure = zx279133_pon_serdes_configure,
++	.validate = zx279133_pon_serdes_validate,
+ 	.owner = THIS_MODULE,
+ };
+ 
+@@ -385,6 +588,8 @@ static int zx279133_pon_serdes_probe(struct platform_device *pdev)
+ 
+ 	phy_set_drvdata(phy, priv);
+ 	platform_set_drvdata(pdev, priv);
++	debugfs_create_file("status", 0400, phy->debugfs, priv,
++			    &zx279133_pon_serdes_status_fops);
+ 
+ 	provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
+ 	return PTR_ERR_OR_ZERO(provider);
+@@ -401,6 +606,8 @@ static struct platform_driver zx279133_pon_serdes_driver = {
+ 	.driver = {
+ 		.name = "zx279133-pon-serdes",
+ 		.of_match_table = zx279133_pon_serdes_of_match,
++		/* 运行中解绑会给在用的 SerDes 断电（与 docs/07 ⑤ tvr 那次挂死同型），不开放 sysfs 解绑 */
++		.suppress_bind_attrs = true,
+ 	},
+ };
+ module_platform_driver(zx279133_pon_serdes_driver);
