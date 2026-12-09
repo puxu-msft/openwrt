@@ -174,10 +174,10 @@ index b5e5a4f..0c74fc9 100644
  	.fdb_add = zx279133_lan_fdb_add,
  	.fdb_del = zx279133_lan_fdb_del,
 diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
-index 81bf7cf..d5570a0 100644
+index abc2fff..265d907 100644
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -645,13 +645,12 @@ static int zx279133_eram_table_get_bits(struct zx279133_eth *eth, u32 sdt_id,
+@@ -675,13 +675,12 @@ static int zx279133_eram_table_get_bits(struct zx279133_eth *eth, u32 sdt_id,
  #define ZX279133_MF_ATTR_SMAC_LEARN	BIT(28)
  #define ZX279133_MF_ATTR_DMAC_LOOKUP	BIT(26)
  #define ZX279133_MF_ATTR_ISOLATE	BIT(23)
@@ -193,7 +193,7 @@ index 81bf7cf..d5570a0 100644
   */
  #define ZX279133_PORTOUT_ERAM_SDT_ID	0x06
  static const u32 zx279133_vlan0_entry[ZX279133_SMMU0_WORDS] = {
-@@ -3062,6 +3061,9 @@ static int zx279133_mf_port_attr_set(struct zx279133_eth *eth, u32 mem_id,
+@@ -3078,6 +3077,9 @@ static int zx279133_mf_port_attr_set(struct zx279133_eth *eth, u32 mem_id,
  	return zx279133_mf_port_attr_update(eth, mem_id, companion, 0, bit);
  }
  
@@ -203,7 +203,7 @@ index 81bf7cf..d5570a0 100644
  static int zx279133_mf_port_ppuinit(struct zx279133_eth *eth)
  {
  	unsigned int mem_id;
-@@ -3072,9 +3074,10 @@ static int zx279133_mf_port_ppuinit(struct zx279133_eth *eth)
+@@ -3088,9 +3090,10 @@ static int zx279133_mf_port_ppuinit(struct zx279133_eth *eth)
  		return ret;
  
  	for (mem_id = 1; mem_id <= 5; mem_id++) {
@@ -217,7 +217,7 @@ index 81bf7cf..d5570a0 100644
  		if (ret)
  			return ret;
  	}
-@@ -3424,14 +3427,10 @@ static void zx279133_9132_port_enable_read(struct zx279133_eth *eth)
+@@ -3440,14 +3443,10 @@ static void zx279133_9132_port_enable_read(struct zx279133_eth *eth)
  }
  
  /*
@@ -235,7 +235,7 @@ index 81bf7cf..d5570a0 100644
  static int zx279133_mf_port_startpc_copy(struct zx279133_eth *eth,
  					 u32 dst_mem, u32 src_mem)
  {
-@@ -3444,7 +3443,8 @@ static int zx279133_mf_port_startpc_copy(struct zx279133_eth *eth,
+@@ -3460,7 +3459,8 @@ static int zx279133_mf_port_startpc_copy(struct zx279133_eth *eth,
  	ret = zx279133_spa_indirect_read(eth, dst_mem, 0, &dst);
  	if (ret)
  		return ret;
@@ -245,7 +245,7 @@ index 81bf7cf..d5570a0 100644
  
  	return zx279133_spa_indirect_write(eth, dst_mem, 0, dst);
  }
-@@ -3459,9 +3459,8 @@ static int zx279133_mf_port_startpc_copy(struct zx279133_eth *eth,
+@@ -3475,9 +3475,8 @@ static int zx279133_mf_port_startpc_copy(struct zx279133_eth *eth,
  #define ZX279133_LAN_PPU_PORT		5
  #define ZX279133_WAN_PPU_PORT		6
  #define ZX279133_LAN_COMPANION_PORT	10
@@ -257,7 +257,7 @@ index 81bf7cf..d5570a0 100644
  
  static const u32 zx279133_wan_proto_table[ZX279133_PRO_BLOCKS_PER_PORT]
  					     [ZX279133_SMMU0_WORDS] = {
-@@ -3550,181 +3549,244 @@ static int zx279133_spa_pkt_type_runtime(struct zx279133_eth *eth)
+@@ -3566,181 +3565,244 @@ static int zx279133_spa_pkt_type_runtime(struct zx279133_eth *eth)
  }
  
  /*
@@ -632,7 +632,7 @@ index 81bf7cf..d5570a0 100644
   */
  static int zx279133_lan_port_bringup(struct zx279133_eth *eth)
  {
-@@ -3803,9 +3865,17 @@ static int zx279133_lan_port_bringup(struct zx279133_eth *eth)
+@@ -3819,9 +3881,17 @@ static int zx279133_lan_port_bringup(struct zx279133_eth *eth)
  	if (ret)
  		return ret;
  
@@ -652,7 +652,7 @@ index 81bf7cf..d5570a0 100644
  {
  	u32 reg;
 diff --git a/drivers/net/ethernet/zte/zx279133-offload.c b/drivers/net/ethernet/zte/zx279133-offload.c
-index 8a335de..929990c 100644
+index 9f50e6d..32c495b 100644
 --- a/drivers/net/ethernet/zte/zx279133-offload.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload.c
 @@ -155,7 +155,7 @@ struct zx279133_flow_entry {
@@ -780,7 +780,7 @@ index 8a335de..929990c 100644
  	 */
  	if (egress == ZX279133_FLOW_PORT_LAN) {
  		entry->host = zx279133_host_get(offload, data.eth.h_dest,
-@@ -1992,7 +1997,7 @@ static int zx279133_flow_setup_block(struct zx279133_flow_offload *offload,
+@@ -1995,7 +2000,7 @@ static int zx279133_flow_setup_block(struct zx279133_flow_offload *offload,
  }
  
  /*
@@ -789,7 +789,7 @@ index 8a335de..929990c 100644
   *
   * 真机（2026-12-09，模拟条件：lan1 的 RTL8221B 做 PCS 环回，设备上的 natpeer 假扮 WAN 侧服务器，zte-f7615mv3 的 captures/20261209-wired-nat/、captures/20261209-wired3/）：IPv4 的 UDP、TCP NAPT 两向由 NP 转（只走 SDT 14 的一版与缺省 0x2b + ikey 的一版都过），IPv6 路由流与 PPPoE 下的 IPv4 NAPT 两向由 NP 转，改写与校验和正确；100 条连接（60 UDP、40 TCP）同时卸载、回显全收；临时调小上限后 0x2b 用尽回退 SDT 14、DDR 满进 zcam、再满留在软件路径，各级都由 NP 转或照常经 CPU 转，上限放开后软件路径的流在下一次提交时进 0x2b；五轮增删之后各个池回到 0；没写 wan_ports 时两个 LAN 口之间的路由流两向也由 NP 转。下行的流在 wan_ports 设的上行口上经 iswanport 查中（补丁 479）。
   */
-@@ -2044,27 +2049,42 @@ static struct zx279133_eth *zx279133_wan_ports_eth(struct device *dev)
+@@ -2047,27 +2052,42 @@ static struct zx279133_eth *zx279133_wan_ports_eth(struct device *dev)
  				      lan_service) : NULL;
  }
  
@@ -839,7 +839,7 @@ index 8a335de..929990c 100644
  			n += sysfs_emit_at(buf, n, "%s ", ndev->name);
  	rcu_read_unlock();
  	n += sysfs_emit_at(buf, n, "\n");
-@@ -2085,19 +2105,31 @@ static ssize_t wan_ports_store(struct device *dev,
+@@ -2088,19 +2108,31 @@ static ssize_t wan_ports_store(struct device *dev,
  
  	if (!eth)
  		return -ENODEV;

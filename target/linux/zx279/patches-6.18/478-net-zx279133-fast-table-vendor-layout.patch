@@ -12,6 +12,7 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 流表按本机原厂 fast_table_
 7. IPv6 流：应答只在端口真改了时才写端口、置 sport_en/dport_en（原厂 IPv6 应答第 30 字节两向都是 0x38）。键的 CRC32 算法与原厂 comm_sip/dip_compress() 逐字节相同（69 对地址），注释照改。
 8. 模块参数 hw_flow_offload（补丁 476 加、缺省关）缺省改开：多条流、各级回退与增删抖动在真机上都过（见下面的验证）。它只是让驱动接受 nftables flowtable 的 flags offload 绑定，卸载不卸载仍由用户侧定，OpenWrt 的 flow_offloading_hw 缺省关。
 9. debugfs zx279133-flows 开头两行汇总：第一行是两张表的项数（其中在 zcam 里的）、子表登记着时的掩码地址（项数为 0 还登记着的标 unregister-failed）与清流时没撤成、仍占着的 zcam 格数；第二行是各个池分出去的个数（ikey、SDT 14 的 DDR 桶、流计数、老化号、zcam 的格、借给流的 WANID 引用），流全撤掉、SDT 9 也空了之后都应回到 0，查泄漏用。
+10. 已卸载流的统计读（zx279133_flow_stats()）：nf_flow_table 对剩余时间不到九成超时的流每次 gc（每秒）对两个方向各发一次 STATS，空闲的流到过期之前每秒都来。老化位没置时不读两个计数、按增量 0 报（计数是累计值，读清之后才到的包置的位留给下一次，那时一并读到）；SMMU0 的连读（计数两读、老化位两次读清）在同一次 np_ind_lock、同一段 AGCLK 静默里做（zx279133_smmu0_read_seq()），与原厂逐次拨 AGCLK 的次序只差这一点，SE 收到的读命令序列相同。前提“命中必置老化位”真机核过：试验件让老化位没置时也读计数，0x2b、SDT 14 的 DDR、SDT 14 的 zcam 三种放法各跑间歇流（4.5 s 一个来回）与持续流，37690 次 STATS 里读计数 34730 次、计数动了 13279 次，老化位全都置着，老化位置着而计数没动的也没有（zte-f7615mv3 的 captures/20261210-wired4/）。960 条空闲 UDP 流（1920 个方向，1024 个有计数）时每秒约 1810–1900 次 STATS，同一次开机里改前改后的读法轮换各两轮：每次 STATS 在驱动里花的时间 12.9、24.5 µs → 7.4、7.4 µs，合一个 A53 核的 2.3%、4.7% → 1.35%、1.35%。
 
 勘误：上一版说明写“PPPoE 要走 0x2b，SDT 14 整项装不下 len_changed”，不对——两张表都不存应答第 16..18 字节，带不带 PPPoE 的表项逐字节相同，差别只在 WANID 项。
 
@@ -26,10 +27,149 @@ Subject: [PATCH] net: ethernet: zte: zx279133: 流表按本机原厂 fast_table_
 类别：长远可用方案（真机判据通过后升为最佳方案）。根因归属：我方（沿用 SK-D840N 的单表写法，没按本机原厂的多表哈希登记）。确定度：原厂写法亲验字节 + 模拟器；模拟器不建模插入结果与查表命中，只证明写法。适用范围：板型专用（本机 np.ko 的 SDT 清单与多表号；同 SoC、同 np.ko 的板子大概率同理，未验）。验证：主机桩逐字节比对；外部模块方式编译（-Werror、W=1，单独 478 与 478 + 479 都过）；真机运行期（zte-f7615mv3 的 captures/20261209-wired-nat/，模拟条件：lan1 的 RTL8221B 做 PCS 环回，设备上 natpeer 假扮 WAN 侧服务器）：只走 SDT 14 的上一版 UDP、TCP NAPT 两向由 NP 转，改写与校验和正确，TCP 的 FIN/RST 上 CPU、撤流后回 CPU；第三版（缺省 0x2b + ikey，加 479）IPv4 UDP、TCP 走 0x2b + ikey 两向由 NP 转，IPv6 路由流、PPPoE 下的 IPv4 NAPT 两向由 NP 转、加去头正确（下行要入口口置 iswanport，补丁 479 的 wan_ports）。评审修改之后的这一版（试验 wired-nat 第四版 19616a93f97，10:01–10:05，同一份 captures 的第四版一节）：同第三版两向由 NP 转，TTL 与 IPv6 跳数两向减一（PPPoE 下同样），TCP 撤流后 debugfs 汇总回到 2 项。与 470–477、479 合栈（captures/20261209-wired3/，模拟条件同上）：试验 wired3caps（16f37d60502，合栈加只在试验里的三个上限参数）上 100 条连接（60 UDP、40 TCP）同时卸载，200 项都在 0x2b，回显 4000/4000，CPU 只收到各条 UDP 流的第一个包与 TCP 的控制段；撤流后两张表都注销、各池回到 0；上限临时调成 ikey 4、DDR 4、SDT 14 的 zcam 4 时 20 个方向里 4 个进 0x2b、4 个进 SDT 14 的 DDR、4 个进 SDT 14 的 zcam，硬件命中随流量涨，其余 8 个留在软件路径、回显照收，跑着时放开上限，软件路径的流在下一次提交（约 1 s 内）进 0x2b；五轮各 40 条连接的增删之后各池回到 0；不写 wan_ports 时两个 LAN 口之间的路由流两向也由 NP 转（0x2b，TTL 63）。试验 wired3（8b89b328f0d，即本补丁的定型版本）上 IPv4 UDP 200、TCP 200（FIN 收尾）、IPv6 UDP 200、PPPoE 下 UDP 200 各一轮，回显全收、TTL 与跳数 63，CPU 只收到第一个包与 TCP 的控制段。定型件（试验 wired3 cbfa5dcf7d7，2026-12-10，captures/20261209-wired3/raw/f1–f5）补测：已卸载的 UDP 流上 20 个 3000 字节的报文（主机分成首片与两个后续片）的首片与后续片全部上 CPU（f_up1 20、f_upn 40）、由软件完整转出（f_out1 20、f_outn 40），流仍在硬件里；同一流上 TTL 1 的包上 CPU、不被 NP 转出，但 NP 上送前已改写了源地址（上送的包源地址已不是主机的），内核在路由之前就丢了、不回 ICMP Time Exceeded（只有软件 flowtable 时同样的包回 5/5），登记在 zte-f7615mv3 的 docs/TASKS.md「NP 流卸载的覆盖面」。没测：真对端（WAN 侧服务器跑在设备 CPU 上，吞吐没有意义）；TCP 控制段走原因 83 还是 84 没分开；下行的分片；PPPoE 加头之后超过口 MTU 的包。
 ---
 diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
-index 9a4eae7..81bf7cf 100644
+index 9a4eae7..abc2fff 100644
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -778,7 +778,11 @@ int zx279133_program_wanid_cpu_mac(struct zx279133_eth *eth, const u8 *addr)
+@@ -380,11 +380,7 @@ static int zx279133_spa_indirect_read(struct zx279133_eth *eth, u32 mem_id,
+ }
+ 
+ /*
+- * SE SMMU0 indirect RAM access, recovered from np.ko se_smmu0_read()/
+- * se_smmu0_write(): address, four data words and command live in the PPS
+- * block; every transfer first polls the RAM-done status, and the SE i-key
+- * auto-gate clock is quiesced around the access when enabled, exactly
+- * like the vendor driver does.
++ * SE SMMU0 的间接 RAM 访问，照原厂 np.ko 的 se_smmu0_read()/se_smmu0_write()：地址、四个数据字与命令都在 PPS 块里，每次访问先等 RAM 空闲；SE i-key 的自动门控时钟（AGCLK）开着时在访问前后关、开，与原厂相同。唯一的例外是 zx279133_smmu0_read_seq() 的连读：整段只关、开一次。
+  */
+ static int zx279133_smmu0_wait(struct zx279133_eth *eth)
+ {
+@@ -396,22 +392,36 @@ static int zx279133_smmu0_wait(struct zx279133_eth *eth)
+ 					 1, 1000);
+ }
+ 
+-static int __zx279133_smmu0_read(struct zx279133_eth *eth, u32 addr_ind,
+-				 u32 *data, u32 words, u32 cmd)
++/* AGCLK 开着（值为 1）时关掉 bit 0，返回访问完要不要开回；读改写的写法同原厂 se_smmu0_read()/se_smmu0_write()。调用方持 np_ind_lock。 */
++static bool zx279133_smmu0_agclk_quiesce(struct zx279133_eth *eth)
++{
++	if ((readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG) &
++	     ZX279133_AGCLK_VALUE_MASK) != 1)
++		return false;
++	writel(readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG) & ~BIT(0),
++	       eth->pps_base + ZX279133_PPU_AGCLK_CFG);
++	return true;
++}
++
++static void zx279133_smmu0_agclk_restore(struct zx279133_eth *eth,
++					 bool quiesced)
++{
++	if (quiesced)
++		writel(readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG) | BIT(0),
++		       eth->pps_base + ZX279133_PPU_AGCLK_CFG);
++}
++
++/* 一次读：等 RAM 空闲、写地址与命令、等完成、取 4 个数据字。调用方持 np_ind_lock、已静默 AGCLK。 */
++static int __zx279133_smmu0_read_one(struct zx279133_eth *eth, u32 addr_ind,
++				     u32 *data, u32 cmd)
+ {
+-	u32 agclk = readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG) &
+-		    ZX279133_AGCLK_VALUE_MASK;
+ 	u32 reg;
+ 	int ret;
+ 	int i;
+ 
+-	if (agclk == 1)
+-		writel(readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG) &
+-		       ~BIT(0), eth->pps_base + ZX279133_PPU_AGCLK_CFG);
+-
+ 	ret = zx279133_smmu0_wait(eth);
+ 	if (ret)
+-		goto out;
++		return ret;
+ 
+ 	reg = readl(eth->pps_base + ZX279133_SMMU0_ADDR);
+ 	writel((addr_ind & ZX279133_SMMU0_ADDR_MASK) |
+@@ -423,15 +433,21 @@ static int __zx279133_smmu0_read(struct zx279133_eth *eth, u32 addr_ind,
+ 	       eth->pps_base + ZX279133_SMMU0_CMD);
+ 	ret = zx279133_smmu0_wait(eth);
+ 	if (ret)
+-		goto out;
++		return ret;
+ 	for (i = 0; i < ZX279133_SMMU0_WORDS; i++)
+ 		data[i] = readl(eth->pps_base + ZX279133_SMMU0_RDATA +
+ 				4 * (ZX279133_SMMU0_WORDS - 1 - i));
+ 
+-out:
+-	if (agclk == 1)
+-		writel(readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG) | BIT(0),
+-		       eth->pps_base + ZX279133_PPU_AGCLK_CFG);
++	return 0;
++}
++
++static int __zx279133_smmu0_read(struct zx279133_eth *eth, u32 addr_ind,
++				 u32 *data, u32 words, u32 cmd)
++{
++	bool quiesced = zx279133_smmu0_agclk_quiesce(eth);
++	int ret = __zx279133_smmu0_read_one(eth, addr_ind, data, cmd);
++
++	zx279133_smmu0_agclk_restore(eth, quiesced);
+ 
+ 	return ret;
+ }
+@@ -448,19 +464,35 @@ static int zx279133_smmu0_read(struct zx279133_eth *eth, u32 addr_ind,
+ 	return ret;
+ }
+ 
++/*
++ * 在同一次 np_ind_lock、同一段 AGCLK 静默里连做 n 次读（地址 addr[i]，结果进 data[i]），给每秒按流调用的统计与老化位读取用。原厂 se_smmu0_read() 每读一次各拨一次 AGCLK；这里整段只拨一次：SE 收到的读命令序列与逐次读相同，省下的是中间每次 AGCLK 的读改写与锁的往返（与原厂次序不同之处只在这一点）。有一次读失败就停，返回它的错误。
++ */
++static int zx279133_smmu0_read_seq(struct zx279133_eth *eth, const u32 *addr,
++				   u32 (*data)[ZX279133_SMMU0_WORDS],
++				   unsigned int n, u32 cmd)
++{
++	unsigned int i;
++	bool quiesced;
++	int ret = 0;
++
++	mutex_lock(&eth->np_ind_lock);
++	quiesced = zx279133_smmu0_agclk_quiesce(eth);
++	for (i = 0; i < n && !ret; i++)
++		ret = __zx279133_smmu0_read_one(eth, addr[i], data[i], cmd);
++	zx279133_smmu0_agclk_restore(eth, quiesced);
++	mutex_unlock(&eth->np_ind_lock);
++
++	return ret;
++}
++
+ static int __zx279133_smmu0_write(struct zx279133_eth *eth, u32 addr_ind,
+ 				  const u32 *data, u32 words, u32 cmd)
+ {
+-	u32 agclk = readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG) &
+-		    ZX279133_AGCLK_VALUE_MASK;
++	bool quiesced = zx279133_smmu0_agclk_quiesce(eth);
+ 	u32 reg;
+ 	int ret;
+ 	int i;
+ 
+-	if (agclk == 1)
+-		writel(readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG) &
+-		       ~BIT(0), eth->pps_base + ZX279133_PPU_AGCLK_CFG);
+-
+ 	ret = zx279133_smmu0_wait(eth);
+ 	if (ret)
+ 		goto out;
+@@ -477,9 +509,7 @@ static int __zx279133_smmu0_write(struct zx279133_eth *eth, u32 addr_ind,
+ 	       eth->pps_base + ZX279133_SMMU0_CMD);
+ 
+ out:
+-	if (agclk == 1)
+-		writel(readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG) | BIT(0),
+-		       eth->pps_base + ZX279133_PPU_AGCLK_CFG);
++	zx279133_smmu0_agclk_restore(eth, quiesced);
+ 
+ 	return ret;
+ }
+@@ -778,7 +808,11 @@ int zx279133_program_wanid_cpu_mac(struct zx279133_eth *eth, const u8 *addr)
  	return zx279133_program_one_wanid_cpu_mac(eth, 16, addr);
  }
  
@@ -41,7 +181,7 @@ index 9a4eae7..81bf7cf 100644
  #define ZX279133_WANID_PPPOE_MODE	GENMASK(27, 26)
  
  static int zx279133_wanid_write(struct zx279133_eth *eth, unsigned int wanid,
-@@ -790,6 +794,10 @@ static int zx279133_wanid_write(struct zx279133_eth *eth, unsigned int wanid,
+@@ -790,6 +824,10 @@ static int zx279133_wanid_write(struct zx279133_eth *eth, unsigned int wanid,
  	memcpy(data, base, sizeof(data));
  	data[0] &= ~ZX279133_WANID_PPPOE_SID;
  	data[0] |= FIELD_PREP(ZX279133_WANID_PPPOE_SID, profile->sid);
@@ -52,7 +192,7 @@ index 9a4eae7..81bf7cf 100644
  	if (profile->sip)
  		data[1] = profile->sip;
  	data[2] = get_unaligned_be32(profile->mac + 2);
-@@ -802,9 +810,9 @@ static int zx279133_wanid_write(struct zx279133_eth *eth, unsigned int wanid,
+@@ -802,9 +840,9 @@ static int zx279133_wanid_write(struct zx279133_eth *eth, unsigned int wanid,
  }
  
  /*
@@ -65,7 +205,7 @@ index 9a4eae7..81bf7cf 100644
   */
  static bool zx279133_wanid_fits(const struct zx279133_wanid_slot *slot,
  				const struct zx279133_wanid_profile *profile)
-@@ -812,6 +820,7 @@ static bool zx279133_wanid_fits(const struct zx279133_wanid_slot *slot,
+@@ -812,6 +850,7 @@ static bool zx279133_wanid_fits(const struct zx279133_wanid_slot *slot,
  	return ether_addr_equal(slot->profile.mac, profile->mac) &&
  	       slot->profile.pppoe == profile->pppoe &&
  	       slot->profile.sid == profile->sid &&
@@ -73,7 +213,7 @@ index 9a4eae7..81bf7cf 100644
  	       (!profile->sip || !slot->snat_users ||
  		slot->profile.sip == profile->sip);
  }
-@@ -932,7 +941,7 @@ static int zx279133_wanid_show(struct seq_file *s, void *unused)
+@@ -932,7 +971,7 @@ static int zx279133_wanid_show(struct seq_file *s, void *unused)
  		put_unaligned_be16(data[3], mac);
  		put_unaligned_be32(data[2], mac + 2);
  		sip = cpu_to_be32(data[1]);
@@ -82,7 +222,7 @@ index 9a4eae7..81bf7cf 100644
  			   i, data[0], data[1], data[2], data[3],
  			   data[0] & GENMASK(15, 0),
  			   FIELD_GET(ZX279133_WANID_PPPOE_SID, data[0]),
-@@ -2807,12 +2816,9 @@ int zx279133_9132_debugfs_init(struct zx279133_eth *eth)
+@@ -2807,12 +2846,9 @@ int zx279133_9132_debugfs_init(struct zx279133_eth *eth)
  }
  #endif
  
@@ -98,19 +238,87 @@ index 9a4eae7..81bf7cf 100644
  int zx279133_fast_ikey_write(struct zx279133_eth *eth, u32 index,
  			     const u32 *data)
  {
-@@ -2823,6 +2829,11 @@ int zx279133_fast_ikey_write(struct zx279133_eth *eth, u32 index,
+@@ -2823,58 +2859,49 @@ int zx279133_fast_ikey_write(struct zx279133_eth *eth, u32 index,
  				    ZX279133_SMMU0_CMD_WRITE);
  }
  
+-static int zx279133_fast_stat_counter_read(struct zx279133_eth *eth,
+-					   u32 index, u64 *counter)
+-{
+-	u32 data[ZX279133_SMMU0_WORDS];
+-	int ret;
+-
+-	/* A 64-bit SDT read returns the selected entry in words 2 and 3. */
+-	ret = zx279133_smmu0_read(eth,
+-				  (ZX279133_FAST_STAT_BASE_BLOCK << 7) +
+-				  index * ZX279133_FAST_STAT_ENTRY_STRIDE,
+-				  data, ARRAY_SIZE(data),
+-				  ZX279133_SMMU0_CMD_READ64);
+-	if (ret)
+-		return ret;
+-	*counter = (u64)data[3] << 32 | data[2];
+-
+-	return 0;
+-}
 +#define ZX279133_FAST_STAT_BASE_BLOCK	0x9081
 +#define ZX279133_FAST_STAT_ENTRY_STRIDE	64
 +#define ZX279133_SMMU0_CMD_READ64	0x08000000
 +#define ZX279133_SMMU0_CMD_READ_CLEAR	0x40000000
-+
- static int zx279133_fast_stat_counter_read(struct zx279133_eth *eth,
- 					   u32 index, u64 *counter)
+ 
+ int zx279133_fast_stats_read(struct zx279133_eth *eth, u16 flow_id,
+ 			     u64 *packets, u64 *bytes)
  {
-@@ -2937,17 +2948,16 @@ static int zx279133_np_ppu_init_tail(struct zx279133_eth *eth)
++	u32 data[2][ZX279133_SMMU0_WORDS];
++	u32 addr[2];
+ 	int ret;
+ 
+ 	if (flow_id >= ZX279133_FAST_STAT_DEPTH)
+ 		return -EINVAL;
+-	ret = zx279133_fast_stat_counter_read(eth, 2 * flow_id, packets);
++	/* 包数在第 2 * flow_id 项、字节数在下一项；64 位的 SDT 读把选中的一项放在 data[2]（低 32 位）、data[3]（高 32 位） */
++	addr[0] = (ZX279133_FAST_STAT_BASE_BLOCK << 7) +
++		  2 * flow_id * ZX279133_FAST_STAT_ENTRY_STRIDE;
++	addr[1] = addr[0] + ZX279133_FAST_STAT_ENTRY_STRIDE;
++	ret = zx279133_smmu0_read_seq(eth, addr, data, ARRAY_SIZE(addr),
++				      ZX279133_SMMU0_CMD_READ64);
+ 	if (ret)
+ 		return ret;
++	*packets = (u64)data[0][3] << 32 | data[0][2];
++	*bytes = (u64)data[1][3] << 32 | data[1][2];
+ 
+-	return zx279133_fast_stat_counter_read(eth, 2 * flow_id + 1, bytes);
++	return 0;
+ }
+ 
++/* 同原厂 se_hash_table_age_info_get()：同一项读清两次，任一次 data[3] 的最高位置着就算命中 */
+ int zx279133_fast_age_read_clear(struct zx279133_eth *eth, u32 age,
+ 				 bool *used)
+ {
+-	u32 data[ZX279133_SMMU0_WORDS];
+-	bool first;
++	u32 data[2][ZX279133_SMMU0_WORDS];
++	const u32 addr[2] = { age, age };
+ 	int ret;
+ 
+ 	if (age >= ZX279133_FAST_AGE_DEPTH)
+ 		return -EINVAL;
+-	ret = zx279133_smmu0_read(eth, age, data, ARRAY_SIZE(data),
+-				  ZX279133_SMMU0_CMD_READ_CLEAR);
+-	if (ret)
+-		return ret;
+-	first = data[3] >> 31;
+-	ret = zx279133_smmu0_read(eth, age, data, ARRAY_SIZE(data),
+-				  ZX279133_SMMU0_CMD_READ_CLEAR);
++	ret = zx279133_smmu0_read_seq(eth, addr, data, ARRAY_SIZE(addr),
++				      ZX279133_SMMU0_CMD_READ_CLEAR);
+ 	if (ret)
+ 		return ret;
+-	*used = first || data[3] >> 31;
++	*used = data[0][3] >> 31 || data[1][3] >> 31;
+ 
+ 	return 0;
+ }
+@@ -2937,17 +2964,16 @@ static int zx279133_np_ppu_init_tail(struct zx279133_eth *eth)
  		return ret;
  
  	/*
@@ -132,7 +340,7 @@ index 9a4eae7..81bf7cf 100644
  		ret = zx279133_smmu0_write(eth, (16386 + i) << 7, data, 4,
  					   ZX279133_SMMU0_CMD_WRITE);
  		if (ret)
-@@ -4028,6 +4038,10 @@ static int zx279133_se_hash_sdt_create(struct zx279133_eth *eth, u32 sdt_no,
+@@ -4028,6 +4054,10 @@ static int zx279133_se_hash_sdt_create(struct zx279133_eth *eth, u32 sdt_no,
  			return -ENOSPC;
  		eth->se_multi_idx_map |= BIT(t);
  		t <<= 4;
@@ -143,7 +351,7 @@ index 9a4eae7..81bf7cf 100644
  		field = (t >> 5) & 0xf;
  	} else {
  		u32 key_base = key_base_tab[width];
-@@ -4073,6 +4087,53 @@ static int zx279133_se_hash_sdt_create(struct zx279133_eth *eth, u32 sdt_no,
+@@ -4073,6 +4103,53 @@ static int zx279133_se_hash_sdt_create(struct zx279133_eth *eth, u32 sdt_no,
  	return 0;
  }
  
@@ -198,7 +406,7 @@ index 9a4eae7..81bf7cf 100644
  				  u32 value)
  {
 diff --git a/drivers/net/ethernet/zte/zx279133-offload.c b/drivers/net/ethernet/zte/zx279133-offload.c
-index 5fa468e..8a335de 100644
+index 5fa468e..9f50e6d 100644
 --- a/drivers/net/ethernet/zte/zx279133-offload.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload.c
 @@ -25,17 +25,21 @@
@@ -510,11 +718,9 @@ index 5fa468e..8a335de 100644
 -				     entry->zaddr), offload->zcam_used);
 -	if (entry->full)
 -		offload->fast_full_zcam_used--;
-+	offload->zcam_quarters[entry->zslot] &= ~zx279133_flow_zcam_quarters(entry);
-+	offload->fast_zcam_entries[entry->table]--;
- }
- 
- /*
+-}
+-
+-/*
 - * As np.ko's fast_table_write(): a multi entry, whose response starts in the
 - * IKEY table, while the ZCAM and the 4096 IKEYs have room, else a full SDT14
 - * entry, which can overflow into the DDR bulk. The LAN entry program adds a
@@ -543,9 +749,11 @@ index 5fa468e..8a335de 100644
 -
 -	return zx279133_flow_slot_alloc(offload, entry,
 -					ZX279133_FAST_FULL_SELECTOR);
--}
--
--/*
++	offload->zcam_quarters[entry->zslot] &= ~zx279133_flow_zcam_quarters(entry);
++	offload->fast_zcam_entries[entry->table]--;
+ }
+ 
+ /*
 - * 从 quarter 格起写 words 个字（4 的倍数）。AGCLK 的读改写与 SMMU0 的访问（它改同一个寄存器的 bit 0）同在
 - * np_ind_lock 下，免得两边交错时把对方的位写丢。
 + * 写 zcam 第 slot 行（zcell 或 zreg），从 quarter 格起写 words 个字（4 的倍数）。AGCLK 的读改写与 SMMU0 的访问（它改同一个寄存器的 bit 0）同在 np_ind_lock 下，免得两边交错时把对方的位写丢。
@@ -655,9 +863,7 @@ index 5fa468e..8a335de 100644
  	wmb();
 -	writeb(ddr_table[0] | BIT(7), dst);
 -	/* Complete the valid-bit write before reporting the rule in hardware. */
-+	memcpy_toio(dst + 1, ddr_table + 1, sizeof(ddr_table) - 1);
-+	/* 其余字节都写完了，再置 bit 7 */
- 	wmb();
+-	wmb();
 -}
 -
 -static void zx279133_ddr_clear(struct zx279133_flow_offload *offload,
@@ -668,7 +874,9 @@ index 5fa468e..8a335de 100644
 -
 -	writeb(0, dst);
 -	/* Invalidate the table before clearing data that SE may still read. */
--	wmb();
++	memcpy_toio(dst + 1, ddr_table + 1, sizeof(ddr_table) - 1);
++	/* 其余字节都写完了，再置 bit 7 */
+ 	wmb();
 -	memset_io(dst + 1, 0, ZX279133_DDR_BUCKET_SIZE - 1);
 -	/* Complete the clear before returning the bucket to the allocator. */
 +	writeb(ddr_table[0] | BIT(7), dst);
@@ -1267,7 +1475,28 @@ index 5fa468e..8a335de 100644
  	__clear_bit(entry->age, offload->age_used);
  	if (entry->has_stat)
  		__clear_bit(entry->stat, offload->stat_used);
-@@ -1688,29 +1849,48 @@ static void zx279133_flow_block_release(void *cb_priv)
+@@ -1616,7 +1777,7 @@ static int zx279133_flow_stats(struct zx279133_flow_offload *offload,
+ {
+ 	struct zx279133_flow_entry *entry;
+ 	unsigned long lastused;
+-	bool used;
++	bool used = false;
+ 	u64 packets, bytes;
+ 	int ret;
+ 
+@@ -1635,7 +1796,10 @@ static int zx279133_flow_stats(struct zx279133_flow_offload *offload,
+ 	}
+ 	packets = entry->packets;
+ 	bytes = entry->bytes;
+-	if (entry->has_stat) {
++	/*
++	 * 老化位没置时不读计数、按没动算：命中这条流的包都置老化位（真机实测，见补丁说明第 10 点），上次读清之后没置就没有包计进去；读清之后才到的包置的位留给下一次，那时一并读到。已知边界：老化位置着的那一轮计数读失败（SMMU0 超时）时，这段增量要等这条流下一次命中才报出，流从此空闲就一直不报（只影响 conntrack 的计数）。nf_flow_table 对剩余时间不到九成超时的流每次 gc（每秒）发一次 STATS，空闲的流到过期之前每秒都来，省下的是它们每次两个计数的读。
++	 */
++	if (entry->has_stat && (!entry->has_age || used)) {
+ 		ret = zx279133_fast_stats_read(offload->eth, entry->stat,
+ 					       &packets, &bytes);
+ 		if (ret)
+@@ -1688,29 +1852,48 @@ static void zx279133_flow_block_release(void *cb_priv)
  	kfree(cb_priv);
  }
  
@@ -1327,7 +1556,7 @@ index 5fa468e..8a335de 100644
  		zx279133_flow_entry_unindex(offload, entry);
  		kfree(entry);
  	}
-@@ -1727,18 +1907,18 @@ zx279133_flow_entries_clear(struct zx279133_flow_offload *offload,
+@@ -1727,18 +1910,18 @@ zx279133_flow_entries_clear(struct zx279133_flow_offload *offload,
  	}
  	xa_destroy(&offload->flows);
  	xa_init(&offload->flows);
@@ -1351,7 +1580,7 @@ index 5fa468e..8a335de 100644
  	mutex_unlock(&offload->lock);
  }
  
-@@ -1812,15 +1992,14 @@ static int zx279133_flow_setup_block(struct zx279133_flow_offload *offload,
+@@ -1812,15 +1995,14 @@ static int zx279133_flow_setup_block(struct zx279133_flow_offload *offload,
  }
  
  /*
@@ -1372,7 +1601,7 @@ index 5fa468e..8a335de 100644
  
  int zx279133_flow_offload_setup_tc(struct zx279133_eth *eth,
  				   struct net_device *ndev,
-@@ -1833,7 +2012,7 @@ int zx279133_flow_offload_setup_tc(struct zx279133_eth *eth,
+@@ -1833,7 +2015,7 @@ int zx279133_flow_offload_setup_tc(struct zx279133_eth *eth,
  	if (!READ_ONCE(zx279133_hw_flow_offload) &&
  	    f->command == FLOW_BLOCK_BIND) {
  		dev_info_once(eth->dev,
@@ -1381,7 +1610,7 @@ index 5fa468e..8a335de 100644
  		return -EOPNOTSUPP;
  	}
  	return zx279133_flow_setup_block(eth->flow_offload, ndev, type_data);
-@@ -1945,31 +2124,81 @@ static void zx279133_flow_offload_cleanup(void *data)
+@@ -1945,31 +2127,81 @@ static void zx279133_flow_offload_cleanup(void *data)
  }
  
  #ifdef CONFIG_DEBUG_FS
