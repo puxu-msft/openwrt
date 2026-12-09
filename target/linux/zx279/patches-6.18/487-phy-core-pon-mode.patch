@@ -1,0 +1,78 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] phy: core: 加 PHY_MODE_PON 与 phy-pon.h（PON SerDes 的模式与运行期选项）
+
+Generic PHY 框架加 PON（无源光网络）一侧 SerDes 的接口：`enum phy_mode` 加 `PHY_MODE_PON`；`include/linux/phy/phy-pon.h` 定义子模式（`PHY_PON_XGPON`：ITU-T G.987 XG-PON1 ONU，下行 9.95328 Gb/s 连续、上行 2.48832 Gb/s 突发）与 `phy_configure()` 的选项 `struct phy_configure_opts_pon`（`mac_control`：把 SerDes 交给 PON MAC 控制），`union phy_configure_opts` 加 `pon` 成员。PON MAC 驱动经 `phy_set_mode_ext()` 选模式、`phy_power_on()` 上电、`phy_configure()` 交出控制、`phy_validate()` 核对硬件此刻就在这个模式。
+
+类别：长远可用方案；根因在我方（框架没有 PON 模式）。适用范围：通用（Generic PHY 框架的接口），第一个提供者是 ZX279133 的 PON SerDes（补丁 488），第一个消费者是 ZX279133 的 XG-PON MAC（489）。PHY_MODE_PON 下 phy_validate() 约定为读硬件核对现状（phy-pon.h 写明），比通用语义多一层。
+验证层级：内核编译（arm64，-Werror，整个内核重编）；真机经 488、489 用过（试验 pon-e3、pon-e4、pon-e6）。
+定型口径：未经光纤验证——没接过光纤、没对 OLT 跑过，数据通路只验到无光 sanity 与主机测试；发射一律拒绝放行（489 的 tx_armed 门，ben_verified 恒假）。新底上机：2026-12-10 04:46–05:04 在组主分支 1d541fa2232 加本栈（试验 pon-m4）上跑了一轮，没接光纤（zte-f7615mv3 的 captures/20261210-pon-m4/）：boot-userland、业务 pon（XG-PON 无光 sanity）、业务 nat pass，业务 lan 与主线持平（udp_loss 在主线与试验件上同为测法判不了）；NPPT+0x10 开机 0x000f8146，479 的 wan_ports 把 lan1 设成上行口后 0x000f814d、撤销后回 0x000f8146，与 495 置的 [19:14] 互不覆盖；475 的 MF 镜像内存 0 第 3 字等于 SPA 字 19（0x00060000）。本补丁所在的组主分支 7590d9ffbc1 比那一轮多 0199（478 的 flow_stats，与 PON 无交集）与 0200（econet 的 board.d，与 zx279 无关），推送后在新主线上由 verifyflow 再补核一轮组合。本补丁：随 488、489 在业务 pon 里用过（XG-PON 上电与交给 MAC 都过）。历史出处：试验 pon-e3、pon-e4、pon-e6。
+
+--- /dev/null
++++ b/include/linux/phy/phy-pon.h
+@@ -0,0 +1,32 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * PON（无源光网络）一侧 SerDes 的 Generic PHY 接口：PHY_MODE_PON 的子模式与 phy_configure() 的选项。
++ */
++#ifndef __PHY_PON_H_
++#define __PHY_PON_H_
++
++#include <linux/types.h>
++
++/* PHY_MODE_PON 的子模式（phy_set_mode_ext() 的 submode） */
++enum phy_pon_submode {
++	PHY_PON_INVALID,
++	/* ITU-T G.987 XG-PON1 ONU：下行 9.95328 Gb/s 连续，上行 2.48832 Gb/s 突发 */
++	PHY_PON_XGPON,
++};
++
++/**
++ * struct phy_configure_opts_pon - PON 模式的运行期选项
++ * @mac_control: 把 SerDes 交给 PON MAC 控制。PON MAC 初始化完成后置位，PHY 驱动放开模式配置时置的启动位
++ *		 （如 ZX279133 原厂 gponsdk_initModule 在 MAC 初始化后清的那几位）；清零则收回。
++ */
++struct phy_configure_opts_pon {
++	bool mac_control;
++};
++
++/*
++ * PHY_MODE_PON 下 phy_validate() 的约定：提供者读硬件核对 SerDes 此刻就在这个子模式（上着电、PLL 与时钟来源是这个模式的值、锁定），
++ * opts 给了 mac_control 时再核已交给 MAC；对上返回 0。这比通用的“核对一组参数能不能用”多一层“硬件现状”的含义，
++ * 给 PON MAC 在放行上行发射之前用，不信软件里记下的模式。
++ */
++
++#endif /* __PHY_PON_H_ */
+--- a/include/linux/phy/phy.h
++++ b/include/linux/phy/phy.h
+@@ -20,6 +20,7 @@
+ #include <linux/phy/phy-hdmi.h>
+ #include <linux/phy/phy-lvds.h>
+ #include <linux/phy/phy-mipi-dphy.h>
++#include <linux/phy/phy-pon.h>
+ 
+ struct phy;
+ 
+@@ -45,6 +46,7 @@ enum phy_mode {
+ 	PHY_MODE_LVDS,
+ 	PHY_MODE_DP,
+ 	PHY_MODE_HDMI,
++	PHY_MODE_PON,
+ };
+ 
+ enum phy_media {
+@@ -64,12 +66,15 @@ enum phy_media {
+  *		the LVDS phy mode.
+  * @hdmi:	Configuration set applicable for phys supporting
+  *		the HDMI phy mode.
++ * @pon:	Configuration set applicable for phys supporting
++ *		the PON phy mode.
+  */
+ union phy_configure_opts {
+ 	struct phy_configure_opts_mipi_dphy	mipi_dphy;
+ 	struct phy_configure_opts_dp		dp;
+ 	struct phy_configure_opts_lvds		lvds;
+ 	struct phy_configure_opts_hdmi		hdmi;
++	struct phy_configure_opts_pon		pon;
+ };
+ 
+ /**

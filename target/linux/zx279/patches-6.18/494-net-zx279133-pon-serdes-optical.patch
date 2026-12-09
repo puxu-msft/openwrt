@@ -1,0 +1,58 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] net: ethernet: zte: zx279133: 板级 zte,pon-serdes-optical——PON SerDes 接光前端时 eth0 不许打开
+
+NPPT 的 eth0 是 XMAC1 加 PON SerDes。SoC 缺省把它当以太网口（zx279133.dtsi 的 nppt 节点 phy-mode = "2500base-x"，板级接以太网 PHY，如 SR1010 参考板接 ZX279051）。光猫板上 PON SerDes 的另一端是 PON 的光前端芯片（F7615MV3 是 GN28L97，后接板载 BOSA；SK-D840N 一类 GPON 光猫按其第三方设备树同样如此），XMAC1 后面没有以太网对端：打开 eth0 会把 PON SerDes 切成以太网模式、向光前端的发射输入送连续码流（三道发射门关着时不出光，但没有用处）；F7615MV3 原先的板级设备树还给了 fixed-link 1000 全双工，打开即恒报 `Link is Up - 1Gbps/Full`、有载波，与有没有光无关；XG-PON 一侧拉起之后再打开则在 phy_set_mode_ext 处 -EBUSY（补丁 471、补丁 488）。
+
+改动：板级属性 `zte,pon-serdes-optical`（描述硬件事实：PON SerDes 接的是光前端，WAN MAC 没有以太网对端）。给了它时 eth0 照样注册——它的 netdev 承载 NPPT 的两个收包 NAPI（netif_napi_add(ndev, &eth->napi / &eth->lan_napi)），驱动私有结构 struct zx279133_eth 就是它的 netdev_priv，MAC 地址也由它分给 LAN 的 conduit（lan-cpu0）与 NP 的 SPA——但 ndo_open 一开头就返回 -EOPNOTSUPP 并打一行原因（不回 -ENODEV：ip 会显示 No such device，像网口不存在），不碰 route、XMAC1 与 PON SerDes。不改 eth0 的注册与 NAPI 归属：不注册 eth0 要把这几样挪到别的 netdev 上（上游 mtk_eth_soc 的 alloc_netdev_dummy 是现成范式），牵动 NPPT 的收包与 conduit，属有线一线的区域，这里只加“打不开”的语义。NPPT 的设备树绑定还没有 yaml，属性的说明在本补丁头、驱动注释与 F7615MV3 板级设备树的注释里。
+
+起因：zte-f7615mv3 的 docs/15-PON-XGPON.md §7.1，试验 pon-h3 上机实测（2026-12-09 05:53–05:55，captures/20261209-pon-h/eth0-carrier.txt）：PON 未拉起时手动打开 eth0，carrier=1、`Link is Up - 1Gbps/Full`；拉起之后打开报 Resource busy。原先由补丁 390 的 PON 胶水在每次 mac_link_up 后把 eth0 载波压成 off（那是它的状态机副作用，不是这个问题的修法），胶水由补丁 493 撤掉之后这个问题才露出来。
+
+与补丁 479（组主分支 0198）的关系：479 让 eth0（XMAC1 加 PON SerDes 这一侧）进出的流不做硬件卸载（zx279133_flow_dev_port() 答 NONE），PON 上行的写法留给 PON 上行接上之后按原厂补（zte-f7615mv3 的 docs/TASKS.md「PON 上行（XG-PON）移植」一条里登记给光口一线）；本补丁让 PON SerDes 接光前端的板子上 eth0 根本打不开，两者不冲突，也说明本板 eth0 方向不会有要卸载的流。
+
+类别：长远可用方案；根因在我方（板级没有描述 PON SerDes 的去向，驱动按以太网口对待）。适用范围：驱动语义范围内通用（ZX279133 的 NPPT），属性取舍是板级：PON SerDes 接光前端的光猫都该给（F7615MV3 已给；SK-D840N 一类按第三方设备树属于此类，本仓没有它的板级设备树），PON SerDes 接以太网 PHY 的板子（如 SR1010）不给。
+验证层级：真机（试验 pon-h5，2026-12-09 06:15–06:18，没接光纤，captures/20261209-pon-h/eth0-optical-h5.txt）：PON 未拉起与业务 pon 拉起之后两段，`ip link set eth0 up` 都回 `SIOCSIFFLAGS: No such device`（那时的返回码是 -ENODEV，现在是 -EOPNOTSUPP、显示 Operation not supported，没上机核），内核日志有本补丁那一行原因；lan2（这一轮唯一接着线的口）、lan-cpu0、br-lan 为 up；拉起之后 PON 一侧是 `serdes=xgpon route=pon-mac mode=XG-PON powered=1`，471 的 SerDes 占用逻辑照常。
+定型口径：未经光纤验证——没接过光纤、没对 OLT 跑过，数据通路只验到无光 sanity 与主机测试；发射一律拒绝放行（489 的 tx_armed 门，ben_verified 恒假）。新底上机：2026-12-10 04:46–05:04 在组主分支 1d541fa2232 加本栈（试验 pon-m4）上跑了一轮，没接光纤（zte-f7615mv3 的 captures/20261210-pon-m4/）：boot-userland、业务 pon（XG-PON 无光 sanity）、业务 nat pass，业务 lan 与主线持平（udp_loss 在主线与试验件上同为测法判不了）；NPPT+0x10 开机 0x000f8146，479 的 wan_ports 把 lan1 设成上行口后 0x000f814d、撤销后回 0x000f8146，与 495 置的 [19:14] 互不覆盖；475 的 MF 镜像内存 0 第 3 字等于 SPA 字 19（0x00060000）。本补丁所在的组主分支 7590d9ffbc1 比那一轮多 0199（478 的 flow_stats，与 PON 无交集）与 0200（econet 的 board.d，与 zx279 无关），推送后在新主线上由 verifyflow 再补核一轮组合。本补丁：新底这一轮没有核 eth0 的拒绝打开与新的返回码 -EOPNOTSUPP（board.d 不把 eth0 放进任何接口，业务 lan、nat 都不经 eth0）。历史出处：旧底 pon-h5、pon-h7、pon-h8 上 eth0 拒绝打开（上面那条，那时返回 -ENODEV）。
+
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -1076,6 +1076,14 @@ static int zx279133_board_params_read(struct zx279133_eth *eth)
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * PON SerDes 的另一端：缺省（不给属性）是以太网 PHY，eth0 = XMAC1 + PON SerDes 就是一个以太网口（如 SR1010 参考板接 ZX279051）。
++	 * 板级给了 zte,pon-serdes-optical 表示它接的是 PON 的光前端芯片（F7615MV3 是 GN28L97，后接板载 BOSA；SK-D840N 一类光猫同样），XMAC1 后面没有以太网对端：
++	 * eth0 照样注册（它的 netdev 承载 NPPT 的两个收包 NAPI，MAC 地址也由它分给 LAN 的 conduit），但不许打开，免得把 PON SerDes 切成以太网模式、向光前端的发射输入送连续码流，
++	 * 或在 XG-PON 一侧占着 PON SerDes 时撞上 -EBUSY。
++	 */
++	eth->pon_serdes_optical = of_property_read_bool(eth->dev->of_node, "zte,pon-serdes-optical");
++
+ 	/*
+ 	 * 协议栈用几个 CPU 发送队列：驱动按 skb 的队列号把帧放进 IDM 发送队列 1 起的同号环，缺省两个（IDM 队列 1、2）。本机原厂各网口只有一个发送队列、LAN 与 PON 发包都只敲 IDM 队列 1，队列 2 留给它的 WiFi 卸载（plat_132.ko cpu_net_register() 的 alloc_etherdev_mqs(…, 1, 1)，0x9dec–0x9e0c；cpu_net_tx() 0xc0a8/0xc220 取队列 1），板级设备树用 zte,cpu-tx-queues 给。
+ 	 */
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -393,6 +393,12 @@ static int zx279133_open(struct net_device *ndev)
+ 	bool first_user;
+ 	int ret;
+ 
++	if (eth->pon_serdes_optical) {
++		netdev_err(ndev, "PON SerDes is wired to the optical front end (zte,pon-serdes-optical): no Ethernet link behind the WAN MAC, not opening\n");
++		/* 网口在，只是这块板上不能打开：不回 -ENODEV（ip 会显示 No such device，像网口不存在） */
++		return -EOPNOTSUPP;
++	}
++
+ 	mutex_lock(&eth->datapath_lock);
+ 	if (eth->datapath_users & ZX279133_DATAPATH_USER_WAN) {
+ 		ret = -EBUSY;
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1580,6 +1580,8 @@ struct zx279133_eth {
+ 	bool hardware_prepared;
+ 	bool datapath_failed;
+ 	bool wan_phylink_started;
++	/* 板级 zte,pon-serdes-optical：PON SerDes 接的是光前端，XMAC1（eth0）没有以太网对端，eth0 不许打开 */
++	bool pon_serdes_optical;
+ 	bool rx_hash_active;
+ 	bool rx_hash_ipv6_active;
+ 	u32 rx_hash_loads;

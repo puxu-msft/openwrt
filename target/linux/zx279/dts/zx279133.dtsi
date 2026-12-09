@@ -299,6 +299,26 @@
 				function = "i2c1";
 				pins = "p0-8", "p0-9";
 			};
+
+			/*
+			 * PON 突发使能 BEN（p2-2）：GPIO 态与交给 PON MAC 两种，由 XG-PON MAC 驱动按发射放行切换。
+			 * 焊盘照原厂 S45BSP_power_and_driver_cap 写的 0x10e2006c = 0x228a2890 里 p2-2 的字段 0x10：无上下拉、无施密特、驱动码 2。
+			 */
+			pon_ben_gpio_pins: pon-ben-gpio-pins {
+				function = "gpio";
+				pins = "p2-2";
+				bias-disable;
+				input-schmitt-disable;
+				drive-strength = <2>;
+			};
+
+			pon_ben_pins: pon-ben-pins {
+				function = "pon_ben";
+				pins = "p2-2";
+				bias-disable;
+				input-schmitt-disable;
+				drive-strength = <2>;
+			};
 		};
 
 		gpio0: gpio@10d10000 {
@@ -785,6 +805,35 @@
 		pon_route: syscon@17000080 {
 			compatible = "zte,zx279133-pon-route", "syscon";
 			reg = <0x0 0x17000080 0x0 0x4>;
+		};
+
+		/*
+		 * XG-PON MAC。PON SerDes 以 XG-PON 模式归它（phys），PON SerDes 的路由（原厂 ponserdes_to_xmac1_en_set(0)）：0x17000080 经 pon_route、NPPT 窗口里的 0x1900019c 与 0x19002438（route-clk、route-ctrl，NPPT 驱动已 request 整个窗口，本驱动只映射）。
+		 * BEN 的两种复用状态：default 是 GPIO 态，ben 交给 MAC；板级给 ben-gpios（带极性）之后才放行发射。
+		 * 上行 OMCI 经 NPPT 的 IDM 队列 0 发（zte,nppt）。
+		 */
+		xgpon: pon-mac@17000000 {
+			compatible = "zte,zx279133-xgpon";
+			reg = <0x0 0x17000000 0x0 0x80>,
+			      <0x0 0x17058000 0x0 0x3000>,
+			      <0x0 0x17098000 0x0 0x1000>,
+			      <0x0 0x170c0000 0x0 0x100>,
+			      <0x0 0x17140000 0x0 0x400>,
+			      <0x0 0x1900019c 0x0 0x4>,
+			      <0x0 0x19002438 0x0 0x4>;
+			reg-names = "top", "xgtc", "gmac", "lp", "gemcnt", "route-clk", "route-ctrl";
+			interrupts = <GIC_SPI 6 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&topcrm ZX279133_TOPCRM_CLK_PON_PCLK>,
+				 <&topcrm ZX279133_TOPCRM_CLK_PON_MAC_WCLK>;
+			clock-names = "pclk", "wclk";
+			phys = <&pon_serdes>;
+			phy-names = "serdes";
+			zte,pon-route = <&pon_route>;
+			pinctrl-names = "default", "ben";
+			pinctrl-0 = <&pon_ben_gpio_pins>;
+			pinctrl-1 = <&pon_ben_pins>;
+			zte,nppt = <&nppt>;
+			status = "disabled";
 		};
 
 		uni_serdes: phy@16100000 {

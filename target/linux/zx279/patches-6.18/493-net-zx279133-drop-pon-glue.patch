@@ -1,0 +1,1494 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] net: zx279133: 撤掉补丁 390 的 PON 胶水（zx279133-pon.c、zxpon.c）
+
+删掉 SK-D840N 时代的 PON 激活胶水：zxpon.c（MIC 不带 C_dir、一律缺省密钥、没有 Burst_Profile 与密钥派生，不符合 G.987.3）与 zx279133-pon.c（eth0 的载波跟 zxpon 的 O5、genetlink zxpon、eth0 上的 pon_state 与 omci_transport、名叫 omci 的收包网口、zx279133-pon LED 触发器）。它不碰 0x17000000 的 PON MAC 窗口，也没有任何代码把下行 PLOAM 交给 zxpon_rx_ploam()，状态机到不了 O5（代码路径亲读），于是 eth0 的载波在每次 mac_link_up 之后都被它压成 off。
+取代它的是 486（PLOAM）、489 与 492（MAC 与接线）、490（pon%d、omci%d、xpon 属性组），上行 OMCI 经 491 的导出。随之清掉的残留：NPPT 里只给 omci_transport 用的 omci_submitted、omci_completed、omci_error 三个计数（上行 OMCI 的发送计数改在 omci%d 的网口统计与 omci_state 里）；opsd-gpio 驱动的 zx279133-los LED 触发器照常，pon_led_work 只去掉给胶水报光信号的那一行，它上面那段“灯关了也要继续检测光信号”的说明（当时是为胶水）改成现状，关机时照旧停掉它。
+
+对有线一线的影响：eth0 的载波改由 phylink 定，不再被压成 off。撤掉胶水时 F7615MV3 的 &nppt 还是 fixed-link（1000、全双工），试验 pon-h3 实测撤掉之后 eth0 一打开 phylink 就报 link up、载波与有没有光无关（zte-f7615mv3 的 captures/20261209-pon-h/eth0-carrier.txt）；PON 一侧已拉起（PON SerDes 在 XG-PON）时 eth0 打开在 zx279133_wan_mac_prepare() 的 phy_set_mode_ext() 处拿到 -EBUSY 而失败（补丁 471 与补丁 488）。现状：同一组改动里 F7615MV3 的设备树已去掉 fixed-link，补丁 494 让 PON SerDes 接光前端的板子上 eth0 打不开，本板 eth0 不再有载波。与有线一线的 470–479（组主分支 0195–0198）没有文本冲突：本补丁打在它们之后 fuzz 0 通过（只有行偏移）。仓库里没有用到 zxpon、pon_state、omci_transport 的工具。
+
+类别：长远可用方案（清理被取代的代码）。适用范围：SoC 专用（ZX279133 的 NPPT 驱动）。
+验证层级：内核编译（drivers/net/ethernet/zte 整个目录，arm64，W=1，0 告警）；随本栈上机（旧底 pon-h3 起、新底 pon-m4）。
+定型口径：未经光纤验证——没接过光纤、没对 OLT 跑过，数据通路只验到无光 sanity 与主机测试；发射一律拒绝放行（489 的 tx_armed 门，ben_verified 恒假）。新底上机：2026-12-10 04:46–05:04 在组主分支 1d541fa2232 加本栈（试验 pon-m4）上跑了一轮，没接光纤（zte-f7615mv3 的 captures/20261210-pon-m4/）：boot-userland、业务 pon（XG-PON 无光 sanity）、业务 nat pass，业务 lan 与主线持平（udp_loss 在主线与试验件上同为测法判不了）；NPPT+0x10 开机 0x000f8146，479 的 wan_ports 把 lan1 设成上行口后 0x000f814d、撤销后回 0x000f8146，与 495 置的 [19:14] 互不覆盖；475 的 MF 镜像内存 0 第 3 字等于 SPA 字 19（0x00060000）。本补丁所在的组主分支 7590d9ffbc1 比那一轮多 0199（478 的 flow_stats，与 PON 无交集）与 0200（econet 的 board.d，与 zx279 无关），推送后在新主线上由 verifyflow 再补核一轮组合。本补丁：内核编译；新底上 LAN 回归与主线持平（上面那条）。历史出处：撤掉胶水之后的旧底各轮（试验 pon-h3 起）LAN 照常，pon-h9 与当时的组主分支持平（captures/20261209-pon-h9-lan/）。
+
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -3,7 +3,7 @@
+ obj-$(CONFIG_ZTE_ZX279133_ETH) += zx279133.o
+ zx279133-y := zx279133-main.o zx279133-tm.o zx279133-np.o zx279133-idm.o \
+ 	       zx279133-mac.o zx279133-netdev.o zx279133-offload.o \
+-	       zx279133-ptp.o zxpon.o zx279133-pon.o zx279133-omci.o
++	       zx279133-ptp.o zx279133-omci.o
+ 
+ obj-$(CONFIG_ZTE_ZX279133_LAN_CONDUIT) += zx279133-lan-conduit.o
+ obj-$(CONFIG_ZTE_ZX279133_SWITCH) += zx279133-switch.o
+--- a/drivers/net/ethernet/zte/zx279133-mac.c
++++ b/drivers/net/ethernet/zte/zx279133-mac.c
+@@ -726,7 +726,6 @@ static void zx279133_mac_link_up(struct phylink_config *config,
+ 
+ out_unlock:
+ 	mutex_unlock(&eth->xmac_lock);
+-	zx279133_pon_carrier_kick(eth->ndev);
+ }
+ 
+ static void zx279133_mac_disable_tx_lpi(struct phylink_config *config)
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -866,15 +866,6 @@ static void zx279133_pon_led_cancel(void *data)
+ 	led_trigger_unregister_simple(eth->los_trigger);
+ }
+ 
+-static void zx279133_pon_cleanup(void *data)
+-{
+-	struct zx279133_eth *eth = data;
+-
+-	/* Stop optical callbacks before tearing down the PON trigger/state. */
+-	cancel_delayed_work_sync(&eth->pon_led_work);
+-	zx279133_pon_stop();
+-}
+-
+ static void zx279133_pon_led_work(struct work_struct *work)
+ {
+ 	struct zx279133_eth *eth =
+@@ -886,10 +877,8 @@ static void zx279133_pon_led_work(struct work_struct *work)
+ 		return;
+ 
+ 	rxsd = gpiod_get_value_cansleep(eth->opsd_gpio);
+-	if (rxsd >= 0) {
++	if (rxsd >= 0)
+ 		led_trigger_event(eth->los_trigger, rxsd ? LED_OFF : LED_FULL);
+-		zx279133_pon_note_rxsd(rxsd > 0);
+-	}
+ 
+ 	schedule_delayed_work(&eth->pon_led_work, msecs_to_jiffies(200));
+ }
+@@ -1171,9 +1160,8 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	/*
+-	 * The optical RX signal detect is optional: without it the red LOS
+-	 * trigger keeps its fail-safe "on" state. Optical detection must keep
+-	 * running when a user disables the LED or chooses a different trigger.
++	 * 光信号检测脚（opsd-gpios）可选，只驱动红色的 LOS 灯触发器：没有它时触发器停在“亮”。
++	 * PON 的光信号与同步归 XG-PON MAC 驱动（drivers/net/pon/zx279133-xgpon.c），不从这里取。
+ 	 */
+ 	eth->opsd_gpio = devm_gpiod_get_optional(dev, "opsd", GPIOD_IN);
+ 	if (IS_ERR(eth->opsd_gpio)) {
+@@ -1647,10 +1635,6 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+ 	ret = devm_register_netdev(dev, ndev);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "failed to register netdev\n");
+-	zx279133_pon_attach(ndev);
+-	ret = devm_add_action_or_reset(dev, zx279133_pon_cleanup, eth);
+-	if (ret)
+-		return ret;
+ 
+ 	eth->lan_service.ops = &zx279133_lan_service_ops;
+ 	platform_set_drvdata(pdev, &eth->lan_service);
+@@ -1691,7 +1675,7 @@ static void zx279133_eth_shutdown(struct platform_device *pdev)
+ 					      lan_service);
+ 
+ 	zx279133_tx_recovery_cancel(eth);
+-	zx279133_pon_cleanup(eth);
++	cancel_delayed_work_sync(&eth->pon_led_work);
+ 	zx279133_shutdown(eth);
+ }
+ 
+--- a/drivers/net/ethernet/zte/zx279133-omci.c
++++ b/drivers/net/ethernet/zte/zx279133-omci.c
+@@ -24,7 +24,6 @@ void zx279133_omci_reclaim(struct zx279133_eth *eth)
+ 	/* There is at most one outstanding management descriptor. */
+ 	dma_rmb();
+ 	eth->omci_pending = false;
+-	eth->omci_completed++;
+ 	eth->omci_done = done;
+ }
+ 
+@@ -92,7 +91,6 @@ int zx279133_omci_send(struct zx279133_eth *eth, u16 gem,
+ 	wmb();
+ 	writel(1 << ZX279133_IDM_TX_DOORBELL_COUNT_SHIFT,
+ 	       eth->base + ZX279133_IDM_BASE + zx279133_idm_tx_doorbell_reg(0));
+-	eth->omci_submitted++;
+ 	result = readl_poll_timeout(eth->base + ZX279133_IDM_BASE +
+ 				    zx279133_idm_tx_done_reg(0), done,
+ 				    (u16)done != eth->omci_done, 100, 20000);
+@@ -102,7 +100,6 @@ int zx279133_omci_send(struct zx279133_eth *eth, u16 gem,
+ 	if (!result)
+ 		zx279133_omci_reclaim(eth);
+ out:
+-	eth->omci_error = result;
+ 	mutex_unlock(&eth->datapath_lock);
+ 	/* 0 means IDM consumed the descriptor, NOT that an OLT accepted it. */
+ 	return result;
+--- a/drivers/net/ethernet/zte/zx279133-pon.c
++++ /dev/null
+@@ -1,408 +0,0 @@
+-// SPDX-License-Identifier: GPL-2.0-only
+-/*
+- * XG-PON activation glue for the ZX279133 WAN netdev.
+- *
+- * The 49-word xgpon_nsyn image is not programmed. The vendor modules on
+- * hand have mode_xgpon_nsyn_cfg, not mode_xgpon_nsyn_cfg_133, so that
+- * image is not the one this board is allowed to write. The same rule
+- * keeps the 0x17000000 PON MAC window untouched: a register is written
+- * only when a Hal_WritePonGreg / Hal_WriteXmacReg trace names it, and
+- * there is no such trace checked in here.
+- *
+- * What this file does is the part that can be true with no fibre:
+- * the activation state starts at O1, eth0's carrier follows O5, the
+- * red LOS input moves the state, and userspace can name one data GEM.
+- */
+-
+-#include <linux/etherdevice.h>
+-#include <linux/if_arp.h>
+-#include <linux/leds.h>
+-#include <net/genetlink.h>
+-#include <net/netlink.h>
+-
+-#include "zx279133.h"
+-#include "zxpon.h"
+-
+-static const struct nla_policy zxpon_policy[ZXPON_A_MAX] = {
+-	[ZXPON_A_STATE] = { .type = NLA_NUL_STRING },
+-	[ZXPON_A_SN] = NLA_POLICY_EXACT_LEN(ZXPON_SN_LEN),
+-	[ZXPON_A_REGID] = NLA_POLICY_EXACT_LEN(ZXPON_REGID_LEN),
+-	[ZXPON_A_ALLOC] = { .type = NLA_U16 },
+-	[ZXPON_A_GEM] = { .type = NLA_U16 },
+-	[ZXPON_A_OMCC] = { .type = NLA_U8 },
+-	[ZXPON_A_KEY] = NLA_POLICY_EXACT_LEN(ZXPON_KEY_LEN),
+-	[ZXPON_A_OMCI_FRAME] = NLA_POLICY_EXACT_LEN(ZXPON_OMCI_LEN),
+-};
+-
+-static struct zxpon zx_state;
+-static DEFINE_MUTEX(zx_pon_lock);
+-static struct net_device *zx_wan;
+-static struct net_device *zx_omci;
+-static struct led_trigger *zx_green;
+-
+-/*
+- * The family is filled in further down, next to the ops table that has to
+- * exist before it can be named - and the reply path below needs the family
+- * before that.  A tentative definition is the C way of saying "it comes
+- * later": the tentative one here, the real one next to zxpon_ops.
+- */
+-static struct genl_family zxpon_family;
+-static struct delayed_work zx_tick;
+-static int zx_alive;
+-static int zx_family_ok;
+-static int zx_nb_ok;
+-
+-static void zxpon_apply_carrier(void)
+-{
+-	int o5;
+-
+-	mutex_lock(&zx_pon_lock);
+-	o5 = zxpon_state(&zx_state) == ZXPON_O5;
+-	mutex_unlock(&zx_pon_lock);
+-	if (zx_wan) {
+-		if (o5)
+-			netif_carrier_on(zx_wan);
+-		else if (netif_carrier_ok(zx_wan))
+-			netif_carrier_off(zx_wan);
+-	}
+-	led_trigger_event(zx_green, o5 ? LED_FULL : LED_OFF);
+-}
+-
+-static void zxpon_tick_work(struct work_struct *work)
+-{
+-	mutex_lock(&zx_pon_lock);
+-	if (zx_alive)
+-		zxpon_tick(&zx_state, 100);
+-	mutex_unlock(&zx_pon_lock);
+-	zxpon_apply_carrier();
+-	if (zx_alive)
+-		schedule_delayed_work(&zx_tick, msecs_to_jiffies(100));
+-}
+-
+-static int zxpon_net_event(struct notifier_block *nb, unsigned long event, void *ptr)
+-{
+-	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+-
+-	if (!zx_wan || dev != zx_wan)
+-		return NOTIFY_DONE;
+-	if (event == NETDEV_CHANGE || event == NETDEV_UP)
+-		zxpon_apply_carrier();
+-	return NOTIFY_DONE;
+-}
+-
+-static struct notifier_block zxpon_net_nb = {
+-	.notifier_call = zxpon_net_event,
+-};
+-
+-static ssize_t pon_state_show(struct device *dev, struct device_attribute *attr,
+-			      char *buf)
+-{
+-	const char *name;
+-
+-	mutex_lock(&zx_pon_lock);
+-	name = zxpon_state_name(&zx_state);
+-	mutex_unlock(&zx_pon_lock);
+-	return sysfs_emit(buf, "%s\n", name);
+-}
+-static DEVICE_ATTR_RO(pon_state);
+-
+-static bool zxpon_omci_channel(u16 *gem)
+-{
+-	bool ready;
+-
+-	mutex_lock(&zx_pon_lock);
+-	ready = zxpon_state(&zx_state) == ZXPON_O5 &&
+-		zxpon_omcc_gem(&zx_state, gem);
+-	mutex_unlock(&zx_pon_lock);
+-	return ready;
+-}
+-
+-static ssize_t omci_transport_show(struct device *dev,
+-				   struct device_attribute *attr, char *buf)
+-{
+-	struct zx279133_eth *eth = netdev_priv(to_net_dev(dev));
+-	u16 gem;
+-	bool ready = zxpon_omci_channel(&gem);
+-	ssize_t length;
+-
+-	mutex_lock(&eth->datapath_lock);
+-	ready = ready && eth->tx_prepared && !eth->tx_stopping;
+-	length = sysfs_emit(buf, "implemented=1 ready=%u rx_ready=0 mic_ready=0 submitted=%llu completed=%llu error=%d\n",
+-		ready, eth->omci_submitted, eth->omci_completed,
+-		ready ? eth->omci_error : -ENOLINK);
+-	mutex_unlock(&eth->datapath_lock);
+-	return length;
+-}
+-static DEVICE_ATTR_RO(omci_transport);
+-
+-static int zxpon_get_state(struct sk_buff *skb, struct genl_info *info)
+-{
+-	struct sk_buff *msg;
+-	void *hdr;
+-	const char *name;
+-
+-	msg = genlmsg_new(NLMSG_GOODSIZE, GFP_KERNEL);
+-	if (!msg)
+-		return -ENOMEM;
+-	hdr = genlmsg_put_reply(msg, info, &zxpon_family, 0, info->genlhdr->cmd);
+-	if (!hdr) {
+-		nlmsg_free(msg);
+-		return -ENOMEM;
+-	}
+-	mutex_lock(&zx_pon_lock);
+-	name = zxpon_state_name(&zx_state);
+-	mutex_unlock(&zx_pon_lock);
+-	if (nla_put_string(msg, ZXPON_A_STATE, name)) {
+-		genlmsg_cancel(msg, hdr);
+-		nlmsg_free(msg);
+-		return -EMSGSIZE;
+-	}
+-	genlmsg_end(msg, hdr);
+-	return genlmsg_reply(msg, info);
+-}
+-
+-/*
+- * The netlink handler, not the setter: zxpon.c already owns
+- * zxpon_set_identity(zxpon *, sn, regid), and a handler with the same name
+- * made the two one function - the call below then read as "too many
+- * arguments to function 'zxpon_set_identity'" and the definition as a
+- * conflicting type.  The nl_ prefix says which of the two this is.
+- */
+-static int zxpon_nl_set_identity(struct sk_buff *skb, struct genl_info *info)
+-{
+-	const uint8_t *sn, *regid;
+-
+-	if (!info->attrs[ZXPON_A_SN] || !info->attrs[ZXPON_A_REGID])
+-		return -EINVAL;
+-	sn = nla_data(info->attrs[ZXPON_A_SN]);
+-	regid = nla_data(info->attrs[ZXPON_A_REGID]);
+-	mutex_lock(&zx_pon_lock);
+-	zxpon_set_identity(&zx_state, sn, regid);
+-	mutex_unlock(&zx_pon_lock);
+-	zxpon_apply_carrier();
+-	return 0;
+-}
+-
+-static int zxpon_add_tcont_cmd(struct sk_buff *skb, struct genl_info *info)
+-{
+-	/* No ZX279133 T-CONT table backend yet: do not ACK a software-only write. */
+-	return -EOPNOTSUPP;
+-}
+-
+-static int zxpon_map_cmd(struct sk_buff *skb, struct genl_info *info)
+-{
+-	return -EOPNOTSUPP;
+-}
+-
+-static int zxpon_set_key_cmd(struct sk_buff *skb, struct genl_info *info)
+-{
+-	return -EOPNOTSUPP;
+-}
+-
+-static int zxpon_omci_tx_cmd(struct sk_buff *skb, struct genl_info *info)
+-{
+-	const u8 *frame;
+-	u16 gem;
+-
+-	if (!info->attrs[ZXPON_A_OMCI_FRAME])
+-		return -EINVAL;
+-	frame = nla_data(info->attrs[ZXPON_A_OMCI_FRAME]);
+-	/* Baseline response/notification with an already supplied MIC. Extended
+-	 * frames and physical-mode/key changes are not part of this transport.
+-	 */
+-	if (frame[3] != 0x0a || (frame[2] & 0xc0) ||
+-	    frame[40] || frame[41] || frame[42] || frame[43] != 0x28)
+-		return -EBADMSG;
+-	if (!zx_wan || !zxpon_omci_channel(&gem))
+-		return -ENOLINK;
+-	return zx279133_omci_send(netdev_priv(zx_wan), gem, frame, ZXPON_OMCI_LEN);
+-}
+-
+-static const struct genl_ops zxpon_ops[] = {
+-	{
+-		.cmd = ZXPON_CMD_OMCI_TX,
+-		.flags = GENL_ADMIN_PERM,
+-		.policy = zxpon_policy,
+-		.doit = zxpon_omci_tx_cmd,
+-	},
+-	{
+-		.cmd = ZXPON_CMD_GET_STATE,
+-		.policy = zxpon_policy,
+-		.doit = zxpon_get_state,
+-	},
+-	{
+-		.cmd = ZXPON_CMD_SET_IDENTITY,
+-		.flags = GENL_ADMIN_PERM,
+-		.policy = zxpon_policy,
+-		.doit = zxpon_nl_set_identity,
+-	},
+-	{
+-		.cmd = ZXPON_CMD_ADD_TCONT,
+-		.flags = GENL_ADMIN_PERM,
+-		.policy = zxpon_policy,
+-		.doit = zxpon_add_tcont_cmd,
+-	},
+-	{
+-		.cmd = ZXPON_CMD_ADD_GEM,
+-		.flags = GENL_ADMIN_PERM,
+-		.policy = zxpon_policy,
+-		.doit = zxpon_map_cmd,
+-	},
+-	{
+-		.cmd = ZXPON_CMD_MAP_GEM,
+-		.flags = GENL_ADMIN_PERM,
+-		.policy = zxpon_policy,
+-		.doit = zxpon_map_cmd,
+-	},
+-	{
+-		.cmd = ZXPON_CMD_SET_KEY,
+-		.flags = GENL_ADMIN_PERM,
+-		.policy = zxpon_policy,
+-		.doit = zxpon_set_key_cmd,
+-	},
+-};
+-
+-static struct genl_family zxpon_family = {
+-	.name = "zxpon",
+-	.version = 1,
+-	.maxattr = ZXPON_A_MAX - 1,
+-	.ops = zxpon_ops,
+-	.n_ops = ARRAY_SIZE(zxpon_ops),
+-	.resv_start_op = ZXPON_CMD_MAX,
+-	.module = THIS_MODULE,
+-};
+-
+-/* This netdev is the raw RX endpoint. TX uses the privileged zxpon OMCI_TX
+- * command, whose ACK follows IDM completion instead of packet-socket enqueue.
+- */
+-static netdev_tx_t zxpon_omci_xmit(struct sk_buff *skb, struct net_device *dev)
+-{
+-	dev_kfree_skb(skb);
+-	dev->stats.tx_dropped++;
+-	dev->stats.tx_errors++;
+-	return NETDEV_TX_OK;
+-}
+-
+-static int zxpon_omci_open(struct net_device *dev)
+-{
+-	/* No Ethernet carrier is invented for the management endpoint. */
+-	netif_carrier_off(dev);
+-	netif_start_queue(dev);
+-	return 0;
+-}
+-
+-static int zxpon_omci_stop(struct net_device *dev)
+-{
+-	netif_stop_queue(dev);
+-	netif_carrier_off(dev);
+-	return 0;
+-}
+-
+-static const struct net_device_ops zxpon_omci_ops = {
+-	.ndo_open = zxpon_omci_open,
+-	.ndo_stop = zxpon_omci_stop,
+-	.ndo_start_xmit = zxpon_omci_xmit,
+-};
+-
+-static void zxpon_omci_setup(struct net_device *dev)
+-{
+-	dev->netdev_ops = &zxpon_omci_ops;
+-	dev->mtu = ZXPON_OMCI_LEN;
+-	dev->min_mtu = ZXPON_OMCI_LEN;
+-	dev->max_mtu = ZXPON_OMCI_LEN;
+-	dev->hard_header_len = 0;
+-	dev->addr_len = 0;
+-	dev->type = ARPHRD_NONE;
+-	dev->flags = IFF_POINTOPOINT | IFF_NOARP;
+-	dev->priv_flags |= IFF_NO_QUEUE;
+-	dev->needs_free_netdev = true;
+-}
+-
+-void zx279133_pon_note_rxsd(int light)
+-{
+-	if (!zx_alive)
+-		return;
+-	mutex_lock(&zx_pon_lock);
+-	zxpon_set_los(&zx_state, light ? 0 : 1);
+-	mutex_unlock(&zx_pon_lock);
+-	zxpon_apply_carrier();
+-}
+-
+-void zx279133_pon_carrier_kick(struct net_device *ndev)
+-{
+-	if (!zx_alive)
+-		return;
+-	if (ndev)
+-		zx_wan = ndev;
+-	zxpon_apply_carrier();
+-}
+-
+-void zx279133_pon_attach(struct net_device *ndev)
+-{
+-	int rc;
+-
+-	if (zx_alive)
+-		return;
+-	led_trigger_register_simple("zx279133-pon", &zx_green);
+-	if (!zx_green)
+-		dev_warn(&ndev->dev, "PON LED trigger unavailable\n");
+-	zxpon_init(&zx_state);
+-	zx_wan = ndev;
+-	if (device_create_file(&ndev->dev, &dev_attr_pon_state))
+-		dev_warn(&ndev->dev, "pon_state sysfs not created\n");
+-	if (device_create_file(&ndev->dev, &dev_attr_omci_transport))
+-		dev_warn(&ndev->dev, "omci_transport sysfs not created\n");
+-	zx_omci = alloc_netdev(0, "omci", NET_NAME_UNKNOWN, zxpon_omci_setup);
+-	if (zx_omci) {
+-		zx_omci->dev.parent = ndev->dev.parent;
+-		rc = register_netdev(zx_omci);
+-		if (rc) {
+-			free_netdev(zx_omci);
+-			zx_omci = NULL;
+-			dev_warn(&ndev->dev, "omci netdev failed: %d\n", rc);
+-		}
+-	}
+-	if (!zx_family_ok) {
+-		rc = genl_register_family(&zxpon_family);
+-		if (!rc)
+-			zx_family_ok = 1;
+-		else
+-			dev_warn(&ndev->dev, "zxpon genl failed: %d\n", rc);
+-	}
+-	rc = register_netdevice_notifier(&zxpon_net_nb);
+-	if (rc)
+-		dev_warn(&ndev->dev, "pon notifier failed: %d\n", rc);
+-	else
+-		zx_nb_ok = 1;
+-	zx_alive = 1;
+-	INIT_DELAYED_WORK(&zx_tick, zxpon_tick_work);
+-	schedule_delayed_work(&zx_tick, msecs_to_jiffies(100));
+-	zxpon_apply_carrier();
+-}
+-
+-void zx279133_pon_stop(void)
+-{
+-	if (!zx_alive)
+-		return;
+-	zx_alive = 0;
+-	cancel_delayed_work_sync(&zx_tick);
+-	if (zx_nb_ok) {
+-		unregister_netdevice_notifier(&zxpon_net_nb);
+-		zx_nb_ok = 0;
+-	}
+-	if (zx_wan) {
+-		device_remove_file(&zx_wan->dev, &dev_attr_pon_state);
+-		device_remove_file(&zx_wan->dev, &dev_attr_omci_transport);
+-	}
+-	if (zx_omci) {
+-		unregister_netdev(zx_omci);
+-		zx_omci = NULL;
+-	}
+-	if (zx_family_ok) {
+-		genl_unregister_family(&zxpon_family);
+-		zx_family_ok = 0;
+-	}
+-	led_trigger_unregister_simple(zx_green);
+-	zx_green = NULL;
+-	zx_wan = NULL;
+-}
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1479,9 +1479,6 @@ struct zx279133_eth {
+ 	u16 omci_done;
+ 	u16 omci_producer;
+ 	bool omci_pending;
+-	u64 omci_submitted;
+-	u64 omci_completed;
+-	int omci_error;
+ 	u32 idm_tx_base_saved;
+ 	u64 tx_doorbell_writes;
+ 	u64 tx_doorbell_descs;
+@@ -1799,10 +1796,6 @@ void zx279133_xmac_set_enabled(struct zx279133_eth *eth, bool enabled);
+ int zx279133_xpcs_set_bypass(struct zx279133_eth *eth, bool enabled);
+ extern const struct phylink_mac_ops zx279133_phylink_ops;
+ 
+-void zx279133_pon_note_rxsd(int light);
+-void zx279133_pon_carrier_kick(struct net_device *ndev);
+-void zx279133_pon_attach(struct net_device *ndev);
+-void zx279133_pon_stop(void);
+ void zx279133_omci_reclaim(struct zx279133_eth *eth);
+ int zx279133_omci_prepare(struct zx279133_eth *eth);
+ int zx279133_omci_send(struct zx279133_eth *eth, u16 gem,
+--- a/drivers/net/ethernet/zte/zxpon.c
++++ /dev/null
+@@ -1,800 +0,0 @@
+-#ifdef __KERNEL__
+-#include <linux/string.h>
+-#else
+-#include <string.h>
+-#endif
+-
+-#include "zxpon.h"
+-
+-/* AES-128, encrypt only. CMAC follows NIST SP 800-38B. The PLOAM MIC is
+- * that CMAC truncated to 8 bytes over the first 40 bytes of the frame,
+- * using the activation PLOAM integrity key (16 bytes of 0x55).
+- */
+-
+-static const uint8_t zxpon_sbox[256] = {
+-	0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+-	0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+-	0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+-	0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+-	0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+-	0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+-	0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+-	0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+-	0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+-	0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+-	0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+-	0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+-	0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+-	0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+-	0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+-	0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16
+-};
+-
+-static const uint8_t zxpon_rcon[10] = {
+-	0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80,0x1b,0x36
+-};
+-
+-static const uint8_t zxpon_default_ik[16] = {
+-	0x55,0x55,0x55,0x55,0x55,0x55,0x55,0x55,
+-	0x55,0x55,0x55,0x55,0x55,0x55,0x55,0x55
+-};
+-
+-static uint8_t zxpon_xtime(uint8_t x)
+-{
+-	return (uint8_t)((x << 1) ^ ((x & 0x80) ? 0x1b : 0));
+-}
+-
+-static void zxpon_aes_expand(const uint8_t key[16], uint8_t rk[176])
+-{
+-	int i;
+-
+-	memcpy(rk, key, 16);
+-	for (i = 4; i < 44; i++) {
+-		uint8_t t[4];
+-
+-		memcpy(t, rk + (i - 1) * 4, 4);
+-		if ((i % 4) == 0) {
+-			uint8_t tmp = t[0];
+-
+-			t[0] = (uint8_t)(zxpon_sbox[t[1]] ^ zxpon_rcon[(i / 4) - 1]);
+-			t[1] = zxpon_sbox[t[2]];
+-			t[2] = zxpon_sbox[t[3]];
+-			t[3] = zxpon_sbox[tmp];
+-		}
+-		rk[i * 4 + 0] = (uint8_t)(rk[(i - 4) * 4 + 0] ^ t[0]);
+-		rk[i * 4 + 1] = (uint8_t)(rk[(i - 4) * 4 + 1] ^ t[1]);
+-		rk[i * 4 + 2] = (uint8_t)(rk[(i - 4) * 4 + 2] ^ t[2]);
+-		rk[i * 4 + 3] = (uint8_t)(rk[(i - 4) * 4 + 3] ^ t[3]);
+-	}
+-}
+-
+-static void zxpon_aes_encrypt(const uint8_t rk[176], const uint8_t in[16],
+-			      uint8_t out[16])
+-{
+-	uint8_t s[16];
+-	uint8_t t;
+-	int round, i, c;
+-
+-	for (i = 0; i < 16; i++)
+-		s[i] = (uint8_t)(in[i] ^ rk[i]);
+-	for (round = 1; round <= 10; round++) {
+-		for (i = 0; i < 16; i++)
+-			s[i] = zxpon_sbox[s[i]];
+-		t = s[1]; s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = t;
+-		t = s[2]; s[2] = s[10]; s[10] = t;
+-		t = s[6]; s[6] = s[14]; s[14] = t;
+-		t = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = t;
+-		if (round < 10) {
+-			for (c = 0; c < 4; c++) {
+-				uint8_t a0 = s[c * 4], a1 = s[c * 4 + 1];
+-				uint8_t a2 = s[c * 4 + 2], a3 = s[c * 4 + 3];
+-
+-				s[c * 4] = (uint8_t)(zxpon_xtime(a0) ^ (zxpon_xtime(a1) ^ a1) ^ a2 ^ a3);
+-				s[c * 4 + 1] = (uint8_t)(a0 ^ zxpon_xtime(a1) ^ (zxpon_xtime(a2) ^ a2) ^ a3);
+-				s[c * 4 + 2] = (uint8_t)(a0 ^ a1 ^ zxpon_xtime(a2) ^ (zxpon_xtime(a3) ^ a3));
+-				s[c * 4 + 3] = (uint8_t)((zxpon_xtime(a0) ^ a0) ^ a1 ^ a2 ^ zxpon_xtime(a3));
+-			}
+-		}
+-		for (i = 0; i < 16; i++)
+-			s[i] ^= rk[round * 16 + i];
+-	}
+-	memcpy(out, s, 16);
+-}
+-static void zxpon_cmac_dbl(uint8_t block[16])
+-{
+-	int i;
+-	uint8_t carry = 0;
+-
+-	for (i = 15; i >= 0; i--) {
+-		uint8_t next = (uint8_t)((block[i] >> 7) & 1);
+-
+-		block[i] = (uint8_t)((block[i] << 1) | carry);
+-		carry = next;
+-	}
+-	if (carry)
+-		block[15] ^= 0x87;
+-}
+-
+-void zxpon_cmac(const uint8_t key[16], const uint8_t *msg, uint32_t len,
+-		uint8_t mac[16])
+-{
+-	uint8_t rk[176], zero[16], l[16], k1[16], k2[16], x[16], y[16];
+-	uint32_t n, i, off;
+-	int complete;
+-
+-	memset(zero, 0, 16);
+-	zxpon_aes_expand(key, rk);
+-	zxpon_aes_encrypt(rk, zero, l);
+-	memcpy(k1, l, 16);
+-	zxpon_cmac_dbl(k1);
+-	memcpy(k2, k1, 16);
+-	zxpon_cmac_dbl(k2);
+-
+-	n = (len + 15) / 16;
+-	if (n == 0) {
+-		n = 1;
+-		complete = 0;
+-	} else {
+-		complete = (len % 16) == 0;
+-	}
+-	memset(x, 0, 16);
+-	off = 0;
+-	for (i = 1; i < n; i++) {
+-		int b;
+-
+-		for (b = 0; b < 16; b++)
+-			y[b] = (uint8_t)(x[b] ^ msg[off + b]);
+-		zxpon_aes_encrypt(rk, y, x);
+-		off += 16;
+-	}
+-	memset(y, 0, 16);
+-	if (len > off)
+-		memcpy(y, msg + off, len - off);
+-	if (!complete) {
+-		y[len - off] = 0x80;
+-		for (i = 0; i < 16; i++)
+-			y[i] ^= k2[i];
+-	} else {
+-		for (i = 0; i < 16; i++)
+-			y[i] = (uint8_t)(y[i] ^ k1[i]);
+-	}
+-	for (i = 0; i < 16; i++)
+-		y[i] ^= x[i];
+-	zxpon_aes_encrypt(rk, y, mac);
+-}
+-
+-uint32_t zxpon_crc32(const uint8_t *buf, uint32_t len)
+-{
+-	uint32_t crc = 0xffffffff;
+-	uint32_t i;
+-
+-	for (i = 0; i < len; i++) {
+-		int b;
+-
+-		crc ^= buf[i];
+-		for (b = 0; b < 8; b++) {
+-			if (crc & 1)
+-				crc = (crc >> 1) ^ 0xedb88320u;
+-			else
+-				crc >>= 1;
+-		}
+-	}
+-	return crc ^ 0xffffffffu;
+-}
+-
+-static uint16_t zxpon_be16(const uint8_t *p)
+-{
+-	return (uint16_t)((p[0] << 8) | p[1]);
+-}
+-
+-static void zxpon_put_be16(uint8_t *p, uint16_t v)
+-{
+-	p[0] = (uint8_t)(v >> 8);
+-	p[1] = (uint8_t)v;
+-}
+-
+-static void zxpon_ploam_mic(const uint8_t frame[48], uint8_t mic[8])
+-{
+-	uint8_t mac[16];
+-
+-	zxpon_cmac(zxpon_default_ik, frame, 40, mac);
+-	memcpy(mic, mac, 8);
+-}
+-
+-void zxpon_ploam_seal(uint8_t frame[48])
+-{
+-	uint8_t mic[8];
+-
+-	zxpon_ploam_mic(frame, mic);
+-	memcpy(frame + 40, mic, 8);
+-}
+-
+-int zxpon_ploam_mic_ok(const uint8_t frame[48])
+-{
+-	uint8_t mic[8];
+-
+-	zxpon_ploam_mic(frame, mic);
+-	return memcmp(mic, frame + 40, 8) == 0;
+-}
+-
+-static int zxpon_queue_ploam(struct zxpon *z, uint8_t id, uint16_t onu,
+-			     const uint8_t *content, uint32_t clen)
+-{
+-	uint8_t *f;
+-
+-	if (z->ploam_tx_n >= ZXPON_PLOAM_Q)
+-		return -1;
+-	f = z->ploam_tx[z->ploam_tx_n];
+-	memset(f, 0, 48);
+-	zxpon_put_be16(f, onu);
+-	f[2] = id;
+-	f[3] = 0;
+-	if (content && clen) {
+-		if (clen > 36)
+-			clen = 36;
+-		memcpy(f + 4, content, clen);
+-	}
+-	zxpon_ploam_seal(f);
+-	z->ploam_tx_n++;
+-	return 0;
+-}
+-
+-static void zxpon_queue_sn(struct zxpon *z)
+-{
+-	zxpon_queue_ploam(z, ZXPON_US_SERIAL_NUMBER, ZXPON_BCAST_ONUID,
+-			  z->sn, ZXPON_SN_LEN);
+-}
+-
+-static void zxpon_drop_sn(struct zxpon *z)
+-{
+-	int i, w;
+-
+-	w = 0;
+-	for (i = 0; i < z->ploam_tx_n; i++) {
+-		if (z->ploam_tx[i][2] == ZXPON_US_SERIAL_NUMBER)
+-			continue;
+-		if (w != i)
+-			memcpy(z->ploam_tx[w], z->ploam_tx[i], 48);
+-		w++;
+-	}
+-	z->ploam_tx_n = w;
+-}
+-
+-static void zxpon_enter_o1(struct zxpon *z, int drop_sn)
+-{
+-	z->state = ZXPON_O1;
+-	z->to1_ms = 0;
+-	z->to2_ms = 0;
+-	if (drop_sn)
+-		zxpon_drop_sn(z);
+-}
+-
+-static void zxpon_try_o23(struct zxpon *z)
+-{
+-	if (z->los || z->lods || !z->has_identity)
+-		return;
+-	if (z->state != ZXPON_O1 && z->state != ZXPON_O7)
+-		return;
+-	z->state = ZXPON_O23;
+-	z->to1_ms = 0;
+-	z->to2_ms = 0;
+-	zxpon_queue_sn(z);
+-}
+-
+-static int zxpon_me_add(struct zxpon *z, uint16_t class_id, uint16_t inst,
+-			int builtin)
+-{
+-	struct zxpon_me *m;
+-
+-	if (z->me_n >= ZXPON_ME_MAX)
+-		return -1;
+-	m = &z->me[z->me_n++];
+-	memset(m, 0, sizeof(*m));
+-	m->class_id = class_id;
+-	m->inst = inst;
+-	m->used = 1;
+-	m->builtin = builtin ? 1 : 0;
+-	return z->me_n - 1;
+-}
+-
+-static void zxpon_seed_mib(struct zxpon *z)
+-{
+-	static const uint16_t classes[] = {
+-		256, 257, 263, 45, 47, 47, 329, 277, 134
+-	};
+-	static const uint16_t inst[] = {
+-		0, 0, 0, 1, 1, 2, 1, 1, 0
+-	};
+-	unsigned int i;
+-
+-	z->me_n = 0;
+-	for (i = 0; i < sizeof(classes) / sizeof(classes[0]); i++)
+-		zxpon_me_add(z, classes[i], inst[i], 1);
+-}
+-
+-void zxpon_init(struct zxpon *z)
+-{
+-	memset(z, 0, sizeof(*z));
+-	z->state = ZXPON_O1;
+-	z->los = 1;
+-	z->lods = 1;
+-	z->onu_id = ZXPON_BCAST_ONUID;
+-	zxpon_seed_mib(z);
+-}
+-
+-void zxpon_set_identity(struct zxpon *z, const uint8_t sn[8],
+-			const uint8_t regid[36])
+-{
+-	memcpy(z->sn, sn, 8);
+-	memcpy(z->regid, regid, 36);
+-	z->has_identity = 1;
+-	if (z->state == ZXPON_O1)
+-		zxpon_try_o23(z);
+-}
+-
+-void zxpon_set_los(struct zxpon *z, int light_absent)
+-{
+-	z->los = light_absent ? 1 : 0;
+-	if (z->los)
+-		zxpon_enter_o1(z, 1);
+-	else if (z->state == ZXPON_O1)
+-		zxpon_try_o23(z);
+-}
+-
+-void zxpon_set_lods(struct zxpon *z, int lost)
+-{
+-	z->lods = lost ? 1 : 0;
+-	if (!z->lods) {
+-		if (z->state == ZXPON_O6) {
+-			z->state = ZXPON_O5;
+-			z->to2_ms = 0;
+-		} else if (z->state == ZXPON_O1) {
+-			zxpon_try_o23(z);
+-		}
+-		return;
+-	}
+-	if (z->state == ZXPON_O5) {
+-		z->state = ZXPON_O6;
+-		z->to2_ms = 100;
+-		return;
+-	}
+-	if (z->state != ZXPON_O1 && z->state != ZXPON_O6)
+-		zxpon_enter_o1(z, 1);
+-}
+-
+-void zxpon_tick(struct zxpon *z, uint32_t ms)
+-{
+-	if (z->state == ZXPON_O4 && z->to1_ms) {
+-		if (ms >= z->to1_ms)
+-			zxpon_enter_o1(z, 1);
+-		else
+-			z->to1_ms -= ms;
+-	}
+-	if (z->state == ZXPON_O6 && z->to2_ms) {
+-		if (ms >= z->to2_ms)
+-			zxpon_enter_o1(z, 1);
+-		else
+-			z->to2_ms -= ms;
+-	}
+-}
+-
+-static int zxpon_for_us(const struct zxpon *z, uint16_t onu)
+-{
+-	return onu == z->onu_id || onu == ZXPON_BCAST_ONUID;
+-}
+-
+-static void zxpon_make_key(struct zxpon *z)
+-{
+-	int i;
+-
+-	for (i = 0; i < 16; i++)
+-		z->key[i] = (uint8_t)(z->sn[i & 7] ^ 0x5a);
+-	z->key_valid = 1;
+-}
+-
+-int zxpon_rx_ploam(struct zxpon *z, const uint8_t frame[48])
+-{
+-	uint16_t onu;
+-	uint8_t id;
+-	const uint8_t *c;
+-
+-	if (!zxpon_ploam_mic_ok(frame))
+-		return -1;
+-	if (z->los)
+-		return 0;
+-	onu = zxpon_be16(frame);
+-	id = frame[2];
+-	c = frame + 4;
+-	if (id != ZXPON_DS_ASSIGN_ONUID && id != ZXPON_DS_DISABLE_SN &&
+-	    !zxpon_for_us(z, onu))
+-		return 0;
+-
+-	switch (id) {
+-	case ZXPON_DS_BURST_PROFILE:
+-		return 0;
+-	case ZXPON_DS_ASSIGN_ONUID:
+-		if (z->state != ZXPON_O23)
+-			return 0;
+-		z->onu_id = zxpon_be16(c);
+-		z->state = ZXPON_O4;
+-		z->to1_ms = 10000;
+-		return 0;
+-	case ZXPON_DS_RANGING_TIME:
+-		if (z->state != ZXPON_O4)
+-			return 0;
+-		z->state = ZXPON_O5;
+-		z->to1_ms = 0;
+-		zxpon_queue_ploam(z, ZXPON_US_ACK, z->onu_id, &id, 1);
+-		return 0;
+-	case ZXPON_DS_REQUEST_REG:
+-		if (z->state != ZXPON_O5)
+-			return 0;
+-		zxpon_queue_ploam(z, ZXPON_US_REGISTRATION, z->onu_id,
+-				  z->regid, ZXPON_REGID_LEN);
+-		return 0;
+-	case ZXPON_DS_ASSIGN_ALLOCID:
+-		if (z->state != ZXPON_O5)
+-			return 0;
+-		zxpon_add_tcont(z, zxpon_be16(c), c[2] & ZXPON_ALLOC_F_OMCC,
+-				zxpon_be16(c + 3));
+-		zxpon_queue_ploam(z, ZXPON_US_ACK, z->onu_id, &id, 1);
+-		return 0;
+-	case ZXPON_DS_KEY_CONTROL:
+-		if (z->state != ZXPON_O5)
+-			return 0;
+-		if (c[0] == 0) {
+-			zxpon_make_key(z);
+-			zxpon_queue_ploam(z, ZXPON_US_KEY_REPORT, z->onu_id,
+-					  z->key, 16);
+-		} else {
+-			z->key_valid = 1;
+-			zxpon_queue_ploam(z, ZXPON_US_ACK, z->onu_id, &id, 1);
+-		}
+-		return 0;
+-	case ZXPON_DS_DEACTIVATE:
+-		if (z->state == ZXPON_O1)
+-			return 0;
+-		z->onu_id = ZXPON_BCAST_ONUID;
+-		zxpon_enter_o1(z, 1);
+-		zxpon_try_o23(z);
+-		return 0;
+-	case ZXPON_DS_DISABLE_SN:
+-		if (c[0] == 0xff) {
+-			if (memcmp(c + 1, "\xff\xff\xff\xff\xff\xff\xff\xff", 8) != 0 &&
+-			    memcmp(c + 1, z->sn, 8) != 0)
+-				return 0;
+-			zxpon_enter_o1(z, 1);
+-			z->state = ZXPON_O7;
+-			return 0;
+-		}
+-		if (c[0] == 0x00 && z->state == ZXPON_O7) {
+-			zxpon_enter_o1(z, 1);
+-			zxpon_try_o23(z);
+-		}
+-		return 0;
+-	default:
+-		return 0;
+-	}
+-}
+-
+-int zxpon_take_ploam(struct zxpon *z, uint8_t out[48])
+-{
+-	int i;
+-
+-	if (z->ploam_tx_n <= 0)
+-		return 0;
+-	memcpy(out, z->ploam_tx[0], 48);
+-	for (i = 1; i < z->ploam_tx_n; i++)
+-		memcpy(z->ploam_tx[i - 1], z->ploam_tx[i], 48);
+-	z->ploam_tx_n--;
+-	return 1;
+-}
+-
+-int zxpon_ploam_pending(const struct zxpon *z)
+-{
+-	return z->ploam_tx_n;
+-}
+-
+-static int zxpon_queue_omci(struct zxpon *z, const uint8_t frame[48])
+-{
+-	if (z->omci_tx_n >= ZXPON_OMCI_Q)
+-		return -1;
+-	memcpy(z->omci_tx[z->omci_tx_n], frame, 48);
+-	z->omci_tx_n++;
+-	return 0;
+-}
+-
+-static void zxpon_omci_finish(uint8_t frame[48])
+-{
+-	uint32_t crc = zxpon_crc32(frame, 44);
+-
+-	frame[44] = (uint8_t)(crc >> 24);
+-	frame[45] = (uint8_t)(crc >> 16);
+-	frame[46] = (uint8_t)(crc >> 8);
+-	frame[47] = (uint8_t)crc;
+-}
+-
+-static void zxpon_omci_reply(struct zxpon *z, const uint8_t req[48],
+-			     uint8_t mt, const uint8_t *content, uint32_t clen)
+-{
+-	uint8_t f[48];
+-
+-	memset(f, 0, 48);
+-	f[0] = req[0];
+-	f[1] = req[1];
+-	f[2] = (uint8_t)((mt & 0x1f) | 0x20);
+-	f[3] = 0x0a;
+-	memcpy(f + 4, req + 4, 4);
+-	if (content && clen) {
+-		if (clen > 32)
+-			clen = 32;
+-		memcpy(f + 8, content, clen);
+-	}
+-	f[42] = 0x00;
+-	f[43] = 0x28;
+-	zxpon_omci_finish(f);
+-	zxpon_queue_omci(z, f);
+-}
+-
+-static struct zxpon_me *zxpon_find_me(struct zxpon *z, uint16_t class_id,
+-				      uint16_t inst)
+-{
+-	int i;
+-
+-	for (i = 0; i < z->me_n; i++) {
+-		if (z->me[i].used && z->me[i].class_id == class_id &&
+-		    z->me[i].inst == inst)
+-			return &z->me[i];
+-	}
+-	return NULL;
+-}
+-
+-static void zxpon_maybe_map(struct zxpon *z, uint16_t gem)
+-{
+-	if (!gem || (z->omcc_valid && gem == z->omcc_gem))
+-		return;
+-	z->data_gem = gem;
+-	z->data_valid = 1;
+-}
+-
+-static void zxpon_omci_get(struct zxpon *z, const uint8_t req[48])
+-{
+-	uint16_t class_id = zxpon_be16(req + 4);
+-	uint16_t mask = zxpon_be16(req + 8);
+-	uint8_t content[32];
+-
+-	memset(content, 0, sizeof(content));
+-	content[0] = 0;
+-	zxpon_put_be16(content + 1, mask);
+-	if (class_id == 256 && (mask & 0x2000))
+-		memcpy(content + 3, z->sn, 8);
+-	zxpon_omci_reply(z, req, 9, content, 3 + ((class_id == 256 && (mask & 0x2000)) ? 8 : 0));
+-}
+-
+-static void zxpon_omci_create(struct zxpon *z, const uint8_t req[48])
+-{
+-	uint16_t class_id = zxpon_be16(req + 4);
+-	uint16_t inst = zxpon_be16(req + 6);
+-	const uint8_t *c = req + 8;
+-	uint8_t result = 0;
+-	int idx;
+-
+-	if (zxpon_find_me(z, class_id, inst)) {
+-		result = 1;
+-	} else {
+-		idx = zxpon_me_add(z, class_id, inst, 0);
+-		if (idx < 0) {
+-			result = 1;
+-		} else if (class_id == 268) {
+-			z->me[idx].gem_port = zxpon_be16(c);
+-		} else if (class_id == 266) {
+-			struct zxpon_me *ctp;
+-			uint16_t ctp_inst = zxpon_be16(c);
+-
+-			z->me[idx].gem_ctp = ctp_inst;
+-			ctp = zxpon_find_me(z, 268, ctp_inst);
+-			if (ctp)
+-				zxpon_maybe_map(z, ctp->gem_port);
+-		} else if (class_id == 171) {
+-			z->me[idx].vlan_op = c[0];
+-			z->me[idx].vlan_tci = zxpon_be16(c + 1);
+-			z->vlan_op = c[0];
+-			z->vlan_tci = zxpon_be16(c + 1);
+-		}
+-	}
+-	zxpon_omci_reply(z, req, 4, &result, 1);
+-}
+-
+-static void zxpon_omci_set(struct zxpon *z, const uint8_t req[48])
+-{
+-	uint16_t class_id = zxpon_be16(req + 4);
+-	uint16_t inst = zxpon_be16(req + 6);
+-	struct zxpon_me *m = zxpon_find_me(z, class_id, inst);
+-	uint8_t result = m ? 0 : 1;
+-
+-	if (m && class_id == 171) {
+-		m->vlan_op = req[10];
+-		m->vlan_tci = zxpon_be16(req + 11);
+-		z->vlan_op = m->vlan_op;
+-		z->vlan_tci = m->vlan_tci;
+-	}
+-	zxpon_omci_reply(z, req, 8, &result, 1);
+-}
+-
+-static void zxpon_omci_upload(struct zxpon *z, const uint8_t req[48])
+-{
+-	uint8_t content[2];
+-	int n = 0, i;
+-
+-	for (i = 0; i < z->me_n; i++)
+-		if (z->me[i].used)
+-			n++;
+-	zxpon_put_be16(content, (uint16_t)n);
+-	zxpon_omci_reply(z, req, 13, content, 2);
+-}
+-
+-static void zxpon_omci_upload_next(struct zxpon *z, const uint8_t req[48])
+-{
+-	uint16_t seq = zxpon_be16(req + 8);
+-	uint8_t content[32];
+-	int seen = 0, i;
+-
+-	memset(content, 0, sizeof(content));
+-	for (i = 0; i < z->me_n; i++) {
+-		if (!z->me[i].used)
+-			continue;
+-		if (seen == seq) {
+-			zxpon_put_be16(content, z->me[i].class_id);
+-			zxpon_put_be16(content + 2, z->me[i].inst);
+-			if (z->me[i].class_id == 256) {
+-				zxpon_put_be16(content + 4, 0x2000);
+-				memcpy(content + 6, z->sn, 8);
+-			} else {
+-				zxpon_put_be16(content + 4, 0x8000);
+-			}
+-			zxpon_omci_reply(z, req, 14, content, 26);
+-			return;
+-		}
+-		seen++;
+-	}
+-	content[0] = 1;
+-	zxpon_omci_reply(z, req, 14, content, 1);
+-}
+-
+-int zxpon_rx_omci(struct zxpon *z, const uint8_t frame[48])
+-{
+-	uint8_t mt = (uint8_t)(frame[2] & 0x1f);
+-
+-	if (frame[3] != 0x0a)
+-		return -1;
+-	switch (mt) {
+-	case 4:
+-		zxpon_omci_create(z, frame);
+-		return 0;
+-	case 8:
+-		zxpon_omci_set(z, frame);
+-		return 0;
+-	case 9:
+-		zxpon_omci_get(z, frame);
+-		return 0;
+-	case 13:
+-		zxpon_omci_upload(z, frame);
+-		return 0;
+-	case 14:
+-		zxpon_omci_upload_next(z, frame);
+-		return 0;
+-	default:
+-		return -1;
+-	}
+-}
+-
+-int zxpon_take_omci(struct zxpon *z, uint8_t out[48])
+-{
+-	int i;
+-
+-	if (z->omci_tx_n <= 0)
+-		return 0;
+-	memcpy(out, z->omci_tx[0], 48);
+-	for (i = 1; i < z->omci_tx_n; i++)
+-		memcpy(z->omci_tx[i - 1], z->omci_tx[i], 48);
+-	z->omci_tx_n--;
+-	return 1;
+-}
+-
+-enum zxpon_state zxpon_state(const struct zxpon *z)
+-{
+-	return z->state;
+-}
+-
+-const char *zxpon_state_name(const struct zxpon *z)
+-{
+-	switch (z->state) {
+-	case ZXPON_O1: return "O1";
+-	case ZXPON_O23: return "O2-3";
+-	case ZXPON_O4: return "O4";
+-	case ZXPON_O5: return "O5";
+-	case ZXPON_O6: return "O6";
+-	case ZXPON_O7: return "O7";
+-	}
+-	return "O1";
+-}
+-
+-int zxpon_data_gem(const struct zxpon *z, uint16_t *gem)
+-{
+-	if (!z->data_valid)
+-		return 0;
+-	*gem = z->data_gem;
+-	return 1;
+-}
+-
+-int zxpon_omcc_gem(const struct zxpon *z, uint16_t *gem)
+-{
+-	if (!z->omcc_valid)
+-		return 0;
+-	*gem = z->omcc_gem;
+-	return 1;
+-}
+-
+-int zxpon_map_gem(struct zxpon *z, uint16_t gem)
+-{
+-	if (!gem) {
+-		z->data_valid = 0;
+-		z->data_gem = 0;
+-		return 0;
+-	}
+-	if (z->omcc_valid && gem == z->omcc_gem)
+-		return -1;
+-	z->data_gem = gem;
+-	z->data_valid = 1;
+-	return 0;
+-}
+-
+-int zxpon_add_tcont(struct zxpon *z, uint16_t alloc_id, int omcc, uint16_t gem)
+-{
+-	(void)alloc_id;
+-	if (omcc) {
+-		z->omcc_gem = gem;
+-		z->omcc_valid = 1;
+-		if (z->data_valid && z->data_gem == gem)
+-			z->data_valid = 0;
+-	}
+-	return 0;
+-}
+-
+-int zxpon_set_key(struct zxpon *z, const uint8_t key[16])
+-{
+-	memcpy(z->key, key, 16);
+-	z->key_valid = 1;
+-	return 0;
+-}
+-
+-int zxpon_vlan(const struct zxpon *z, const uint8_t *in, uint32_t in_len,
+-	       uint8_t *out, uint32_t out_cap, uint32_t *out_len)
+-{
+-	if (z->vlan_op == 1) {
+-		if (in_len < 12 || out_cap < in_len + 4)
+-			return -1;
+-		memcpy(out, in, 12);
+-		out[12] = 0x81;
+-		out[13] = 0x00;
+-		zxpon_put_be16(out + 14, z->vlan_tci);
+-		memcpy(out + 16, in + 12, in_len - 12);
+-		*out_len = in_len + 4;
+-		return 0;
+-	}
+-	if (z->vlan_op == 2) {
+-		if (in_len < 16 || in[12] != 0x81 || in[13] != 0x00)
+-			return -1;
+-		if (out_cap < in_len - 4)
+-			return -1;
+-		memcpy(out, in, 12);
+-		memcpy(out + 12, in + 16, in_len - 16);
+-		*out_len = in_len - 4;
+-		return 0;
+-	}
+-	if (out_cap < in_len)
+-		return -1;
+-	memcpy(out, in, in_len);
+-	*out_len = in_len;
+-	return 0;
+-}
+\ No newline at end of file
+--- a/drivers/net/ethernet/zte/zxpon.h
++++ /dev/null
+@@ -1,132 +0,0 @@
+-#ifndef ZXPON_H
+-#define ZXPON_H
+-
+-#ifdef __KERNEL__
+-#include <linux/types.h>
+-#else
+-#include <stdint.h>
+-#endif
+-
+-/* genl "zxpon" numbers shared with the userspace daemon. */
+-#define ZXPON_A_STATE		1
+-#define ZXPON_A_SN		2
+-#define ZXPON_A_REGID		3
+-#define ZXPON_A_ALLOC		4
+-#define ZXPON_A_GEM		5
+-#define ZXPON_A_OMCC		6
+-#define ZXPON_A_KEY		7
+-#define ZXPON_A_OMCI_FRAME	8
+-#define ZXPON_A_MAX		9
+-
+-#define ZXPON_CMD_GET_STATE	1
+-#define ZXPON_CMD_SET_IDENTITY	2
+-#define ZXPON_CMD_ADD_TCONT	3
+-#define ZXPON_CMD_ADD_GEM	4
+-#define ZXPON_CMD_MAP_GEM	5
+-#define ZXPON_CMD_SET_KEY	6
+-#define ZXPON_CMD_OMCI_TX		7
+-#define ZXPON_CMD_MAX		8
+-
+-/* XG-PON activation (G.987.3) and the small G.988 MIB this ONU answers.
+- * The SerDes image and the PON MAC registers are not programmed here.
+- */
+-
+-enum zxpon_state {
+-	ZXPON_O1 = 1,
+-	ZXPON_O23 = 23,
+-	ZXPON_O4 = 4,
+-	ZXPON_O5 = 5,
+-	ZXPON_O6 = 6,
+-	ZXPON_O7 = 7
+-};
+-
+-#define ZXPON_DS_BURST_PROFILE		0x01
+-#define ZXPON_DS_ASSIGN_ONUID		0x03
+-#define ZXPON_DS_RANGING_TIME		0x04
+-#define ZXPON_DS_DEACTIVATE		0x05
+-#define ZXPON_DS_DISABLE_SN		0x06
+-#define ZXPON_DS_REQUEST_REG		0x09
+-#define ZXPON_DS_ASSIGN_ALLOCID		0x0a
+-#define ZXPON_DS_KEY_CONTROL		0x0d
+-
+-#define ZXPON_US_SERIAL_NUMBER		0x01
+-#define ZXPON_US_REGISTRATION		0x02
+-#define ZXPON_US_KEY_REPORT		0x05
+-#define ZXPON_US_ACK			0x09
+-
+-#define ZXPON_PLOAM_LEN			48
+-#define ZXPON_OMCI_LEN			48
+-#define ZXPON_SN_LEN			8
+-#define ZXPON_REGID_LEN			36
+-#define ZXPON_KEY_LEN			16
+-#define ZXPON_BCAST_ONUID		0x03ff
+-#define ZXPON_ALLOC_F_OMCC		0x01
+-
+-#define ZXPON_PLOAM_Q			8
+-#define ZXPON_OMCI_Q			32
+-#define ZXPON_ME_MAX			24
+-
+-struct zxpon_me {
+-	uint16_t class_id;
+-	uint16_t inst;
+-	uint8_t used;
+-	uint8_t builtin;
+-	uint16_t gem_port;
+-	uint16_t gem_ctp;
+-	uint8_t vlan_op;
+-	uint16_t vlan_tci;
+-};
+-
+-struct zxpon {
+-	enum zxpon_state state;
+-	uint8_t sn[ZXPON_SN_LEN];
+-	uint8_t regid[ZXPON_REGID_LEN];
+-	int has_identity;
+-	int los;
+-	int lods;
+-	uint16_t onu_id;
+-	uint32_t to1_ms;
+-	uint32_t to2_ms;
+-	uint16_t omcc_gem;
+-	int omcc_valid;
+-	uint16_t data_gem;
+-	int data_valid;
+-	uint8_t key[ZXPON_KEY_LEN];
+-	int key_valid;
+-	uint8_t ploam_tx[ZXPON_PLOAM_Q][ZXPON_PLOAM_LEN];
+-	int ploam_tx_n;
+-	uint8_t omci_tx[ZXPON_OMCI_Q][ZXPON_OMCI_LEN];
+-	int omci_tx_n;
+-	struct zxpon_me me[ZXPON_ME_MAX];
+-	int me_n;
+-	uint8_t vlan_op;
+-	uint16_t vlan_tci;
+-};
+-
+-void zxpon_init(struct zxpon *z);
+-void zxpon_set_identity(struct zxpon *z, const uint8_t sn[ZXPON_SN_LEN],
+-			const uint8_t regid[ZXPON_REGID_LEN]);
+-void zxpon_set_los(struct zxpon *z, int light_absent);
+-void zxpon_set_lods(struct zxpon *z, int lost);
+-void zxpon_tick(struct zxpon *z, uint32_t ms);
+-int zxpon_rx_ploam(struct zxpon *z, const uint8_t frame[ZXPON_PLOAM_LEN]);
+-int zxpon_rx_omci(struct zxpon *z, const uint8_t frame[ZXPON_OMCI_LEN]);
+-enum zxpon_state zxpon_state(const struct zxpon *z);
+-const char *zxpon_state_name(const struct zxpon *z);
+-int zxpon_take_ploam(struct zxpon *z, uint8_t out[ZXPON_PLOAM_LEN]);
+-int zxpon_take_omci(struct zxpon *z, uint8_t out[ZXPON_OMCI_LEN]);
+-int zxpon_ploam_pending(const struct zxpon *z);
+-int zxpon_data_gem(const struct zxpon *z, uint16_t *gem);
+-int zxpon_omcc_gem(const struct zxpon *z, uint16_t *gem);
+-int zxpon_map_gem(struct zxpon *z, uint16_t gem);
+-int zxpon_add_tcont(struct zxpon *z, uint16_t alloc_id, int omcc, uint16_t gem);
+-int zxpon_set_key(struct zxpon *z, const uint8_t key[ZXPON_KEY_LEN]);
+-void zxpon_ploam_seal(uint8_t frame[ZXPON_PLOAM_LEN]);
+-int zxpon_ploam_mic_ok(const uint8_t frame[ZXPON_PLOAM_LEN]);
+-void zxpon_cmac(const uint8_t key[ZXPON_KEY_LEN], const uint8_t *msg,
+-		uint32_t len, uint8_t mac[ZXPON_KEY_LEN]);
+-uint32_t zxpon_crc32(const uint8_t *buf, uint32_t len);
+-int zxpon_vlan(const struct zxpon *z, const uint8_t *in, uint32_t in_len,
+-	       uint8_t *out, uint32_t out_cap, uint32_t *out_len);
+-
+-#endif

@@ -411,6 +411,15 @@
 	status = "okay";
 };
 
+/*
+ * XG-PON MAC（docs/15-PON-XGPON.md §7 的 E、F 步）：开机不碰 PON 一侧，用户态写 sysfs start 时才把 PON SerDes 配成 XG-PON、路由给 PON MAC、按原厂序列初始化 MAC，上下行都关着。
+ * 发射由它放行：光前端是 bosa（放行前核配置表已加载、长发光关着）。ben-gpios（BEN = GPIO31，gpio1 第 15 条线）在有效极性判定之前不给（不发光的条件下判不出，docs/15 §5.7），放行一律拒绝。
+ */
+&xgpon {
+	zte,optics = <&bosa>;
+	status = "okay";
+};
+
 &pon_serdes {
 	status = "okay";
 };
@@ -428,8 +437,13 @@
 };
 
 &nppt {
-	/* PON 侧 MAC（XMAC1 + PON SerDes + XPCS1）跑 SGMII，取值照 SK-D840N：Uni SerDes 与 XPCS0 归交换驱动（2.5G 口 lan1 的车道，原厂的 mac 4），NPPT 用 PON SerDes（驱动收 SGMII/2.5GBASE-X）；本机原厂把 PON SerDes 配成 XG-PON（facts `mode_xgpon_nsyn_cfg`），这里不接 PON，未与原厂核对 */
-	phy-mode = "sgmii";
+	/*
+	 * 本板 PON SerDes 的另一端是 PON 的光前端芯片 GN28L97（后接板载 BOSA），XMAC1 后面没有以太网对端：NPPT 照样注册 eth0（它承载收包 NAPI、给 conduit 分 MAC 地址），但不许打开（补丁 494）；PON SerDes 由 XG-PON MAC 用，本机原厂也把它配成 XG-PON（facts `mode_xgpon_nsyn_cfg`）。
+	 * 没有 fixed-link、没有 phy-handle，phy-mode 用 SoC 的缺省：这里不存在以太网链路，这几项只在 eth0 打开时才起作用。原先照 SK-D840N 给过 fixed-link 1000 与 phy-mode sgmii，phylink 经 fwnode 自己解析 fixed-link、按 fixed 模式建，打开 eth0 即恒报链路已通、与光无关（2026-12-09 试验 pon-h3 实测，docs/15-PON-XGPON.md §7.1）。
+	 * 去掉之后 phylink 保持 phy 模式（phylink_create() 里的初值；phylink_parse_mode() 只在有直属的 fixed-link 或 managed 时改它），要等 ndo_open 里 phylink_of_phy_connect() 才去找 PHY，而 494 让 ndo_open 在那之前就返回（代码路径推断，上机核对见 docs/15 §7.1）。
+	 * Uni SerDes 与 XPCS0 归交换驱动（2.5G 口 lan1 的车道，原厂的 mac 4）。
+	 */
+	zte,pon-serdes-optical;
 	memory-region = <&bmu_reserved>, <&se_hash_reserved>, <&idm_reserved>;
 	memory-region-names = "bmu", "se-hash", "idm";
 	/*
@@ -503,7 +517,7 @@
 		0x1fff1fff	/* 0x0c054 INPORT_TH6 */
 		0x1c001fff	/* 0x0c058 INPORT_TH7 */
 	>;
-	/* zte,red-in-buffers、zte,red-out-buffers：RED 每队列的 IN、OUT 缓冲（RED 间接 RAM 2 与 0，队列 0..400），每组 <首队列 末队列 guart max>，从队列 0 起首尾相接盖满。取本机原厂 np.ko 初始化时写的两张表：red_init()（0xdb67c）末尾调 tm_red_buffer_initial()（0xdb4a4），g_pon_cputype == 1 这一支 IN 表在 .rodata+0xf928、OUT 表在 .rodata+0x107c0，各 401 项 <guart, max>，经 red_set_in_buffer_queue_cfg()（0x51998，字 = guart + (max << 14)）与 red_set_out_buffer_queue_cfg()（0x51598，字 = guart + (max << 12)）写入；原厂模块里改这两张 RAM 的别的函数（zte_api_sw_port_buff_init、zte_api_pp_buff_init、zte_api_sw_set_outbuf_cfg）在本机 38 个原厂模块里没有调用者（按重定位查）；运行期只有原厂 /etc/wireless/wifi_script.sh 的 ZX279133 分支经调试接口 red_debug/uni_queue_set_outside 改 tcont1、tcont2 的 OUT 缓冲（PON 上行队列，这一支是否执行未核，我们不接 PON）。下面按表内容相同的连续队列合段。 */
+	/* zte,red-in-buffers、zte,red-out-buffers：RED 每队列的 IN、OUT 缓冲（RED 间接 RAM 2 与 0，队列 0..400），每组 <首队列 末队列 guart max>，从队列 0 起首尾相接盖满。取本机原厂 np.ko 初始化时写的两张表：red_init()（0xdb67c）末尾调 tm_red_buffer_initial()（0xdb4a4），g_pon_cputype == 1 这一支 IN 表在 .rodata+0xf928、OUT 表在 .rodata+0x107c0，各 401 项 <guart, max>，经 red_set_in_buffer_queue_cfg()（0x51998，字 = guart + (max << 14)）与 red_set_out_buffer_queue_cfg()（0x51598，字 = guart + (max << 12)）写入；原厂模块里改这两张 RAM 的别的函数（zte_api_sw_port_buff_init、zte_api_pp_buff_init、zte_api_sw_set_outbuf_cfg）在本机 38 个原厂模块里没有调用者（按重定位查）；运行期只有原厂 /etc/wireless/wifi_script.sh 的 ZX279133 分支经调试接口 red_debug/uni_queue_set_outside 改 tcont1、tcont2 的 OUT 缓冲（PON 上行队列，这一支是否执行未核；PON 上行的队列缓冲到数据通路那一步再按原厂核）。下面按表内容相同的连续队列合段。 */
 	zte,red-in-buffers = <0x000 0x13f 0x20 0x834>, <0x140 0x167 0x40 0x200>,
 			     <0x168 0x180 0x80 0x400>, <0x181 0x186 0x20 0x200>,
 			     <0x187 0x18c 0 0>, <0x18d 0x190 0x20 0x400>;
@@ -516,11 +530,6 @@
 	/* zte,qmg-vr-gap：QMG VR gap（0x24068）；原厂 np.ko 不写这个字（QMG 寄存器表里没有字号 0x901a，全模块没有这个立即数），取原厂现场读数 0x00c81428，推断是复位值，驱动准备时会把写入前读到的值打出来核对。 */
 	zte,qmg-vr-gap = <0x00c81428>;
 	status = "okay";
-
-	fixed-link {
-		speed = <1000>;
-		full-duplex;
-	};
 
 	/* 9132 CPU 口上的 conduit（DSA 的 CPU 侧 netdev lan-cpu0），MAC 随 NPPT */
 	lan_cpu: ethernet-lan-cpu {

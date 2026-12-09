@@ -1,0 +1,565 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] net: zx279133: 下行 OMCI：收包描述符字 1 bit 15 的帧交给登记的接收方，NPPT+0x10 照原厂开 omci_en
+
+下行 OMCI 没有单独的收包环，走以太网用的那 16 条 CPU 收包队列，收包描述符字 1 bit 15 标出；原厂调用链与字段取法（本机 plat_132.ko 反汇编亲验）只写在 zx279133-idm.c 的 zx279133_idm_rx_omci() 注释里，zte-f7615mv3 的 docs/15-PON-XGPON.md 附录 B.3 另有逐址记录与 kmod-trace 复现（tools/kmod-trace/idm_trace.py）。本驱动（390 的 zx279133_idm_rx_process_queue）原先把 bit 15 的帧计进 rx_descriptor_flag_drops 丢掉，丢的正是原厂的 OMCI 帧。
+
+本补丁：
+- 收包：bit 15 的判断放在 bit 14（巨帧池）之前，与原厂先判 bit 15、OMCI 分支不看 bit 14 一致；bit 15 走 zx279133_idm_rx_omci()：长度取字 1 [13:0]（含 MIC），只收 14–1980 字节（扩展报文最短 10 + 0 + 4，G.988 上限连 MIC 1980），其余计 rx_omci_length_errors、限速告警后丢；把缓冲开头起 0x80 + 长度交回 CPU，按帧起点拷出（napi_alloc_skb，失败计 rx_omci_alloc_failures），原缓冲照旧经 reuse_buffer 原地回收；端口取字 2 [31:16]。拷出的帧在 RCU 下交给登记的接收方（zx279133_omci_rx_deliver()），没有接收方时计 rx_omci_unclaimed、限速告警后丢。NAPI（软中断）里调用；两组 NAPI 各管一半队列，接收方可能在两个 CPU 上同时被调，跨队列不保序（写在 nppt.h 的回调说明里）。
+- 帧起点：原厂把字 0（缓冲开头）当帧起点，本驱动的以太网帧实测在缓冲 + 0x80（zx279133.h 的 ZX279133_IDM_RX_FRAME_OFFSET），两边说法不一致，可能来自 IDM 配置差异（原厂 emu 在 IDM+0x14..+0x34 写 0x00800080、本驱动写 0x00010001），没追。缺省按以太网的取法读 +0x80；调试开关 omci_rx_frame_offset（模块参数，运行中写 /sys/module/zx279133/parameters/omci_rx_frame_offset 即换，开机可给内核命令行 zx279133.omci_rx_frame_offset=0）只收 0 与 0x80，换时打一行日志，显式选择、不自动回落，同一次接光纤里就能两种都试。每次绑定后的第一帧 bit 15 的帧（不论长度是否合格、有没有接收方）打一次队列号、字 1、字 2，以及缓冲开头与 +0x80 处各一段字节，并报出当前读哪一处。
+- 接收方的登记：include/linux/zx279133-nppt.h 导出 zx279133_nppt_omci_rx_register(NPPT 的设备树节点, 回调, priv) 与 zx279133_nppt_omci_rx_unregister(节点, priv)，对应原厂 register_omci_oam_handle（MIC 由接收方在软件里核，NPPT 只交帧）。登记按节点认、放在模块级（RCU 指针、互斥锁），不挂在 NPPT 实例上：光口一侧与 NPPT 之间只有无状态的设备链接（492），谁先 probe 不定，NPPT 也可能单独解绑重绑，挂在实例上的登记会在光口先 probe 时登记不上、在 NPPT 重绑后丢掉。同时只有一个接收方，再登记 -EBUSY；注销在 synchronize_net() 之后返回。NPPT 驱动对调用方不可达时是返回 -ENODEV 的空实现。
+- 光口一侧（zx279133-xgpon.c）：xgpon_onu 建好之后登记回调，回调把 skb 与端口交给 xgpon_onu_omci_rx()（490：MIC、换钥、与 OMCC 的端口比对都在那里，端口不符只计数告警、不丢）；注销挂在 devm 上、排在 xgpon_onu 的拆除之前，合 490“拆除之前停止调用收包入口”的约定。登记失败（NPPT 驱动不可达、已有接收方、内存）只告警，不拦 probe：PLOAM 与上行照常，omci%d 收不到帧。
+- NPPT+0x10 [19:14]：ZX279133_GLB_OAM_VALUE 0xf0000 改 0xf8000。原厂 np.ko 的 np_nppu_init 在 ZX279133 上依次置 mpcp_en、epon_oam_en、gpon_oam_en、omci_plus_en、omci_en（bit 19..15）、清 oam_channel_mode（bit 14），终值 0b111110（emu：各设置函数各写一位，预填 0xffffffff 看掩码）；本驱动的 zx279133_nppu_late_prepare() 原先写 0xf0000，把 bit 15 omci_en 清成 0，而会置 [19:15] 的 zx279133_wan_port_bringup() 只在 eth0 链路起来时跑，F7615MV3 的 eth0 打不开（494），所以 omci_en 一直是 0。改后与原厂终值、与 wan_port_bringup 的写法一致。bit 15 控制 NPPT 把 OMCI 交给 CPU 是按函数名的推断。生效范围：树内用 zte,zx279133-nppt 的只有 zx279133.dtsi，即只有 F7615MV3；F7610M 是 ZX279131，走独立的 zx279131-* 驱动，zx279131 子目标不开 CONFIG_ZTE_ZX279133_ETH，这一改对它没有影响，F7610M 上没做回归。F7615MV3 上的 LAN 回归已在 pon-h9 做过（不接光纤，NPPT+0x10 从 0x000f0146 变 0x000f8146，LAN 收发与组主分支持平，LAN 流量下 omci_rx 的 frames 保持 0：zte-f7615mv3 的 captures/20261209-pon-h9-lan/）。
+- 计数：ethtool 的 rx_descriptor_flag_drops 改名 rx_omci_frames——原名指“带 bit 15 的描述符被丢”，bit 15 现在就是 OMCI 的标记、帧不再一律丢——另加 rx_omci_length_errors、rx_omci_unclaimed、rx_omci_alloc_failures。旧名的引用：仓库里只有组补丁 0107 里 390 的定义（本补丁改掉）；跟踪的脚本与文档没有引用；有线一线本机（不入库）的计划与源码副本里有，由有线一线改。设备上没有 ethtool，同样的计数经 NPPT 设备上的只读属性 omci_rx 读（/sys/class/net/eth0/device/omci_rx，eth0 的父设备就是 NPPT）：frames、length_errors、unclaimed、alloc_failures、接收方登记了没有（receiver=registered|none），以及最近一帧的队列号、字 1、字 2（三个字各自原子写，彼此不保证来自同一帧）。属性取驱动实例用新加的 zx279133_eth_from_dev()（zx279133.h）；offload.c 的 wan_ports 属性有一份同样的取法（zx279133_wan_ports_eth()），本补丁没动 offload.c：它是有线一线的区域（476、478、479，组主分支 0197、0198），留给有线一线下次动 offload.c 时换成共用的。交给接收方之后的计数在 pon%d/xpon/omci_state（rx_frames、rx_port_mismatch、rx_key_cur、rx_key_next、rx_mic_error）与 omci%d 的 /sys/class/net/omci%d/statistics/。
+
+依赖：收包环与发送环一样随 NPPT 的数据通路准备，只有交换驱动的 LAN 口打开时才在跑（F7615MV3 的 eth0 打不开，别的板子上打开 eth0 与 XG-PON 互斥），所以下行 OMCI 与上行一样依赖 LAN 数据面在跑；光口一侧自己成为数据通路的用户留到 GEM 数据面那一步。
+
+以后 PON 侧接流卸载要注意（组主分支 0198 说明里的已知边界）：NP 卸载着的流上 TTL 为 1 的包会上送 CPU，但 NP 上送前已改写了源地址，内核在 prerouting 之前就丢掉、不回 ICMP Time Exceeded（只走软件 flowtable 时会回），登记在 zte-f7615mv3 的 docs/TASKS.md「NP 流卸载的覆盖面」；PON 一侧的流（GEM 口）接卸载时同样要处理。
+
+读 NPPT+0x10 的现值：现有的调试控制台 /sys/kernel/debug/zx279133-9132 能读 NPPT 窗口（CONFIG_DEBUG_FS=y；没挂 debugfs 时先 mount -t debugfs none /sys/kernel/debug）：echo "reg 0x10" > /sys/kernel/debug/zx279133-9132，结果打在内核日志（dmesg 里的 "soc reg 0x19000010 (nppt +0x000010) = …"）。偏移要带 0x（按 kstrtou32 基数 0 解析）。这条命令要 NPPT 时钟开着且硬件已准备（LAN 口打开过），否则返回 -ENODEV。
+
+上机待核（不接光纤）：pon-h9 已核过 NPPT+0x10 的值、LAN 回归、omci_rx 的 frames 保持 0、receiver=registered（captures/20261209-pon-h9-lan/），pon-h11 已核 alloc_failures=0（captures/20261209-pon-h11-lan/onboard.txt）；还没核：写 /sys/module/zx279133/parameters/omci_rx_frame_offset 为 0 与 0x80 各一次，内核日志各一行，写别的值 -EINVAL；LAN 回归照旧（bit 15 的判断挪到 bit 14 之前，bit 14 的帧仍计 rx_jumbo_drops）。
+上机待核（接光纤到 O5 之后，要用户确认那一次）：omci_rx 的 frames 增长，length_errors、unclaimed、alloc_failures 不涨，receiver=registered；frames 不涨时 `dmesg | grep 'unknown DMA'`，看那几行的 word1 有没有 bit 15（缓冲查不到的帧在判 bit 15 之前就丢了）；第一帧的打印核帧起点（缓冲开头还是 +0x80 处第 4 字节是 0x0a/0x0b），不对就写 omci_rx_frame_offset 换到另一处，以 omci_state 的 rx_key_cur 增长、rx_mic_error 不涨为准；字 2 [31:16] 是否等于 ONU-ID（omci_rx 的 last_word2、omci_state 的 rx_port_mismatch 保持 0）；omci0 上收到 OLT 的 MIB Reset；OMCI 帧落在哪条 CPU 收包队列（last_queue，静态取不到，本驱动两组 NAPI 覆盖 0..15，不影响接法）。
+
+只动 NPPT 的 zx279133-idm.c（OMCI 分支与调试开关）、zx279133-omci.c 与 zx279133-omci-wire.h（登记、交付、属性与常量）、zx279133.h（计数、0x10 的值、声明与取实例的 helper）、zx279133-netdev.c（ethtool 名字）、zx279133-main.c（probe 里加属性组），以及 include/linux/zx279133-nppt.h 与 drivers/net/pon/zx279133-xgpon.c；不碰 offload.c、np.c。
+
+类别：长远可用方案（下行 OMCI 的接法照原厂调用链；帧起点、端口与 OMCC 的对应、bit 15 的作用三处待上机核，帧起点留了显式的调试开关）。适用范围：SoC 专用（ZX279133 的 NPPT 与 XG-PON MAC）；NPPT+0x10 的改动对所有用 zte,zx279133-nppt 的板子生效，树内只有 F7615MV3。
+验证层级：内核编译（arm64，W=1，0 告警；交回 CPU 的 #else 分支照现有写法，这个配置下没编到）；调用链与字段取法对原厂反汇编核过（cpu_net_rx 直接调 cpu_omci_rx、bit 15 的判法与先后、参数与字 2 [31:16] 的取法亲验；NPPT+0x10 各位与收包回收转录自 docs/15 附录 B 与 kmod-trace 模拟）；490 一侧的端口记账有主机侧测试（omci-hosttest.sh），NPPT 一侧与登记接线只过了编译；上机：旧底 pon-h9 起各轮、新底 pon-m4（见定型口径）。
+定型口径：未经光纤验证——没接过光纤、没对 OLT 跑过，数据通路只验到无光 sanity 与主机测试；发射一律拒绝放行（489 的 tx_armed 门，ben_verified 恒假）。新底上机：2026-12-10 04:46–05:04 在组主分支 1d541fa2232 加本栈（试验 pon-m4）上跑了一轮，没接光纤（zte-f7615mv3 的 captures/20261210-pon-m4/）：boot-userland、业务 pon（XG-PON 无光 sanity）、业务 nat pass，业务 lan 与主线持平（udp_loss 在主线与试验件上同为测法判不了）；NPPT+0x10 开机 0x000f8146，479 的 wan_ports 把 lan1 设成上行口后 0x000f814d、撤销后回 0x000f8146，与 495 置的 [19:14] 互不覆盖；475 的 MF 镜像内存 0 第 3 字等于 SPA 字 19（0x00060000）。本补丁所在的组主分支 7590d9ffbc1 比那一轮多 0199（478 的 flow_stats，与 PON 无交集）与 0200（econet 的 board.d，与 zx279 无关），推送后在新主线上由 verifyflow 再补核一轮组合。本补丁：新底上 NPPT+0x10 的值与 wan_ports 读改写互不覆盖（上面那条）；下行 OMCI 帧一条也没收到过，帧起点、端口与 OMCC 的对应、bit 15 的作用都还待接光纤核；调试开关 omci_rx_frame_offset 的切换不在上机记录里。历史出处：旧底 pon-h9 上 NPPT+0x10 由 0x000f0146 变 0x000f8146、LAN 回归持平（captures/20261209-pon-h9-lan/），pon-h11 上 omci_rx 为 frames=0 length_errors=0 unclaimed=0 alloc_failures=0 receiver=registered（captures/20261209-pon-h11-lan/onboard.txt）。
+
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -11,6 +11,7 @@
+ #include <linux/ip.h>
+ #include <linux/ipv6.h>
+ #include <linux/interrupt.h>
++#include <linux/moduleparam.h>
+ #include <linux/prefetch.h>
+ #include <linux/slab.h>
+ #include <linux/tcp.h>
+@@ -24,6 +25,7 @@
+ #include <net/xdp_sock_drv.h>
+ 
+ #include "zx279133.h"
++#include "zx279133-omci-wire.h"
+ 
+ void zx279133_idm_set_masked(struct zx279133_eth *eth, u32 mask, bool masked)
+ {
+@@ -734,6 +736,102 @@ static void zx279133_idm_give_frame_back(struct zx279133_eth *eth,
+ #endif
+ }
+ 
++static_assert(ZX279133_OMCI_MAX_LEN <= ZX279133_IDM_RX_FRAME_LIMIT);
++
++/*
++ * 下行 OMCI 帧在缓冲里的起点，调试开关：缺省 0x80（本驱动以太网帧实测的位置，ZX279133_IDM_RX_FRAME_OFFSET），可选 0（原厂的取法，见 zx279133_idm_rx_omci()）。
++ * 运行中写 /sys/module/zx279133/parameters/omci_rx_frame_offset 即换，开机可在内核命令行给 zx279133.omci_rx_frame_offset=0；只收这两个值，换时打一行日志，不自动回落。
++ */
++static unsigned int zx279133_omci_rx_frame_offset = ZX279133_IDM_RX_FRAME_OFFSET;
++
++static int zx279133_omci_rx_frame_offset_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned int off;
++	int ret = kstrtouint(val, 0, &off);
++
++	if (ret)
++		return ret;
++	if (off && off != ZX279133_IDM_RX_FRAME_OFFSET)
++		return -EINVAL;
++	pr_info("zx279133: downstream OMCI frames are read at buffer + 0x%x (was 0x%x)\n", off,
++		READ_ONCE(zx279133_omci_rx_frame_offset));
++	WRITE_ONCE(zx279133_omci_rx_frame_offset, off);
++	return 0;
++}
++
++static const struct kernel_param_ops zx279133_omci_rx_frame_offset_ops = {
++	.set = zx279133_omci_rx_frame_offset_set,
++	.get = param_get_uint,
++};
++module_param_cb(omci_rx_frame_offset, &zx279133_omci_rx_frame_offset_ops,
++		&zx279133_omci_rx_frame_offset, 0644);
++MODULE_PARM_DESC(omci_rx_frame_offset, "debug: where downstream OMCI frames start in the receive buffer, 0x80 (default) or 0");
++
++/* 下行 OMCI：把缓冲开头起 0x80 + size 字节交回 CPU（帧起点在 0 与 0x80 之间可切换，两处都盖住；第一帧的打印也在这一段里） */
++static void zx279133_idm_rx_omci_sync(struct zx279133_eth *eth,
++				      const struct zx279133_rx_page_entry *buffer,
++				      unsigned int size)
++{
++	size += ZX279133_IDM_RX_FRAME_OFFSET;
++#if defined(CONFIG_HAS_DMA) && defined(CONFIG_DMA_NEED_SYNC)
++	__dma_sync_single_for_cpu(eth->dev,
++				  buffer->xsk ? xsk_buff_xdp_get_dma(buffer->xdp) :
++				  page_pool_get_dma_addr(buffer->page) + ZX279133_IDM_RX_PAYLOAD_OFFSET,
++				  size, DMA_BIDIRECTIONAL);
++#else
++	if (buffer->xsk)
++		xsk_buff_dma_sync_for_cpu(buffer->xdp);
++	else
++		page_pool_dma_sync_for_cpu(zx279133_rx_page_pool(buffer->page), buffer->page, 0, size);
++#endif
++}
++
++/*
++ * 收包描述符字 1 bit 15 的帧：下行 OMCI。下行 OMCI 没有单独的收包环，原厂调用链（本机 plat_132.ko，反汇编亲验）：
++ * IDM 收包中断 → NAPI → cpu_net_rx 逐条取以太网用的那 16 条 CPU 收包队列的描述符，0xb1a8 判字 1 bit 15（取 +5 字节的符号位），置位就在 0xb1c0 直接调
++ * cpu_omci_rx(描述符, 描述符 + 8, phys_to_virt(字 0), 字 1 [13:0])（R_AARCH64_CALL26，不经函数指针；OMCI 分支不看 bit 14 与硬件错误位）；
++ * cpu_omci_rx 在 XG 模式下核 MIC，再从 0xaf6c 取第二个参数 +2 处的半字（字 2 [31:16]，PON 侧端口）记作 local_omci_port_id（发 OMCI 时原样填进 GEM 字），把帧交给运行期登记的 omci_oam_rx；
++ * 回到 cpu_net_rx 后缓冲原地回收（idm_rx_refill_reuse）。长度含 4 字节 MIC。zte-f7615mv3 的 docs/15-PON-XGPON.md 附录 B.3 另有逐址记录与 kmod-trace 复现。
++ * 帧起点：原厂把字 0 当帧起点，本驱动以太网帧实测在缓冲 + 0x80，两边说法不一致；缺省按以太网的取法，调试开关 omci_rx_frame_offset 可选 0，
++ * 绑定后的第一帧把缓冲开头与 +0x80 两处都打出来，上机核。缓冲由调用方原地回收。
++ */
++static void zx279133_idm_rx_omci(struct zx279133_eth *eth, struct napi_struct *napi,
++				 struct zx279133_rx_stats *stats, unsigned int queue,
++				 const struct zx279133_idm_desc *desc,
++				 const struct zx279133_rx_page_entry *buffer, u32 word1)
++{
++	unsigned int len = word1 & GENMASK(13, 0), off = READ_ONCE(zx279133_omci_rx_frame_offset);
++	u32 word2 = le32_to_cpu(READ_ONCE(desc->metadata[0]));
++	bool fits = len >= ZX279133_OMCI_RX_MIN_LEN && len <= ZX279133_OMCI_MAX_LEN;
++	const u8 *start;
++
++	u64_stats_inc(&stats->rx_omci_frames);
++	WRITE_ONCE(eth->omci_rx_last[0], queue);
++	WRITE_ONCE(eth->omci_rx_last[1], word1);
++	WRITE_ONCE(eth->omci_rx_last[2], word2);
++	if (buffer->xsk) {
++		xsk_buff_set_size(buffer->xdp, ZX279133_IDM_RX_FRAME_OFFSET + (fits ? len : 0));
++		start = buffer->xdp->data;
++	} else {
++		start = page_address(buffer->page) + ZX279133_IDM_RX_PAYLOAD_OFFSET;
++	}
++	/* 长度不合格的只交回打印要读的 64 字节 */
++	zx279133_idm_rx_omci_sync(eth, buffer, fits ? len : 64);
++	if (unlikely(!atomic_read(&eth->omci_rx_dumped) && !atomic_xchg(&eth->omci_rx_dumped, 1))) {
++		dev_info(eth->dev, "first OMCI-flagged frame: queue %u word1 %08x word2 %08x (length %u, port %u); the buffer from its start, then from +0x%x (frames are read at +0x%x now)\n",
++			 queue, word1, word2, len, word2 >> 16, ZX279133_IDM_RX_FRAME_OFFSET, off);
++		zx279133_idm_dump_frame("omci buffer", start, 64);
++		zx279133_idm_dump_frame("omci +0x80", start + ZX279133_IDM_RX_FRAME_OFFSET, min(len, 64U));
++	}
++	if (!fits) {
++		u64_stats_inc(&stats->rx_omci_length_errors);
++		dev_warn_ratelimited(eth->dev, "OMCI-flagged frame of %u bytes (queue %u) outside %u..%u bytes, dropped\n",
++				     len, queue, ZX279133_OMCI_RX_MIN_LEN, ZX279133_OMCI_MAX_LEN);
++		return;
++	}
++	zx279133_omci_rx_deliver(eth, napi, stats, start + off, len, word2 >> 16);
++}
++
+ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
+ 					 struct napi_struct *napi,
+ 					 unsigned int queue, u16 count,
+@@ -807,17 +905,17 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
+ 				u64_stats_inc(&stats->foreign_pages);
+ 		}
+ 
++		/* 原厂先判 bit 15（cpu_net_rx@0xb1a8），OMCI 分支不看 bit 14 */
++		if (word1 & BIT(15)) {
++			zx279133_idm_rx_omci(eth, napi, stats, queue, desc, &buffer, word1);
++			goto reuse_buffer;
++		}
+ 		if (word1 & BIT(14)) {
+ 			u64_stats_inc(&stats->rx_jumbo_drops);
+ 			zx279133_stats_rx_dropped(eth, ndev);
+ 			zx279133_stats_rx_error(eth, ndev);
+ 			goto reuse_buffer;
+ 		}
+-		if (word1 & BIT(15)) {
+-			u64_stats_inc(&stats->rx_descriptor_flag_drops);
+-			zx279133_stats_rx_dropped(eth, ndev);
+-			goto reuse_buffer;
+-		}
+ 		if (len < ETH_HLEN || len > ZX279133_IDM_RX_FRAME_LIMIT) {
+ 			zx279133_stats_rx_error(eth, ndev);
+ 			zx279133_stats_rx_length_error(eth, ndev);
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -1497,6 +1497,9 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 	ret = zx279133_9132_debugfs_init(eth);
++	if (ret)
++		return ret;
++	ret = zx279133_omci_rx_init(eth);
+ 	if (ret)
+ 		return ret;
+ 	ret = zx279133_ptp_init(eth);
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -1553,7 +1553,10 @@ enum zx279133_ethtool_stat {
+ 	ZX279133_STAT_RX_INVALID_DMA,
+ 	ZX279133_STAT_RX_PAGE_LOOKUP_MISSES,
+ 	ZX279133_STAT_RX_JUMBO_DROPS,
+-	ZX279133_STAT_RX_DESCRIPTOR_FLAG_DROPS,
++	ZX279133_STAT_RX_OMCI_FRAMES,
++	ZX279133_STAT_RX_OMCI_LENGTH_ERRORS,
++	ZX279133_STAT_RX_OMCI_UNCLAIMED,
++	ZX279133_STAT_RX_OMCI_ALLOC_FAILURES,
+ 	ZX279133_STAT_RX_PAGE_ALLOC_FAILURES,
+ 	ZX279133_STAT_RX_COPY_FALLBACKS,
+ 	ZX279133_STAT_RX_SKB_ALLOC_FAILURES,
+@@ -1624,7 +1627,10 @@ static const char zx279133_gstrings_stats[ZX279133_STAT_COUNT][ETH_GSTRING_LEN]
+ 	"rx_invalid_dma",
+ 	"rx_page_lookup_misses",
+ 	"rx_jumbo_drops",
+-	"rx_descriptor_flag_drops",
++	"rx_omci_frames",
++	"rx_omci_length_errors",
++	"rx_omci_unclaimed",
++	"rx_omci_alloc_failures",
+ 	"rx_page_alloc_failures",
+ 	"rx_copy_fallbacks",
+ 	"rx_skb_alloc_failures",
+@@ -1808,8 +1814,14 @@ static void zx279133_get_ethtool_stats(struct net_device *ndev,
+ 				u64_stats_read(&stats->rx_page_lookup_misses);
+ 			rx_data[ZX279133_STAT_RX_JUMBO_DROPS] =
+ 				u64_stats_read(&stats->rx_jumbo_drops);
+-			rx_data[ZX279133_STAT_RX_DESCRIPTOR_FLAG_DROPS] =
+-				u64_stats_read(&stats->rx_descriptor_flag_drops);
++			rx_data[ZX279133_STAT_RX_OMCI_FRAMES] =
++				u64_stats_read(&stats->rx_omci_frames);
++			rx_data[ZX279133_STAT_RX_OMCI_LENGTH_ERRORS] =
++				u64_stats_read(&stats->rx_omci_length_errors);
++			rx_data[ZX279133_STAT_RX_OMCI_UNCLAIMED] =
++				u64_stats_read(&stats->rx_omci_unclaimed);
++			rx_data[ZX279133_STAT_RX_OMCI_ALLOC_FAILURES] =
++				u64_stats_read(&stats->rx_omci_alloc_failures);
+ 			rx_data[ZX279133_STAT_RX_PAGE_ALLOC_FAILURES] =
+ 				u64_stats_read(&stats->rx_page_alloc_failures);
+ 			rx_data[ZX279133_STAT_RX_COPY_FALLBACKS] =
+--- a/drivers/net/ethernet/zte/zx279133-omci-wire.h
++++ b/drivers/net/ethernet/zte/zx279133-omci-wire.h
+@@ -17,6 +17,9 @@
+ #define ZX279133_OMCI_TX_MIN_LEN	15	/* idm_omci_tx 把更短的补到 15：扩展报文内容为空时（头 10、MIC 4，共 14 字节）MIC 之后多出一个字节，本驱动补 0 */
+ #define ZX279133_OMCI_MAX_LEN		1980	/* G.988 扩展报文连 MIC 的上限 */
+ #define ZX279133_OMCI_BUFFER_SIZE	2048
++/* 下行（zx279133-idm.c 的 zx279133_idm_rx_omci()）：长度含 MIC，短于扩展报文的最小长度（头 10、内容 0、MIC 4）或长于 G.988 上限的丢掉 */
++#define ZX279133_OMCI_RX_MIN_LEN	14
++
+ static inline unsigned int zx279133_omci_length_word(unsigned int length)
+ {
+ 	return (length << 1) | 0x0f000000;
+--- a/drivers/net/ethernet/zte/zx279133-omci.c
++++ b/drivers/net/ethernet/zte/zx279133-omci.c
+@@ -7,6 +7,10 @@
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
++#include <linux/rcupdate.h>
++#include <linux/skbuff.h>
++#include <linux/slab.h>
++#include <linux/sysfs.h>
+ #include <linux/zx279133-nppt.h>
+ #include "zx279133.h"
+ #include "zx279133-omci-wire.h"
+@@ -138,3 +142,150 @@ int zx279133_nppt_omci_send(struct device_node *nppt, u16 gem, const u8 *frame,
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(zx279133_nppt_omci_send);
++
++/* ---- 下行 OMCI ---- */
++
++/*
++ * 下行 OMCI 的接收方。每颗 ZX279133 一个 NPPT，登记按它的设备树节点认、放在模块级：光口一侧（drivers/net/pon/zx279133-xgpon.c）与 NPPT 之间只有无状态的设备链接，
++ * 两边谁先 probe 不定，NPPT 也可能单独解绑重绑，挂在 NPPT 实例上的登记会丢。收包路径在 RCU 下取，注销后 synchronize_net。
++ */
++struct zx279133_omci_rx_handler {
++	struct device_node *nppt;
++	zx279133_nppt_omci_rx_fn rx;
++	void *priv;
++};
++
++static struct zx279133_omci_rx_handler __rcu *zx279133_omci_rx_handler;
++static DEFINE_MUTEX(zx279133_omci_rx_lock);
++
++int zx279133_nppt_omci_rx_register(struct device_node *nppt, zx279133_nppt_omci_rx_fn rx, void *priv)
++{
++	struct zx279133_omci_rx_handler *h;
++	int ret = 0;
++
++	if (!nppt || !rx)
++		return -EINVAL;
++	h = kzalloc(sizeof(*h), GFP_KERNEL);
++	if (!h)
++		return -ENOMEM;
++	h->nppt = of_node_get(nppt);
++	h->rx = rx;
++	h->priv = priv;
++	mutex_lock(&zx279133_omci_rx_lock);
++	if (rcu_access_pointer(zx279133_omci_rx_handler))
++		ret = -EBUSY;
++	else
++		rcu_assign_pointer(zx279133_omci_rx_handler, h);
++	mutex_unlock(&zx279133_omci_rx_lock);
++	if (ret) {
++		of_node_put(h->nppt);
++		kfree(h);
++	}
++	return ret;
++}
++EXPORT_SYMBOL_GPL(zx279133_nppt_omci_rx_register);
++
++void zx279133_nppt_omci_rx_unregister(struct device_node *nppt, void *priv)
++{
++	struct zx279133_omci_rx_handler *h;
++
++	mutex_lock(&zx279133_omci_rx_lock);
++	h = rcu_dereference_protected(zx279133_omci_rx_handler,
++				      lockdep_is_held(&zx279133_omci_rx_lock));
++	if (h && h->nppt == nppt && h->priv == priv)
++		RCU_INIT_POINTER(zx279133_omci_rx_handler, NULL);
++	else
++		h = NULL;
++	mutex_unlock(&zx279133_omci_rx_lock);
++	if (!h)
++		return;
++	synchronize_net();
++	of_node_put(h->nppt);
++	kfree(h);
++}
++EXPORT_SYMBOL_GPL(zx279133_nppt_omci_rx_unregister);
++
++/*
++ * 收包路径（NAPI）里一帧长度合格的下行 OMCI（zx279133_idm_rx_omci() 认出）：拷进新的 skb 交给登记的接收方（MIC 由接收方核）；没有接收方、分配失败时丢掉并计数。
++ * 原缓冲由调用方原地回收（原厂 idm_rx_refill_reuse 同样回收）。
++ */
++void zx279133_omci_rx_deliver(struct zx279133_eth *eth, struct napi_struct *napi,
++			      struct zx279133_rx_stats *stats, const u8 *data,
++			      unsigned int len, u16 port)
++{
++	struct zx279133_omci_rx_handler *h;
++	struct sk_buff *skb;
++
++	rcu_read_lock();
++	h = rcu_dereference(zx279133_omci_rx_handler);
++	if (!h || h->nppt != eth->dev->of_node) {
++		u64_stats_inc(&stats->rx_omci_unclaimed);
++		dev_warn_ratelimited(eth->dev, "downstream OMCI (%u bytes, port %u) dropped: no OMCI receiver registered\n",
++				     len, port);
++		goto out;
++	}
++	skb = napi_alloc_skb(napi, len);
++	if (!skb) {
++		u64_stats_inc(&stats->rx_omci_alloc_failures);
++		goto out;
++	}
++	skb_put_data(skb, data, len);
++	h->rx(h->priv, skb, port);
++out:
++	rcu_read_unlock();
++}
++
++/*
++ * NPPT 一侧的下行 OMCI 计数，不经 ethtool 读（设备上没有 ethtool）：进了 OMCI 分支的帧、其中长度不合格的、没有接收方的、拷出时分配失败的，接收方登记了没有，
++ * 以及最近一帧的队列号与收包描述符字 1、字 2。交给接收方之后的计数在 pon%d/xpon/omci_state。
++ */
++static ssize_t omci_rx_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct zx279133_eth *eth = zx279133_eth_from_dev(dev);
++	u64 frames = 0, length_errors = 0, unclaimed = 0, alloc_failures = 0;
++	struct zx279133_omci_rx_handler *h;
++	bool registered;
++	unsigned int group, start;
++
++	if (!eth)
++		return -ENODEV;
++	for (group = 0; group < ARRAY_SIZE(eth->rx_stats); group++) {
++		struct zx279133_rx_stats *stats = &eth->rx_stats[group];
++		u64 f, l, u, a;
++
++		do {
++			start = u64_stats_fetch_begin(&stats->syncp);
++			f = u64_stats_read(&stats->rx_omci_frames);
++			l = u64_stats_read(&stats->rx_omci_length_errors);
++			u = u64_stats_read(&stats->rx_omci_unclaimed);
++			a = u64_stats_read(&stats->rx_omci_alloc_failures);
++		} while (u64_stats_fetch_retry(&stats->syncp, start));
++		frames += f;
++		length_errors += l;
++		unclaimed += u;
++		alloc_failures += a;
++	}
++	rcu_read_lock();
++	h = rcu_dereference(zx279133_omci_rx_handler);
++	registered = h && h->nppt == dev->of_node;
++	rcu_read_unlock();
++	return sysfs_emit(buf, "frames=%llu length_errors=%llu unclaimed=%llu alloc_failures=%llu receiver=%s last_queue=%u last_word1=%08x last_word2=%08x\n",
++			  frames, length_errors, unclaimed, alloc_failures, registered ? "registered" : "none",
++			  READ_ONCE(eth->omci_rx_last[0]), READ_ONCE(eth->omci_rx_last[1]),
++			  READ_ONCE(eth->omci_rx_last[2]));
++}
++static DEVICE_ATTR_RO(omci_rx);
++
++static struct attribute *zx279133_omci_rx_attrs[] = {
++	&dev_attr_omci_rx.attr,
++	NULL,
++};
++
++static const struct attribute_group zx279133_omci_rx_group = {
++	.attrs = zx279133_omci_rx_attrs,
++};
++
++int zx279133_omci_rx_init(struct zx279133_eth *eth)
++{
++	return devm_device_add_group(eth->dev, &zx279133_omci_rx_group);
++}
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -726,7 +726,11 @@ enum {
+ #define ZX279133_WANID_PPPOE_POP	2
+ #define ZX279133_GLB_OAM_EN		0x10
+ #define ZX279133_GLB_OAM_MASK		GENMASK(19, 14)
+-#define ZX279133_GLB_OAM_VALUE		0xf0000
++/*
++ * [19:14] 照原厂终值 0b111110：np.ko 的 np_nppu_init 依次置 mpcp_en、epon_oam_en、gpon_oam_en、omci_plus_en、omci_en（bit 19..15），oam_channel_mode（bit 14）清 0，
++ * 与 zx279133_wan_port_bringup() 的写法一致。bit 15 omci_en 让 NPPT 把下行 OMCI 交给 CPU 是按函数名的推断，待上机核（不接光纤时 LAN 流量下 rx_omci_frames 应保持 0）。
++ */
++#define ZX279133_GLB_OAM_VALUE		0xf8000
+ 
+ #define ZX279133_SE_PARSER_RAM_DONE	0x40008
+ #define ZX279133_SE_PARSER_DEBUG_CFG	0x400c0
+@@ -1260,7 +1264,10 @@ struct zx279133_rx_stats {
+ 	u64_stats_t rx_invalid_dma;
+ 	u64_stats_t rx_page_lookup_misses;
+ 	u64_stats_t rx_jumbo_drops;
+-	u64_stats_t rx_descriptor_flag_drops;
++	u64_stats_t rx_omci_frames;		/* 收包描述符字 1 bit 15：下行 OMCI */
++	u64_stats_t rx_omci_length_errors;	/* 其中长度不在 14..1980 的 */
++	u64_stats_t rx_omci_unclaimed;		/* 其中没有接收方登记、丢掉的 */
++	u64_stats_t rx_omci_alloc_failures;	/* 其中拷出时 skb 分配失败、丢掉的 */
+ 	u64_stats_t rx_page_alloc_failures;
+ 	u64_stats_t rx_copy_fallbacks;
+ 	u64_stats_t rx_skb_alloc_failures;
+@@ -1479,6 +1486,9 @@ struct zx279133_eth {
+ 	u16 omci_done;
+ 	u16 omci_producer;
+ 	bool omci_pending;
++	/* 下行 OMCI：第一帧打过没有（打一次描述符与缓冲开头，上机核帧起点用）；最近一帧的队列号、字 1、字 2（omci_rx 属性读，三个字各自原子、彼此不保证同一帧） */
++	atomic_t omci_rx_dumped;
++	u32 omci_rx_last[3];
+ 	u32 idm_tx_base_saved;
+ 	u64 tx_doorbell_writes;
+ 	u64 tx_doorbell_descs;
+@@ -1802,6 +1812,18 @@ void zx279133_omci_reclaim(struct zx279133_eth *eth);
+ int zx279133_omci_prepare(struct zx279133_eth *eth);
+ int zx279133_omci_send(struct zx279133_eth *eth, u16 gem,
+ 			const u8 *frame, size_t length);
++void zx279133_omci_rx_deliver(struct zx279133_eth *eth, struct napi_struct *napi,
++			      struct zx279133_rx_stats *stats, const u8 *data,
++			      unsigned int len, u16 port);
++int zx279133_omci_rx_init(struct zx279133_eth *eth);
++
++/* NPPT 设备上属性的 show/store 取驱动实例：drvdata 是 lan_service，在 probe 里晚于属性组设好，没设好时返回 NULL */
++static inline struct zx279133_eth *zx279133_eth_from_dev(struct device *dev)
++{
++	struct zx279133_lan_service *service = dev_get_drvdata(dev);
++
++	return service ? container_of(service, struct zx279133_eth, lan_service) : NULL;
++}
+ 
+ int zx279133_ptp_init(struct zx279133_eth *eth);
+ void zx279133_ptp_start(struct zx279133_eth *eth);
+--- a/drivers/net/pon/zx279133-xgpon.c
++++ b/drivers/net/pon/zx279133-xgpon.c
+@@ -19,7 +19,9 @@
+  * 用户态接口：pon%d、omci%d 与 pon%d/xpon 下的属性组由 xgpon_onu 提供（ABI 照 airoha-pond，见 include/linux/xgpon_onu.h），本驱动给它临界区（本驱动的锁）与 OMCI 的发送：
+  * 上行 OMCI 由 xgpon_onu 在软件里按 OMCI_IK 追加 MIC（原厂 fi_Configure_Ponmac_Omci_Mic_Add 同样在软件里算），经 NPPT 的 IDM 队列 0 交给硬件（zte,nppt，zx279133_nppt_omci_send）。
+  * OMCI 通道只在 O5 且已放行发射时可用（xgpon_omci_ready）：OMCI 不另开发射的路，收回放行的同时断开。
+- * 下行 OMCI 这里还没接（补丁 495 在 NPPT 的收包路径里接），接上之后把帧交给 xgpon_onu_omci_rx()。
++ * 下行 OMCI：NPPT 在收包路径（NAPI）里认出 OMCI 帧并拷出（原厂的调用链与描述符字段见 drivers/net/ethernet/zte/zx279133-idm.c 的 zx279133_idm_rx_omci()），
++ * 经本驱动向它登记的回调（zx279133_nppt_omci_rx_register）交给 xgpon_onu_omci_rx()，端口照传：与 OMCC 不同只计数告警（端口就是 OMCC 是推断）。
++ * 登记在 xgpon_onu 建好之后，注销在它拆除之前（devm 倒序），合 xgpon_onu 的约定。
+  *
+  * 启动：probe 只取资源、不碰 PON 一侧的硬件（唯一的例外在 probe 之前：驱动核心按 pinctrl 的 default 状态把 BEN 脚 p2-2 的焊盘由引导留下的 0x20 写成原厂的 0x10，复用保持 GPIO，见 docs/15 §5.7）；
+  * 由用户态写 sysfs start 分段拉起（serdes：PON SerDes 以 XG-PON 上电；route：路由给 PON MAC；
+@@ -1230,6 +1232,14 @@ static int zx_onu_omci_tx(void *priv, u16 omcc, const u8 *frame, unsigned int le
+ 	return zx279133_nppt_omci_send(z->nppt, omcc, frame, len);
+ }
+ 
++/* NPPT 收到的下行 OMCI（NAPI 里调用）：交给 xgpon_onu，MIC、换钥与端口比对都在那里 */
++static void zx_onu_omci_rx(void *priv, struct sk_buff *skb, u16 port)
++{
++	struct zx_xgpon *z = priv;
++
++	xgpon_onu_omci_rx(&z->onu, skb, port);
++}
++
+ static const struct xgpon_onu_ops zx_onu_ops = {
+ 	.begin = zx_onu_begin,
+ 	.end = zx_onu_end,
+@@ -1313,6 +1323,13 @@ static int zx_xgpon_link_nppt(struct zx_xgpon *z)
+ 	return devm_add_action_or_reset(z->dev, zx_xgpon_del_link, link);
+ }
+ 
++static void zx_xgpon_omci_rx_unregister(void *data)
++{
++	struct zx_xgpon *z = data;
++
++	zx279133_nppt_omci_rx_unregister(z->nppt, z);
++}
++
+ static void zx_xgpon_debugfs_remove(void *data)
+ {
+ 	debugfs_remove_recursive(data);
+@@ -1442,6 +1459,18 @@ static int zx_xgpon_probe(struct platform_device *pdev)
+ 	ret = xgpon_onu_register(&z->onu, dev, &z->ploam, &zx_onu_ops, z, NULL);
+ 	if (ret)
+ 		return ret;
++	/* 下行 OMCI 的接收方：登记失败不拦 probe（PLOAM 与上行照常），omci%d 收不到帧 */
++	if (z->nppt) {
++		ret = zx279133_nppt_omci_rx_register(z->nppt, zx_onu_omci_rx, z);
++		if (ret) {
++			dev_warn(dev, "downstream OMCI receiver not registered with the NPPT (%d): %s receives nothing\n",
++				 ret, netdev_name(z->onu.omci));
++		} else {
++			ret = devm_add_action_or_reset(dev, zx_xgpon_omci_rx_unregister, z);
++			if (ret)
++				return ret;
++		}
++	}
+ 
+ 	dev_info(dev, "XG-PON MAC bound (probe attempt %u), hardware untouched until started (sysfs start)%s\n",
+ 		 zx_xgpon_probe_attempts, z->ben ? "" : "; BEN polarity unknown, arming refused");
+--- a/include/linux/zx279133-nppt.h
++++ b/include/linux/zx279133-nppt.h
+@@ -9,6 +9,14 @@
+ #include <linux/types.h>
+ 
+ struct device_node;
++struct sk_buff;
++
++/*
++ * 下行 OMCI 的接收方：NPPT 在收包路径（NAPI，软中断）里把认出的 OMCI 帧拷进新的 skb，连同 PON 侧端口（就是 OMCC 是推断）交给它，skb 归它所有
++ * （怎么认、端口取哪里见 drivers/net/ethernet/zte/zx279133-idm.c 的 zx279133_idm_rx_omci()）。帧是 XGEM 的 SDU 原长、带 MIC，14–1980 字节（更短、更长的 NPPT 自己丢掉并计数）。
++ * NPPT 的两组 NAPI 各管一半收包队列，回调可能在两个 CPU 上同时被调，不同队列来的帧之间不保序。
++ */
++typedef void (*zx279133_nppt_omci_rx_fn)(void *priv, struct sk_buff *skb, u16 port);
+ 
+ #if IS_REACHABLE(CONFIG_ZTE_ZX279133_ETH)
+ /*
+@@ -24,12 +32,27 @@ struct device_node;
+  *  - -ERANGE、-ENOMEM：DMA 缓冲分配失败或不在 32 位地址里。
+  */
+ int zx279133_nppt_omci_send(struct device_node *nppt, u16 gem, const u8 *frame, size_t len);
++/*
++ * 登记下行 OMCI 的接收方：按 NPPT 的设备树节点认，登记放在模块级，与 NPPT 实例的绑定、解绑无关（可以先于 NPPT probe 登记，NPPT 重新绑定之后照旧有效）。
++ * 同时只有一个接收方，已有时 -EBUSY；会睡眠。没有接收方时 NPPT 丢掉帧、计数并限速告警。
++ */
++int zx279133_nppt_omci_rx_register(struct device_node *nppt, zx279133_nppt_omci_rx_fn rx, void *priv);
++/* 注销（节点与 priv 都对上才注销）：等正在跑的回调返回（synchronize_net）之后才返回，会睡眠 */
++void zx279133_nppt_omci_rx_unregister(struct device_node *nppt, void *priv);
+ #else
+ static inline int zx279133_nppt_omci_send(struct device_node *nppt, u16 gem, const u8 *frame,
+ 					  size_t len)
+ {
+ 	return -ENODEV;
+ }
++static inline int zx279133_nppt_omci_rx_register(struct device_node *nppt,
++						 zx279133_nppt_omci_rx_fn rx, void *priv)
++{
++	return -ENODEV;
++}
++static inline void zx279133_nppt_omci_rx_unregister(struct device_node *nppt, void *priv)
++{
++}
+ #endif
+ 
+ #endif

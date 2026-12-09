@@ -1,0 +1,190 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] net: zx279133: 给 XG-PON MAC 驱动导出经 IDM 队列 0 发 OMCI 的入口，描述符按本机原厂核对
+
+zx279133_nppt_omci_send(NPPT 的设备树节点, gem, frame, len)：按节点找到 NPPT 的平台设备，持着它的设备锁（与解绑互斥；NPPT 正在 probe 时等它做完）核对绑着的是 NPPT 驱动（按驱动匹配表认出 zte,zx279133-nppt，driver_override 绑上的别的驱动不算），再调已有的 zx279133_omci_send()——经 IDM 队列 0 发一条带 MIC 的 OMCI，会睡眠，等 IDM 取走描述符最多 20 ms。zx279133_omci_send() 从只收 48 字节放开到 1–1980 字节（基线与 G.988 扩展报文），不足 15 字节的照原厂补 0 到 15、长度字按补后的长度（内容为空的扩展报文共 14 字节，airoha-pond 会发：Get all alarms next 的空回应、MIB upload next 越过末尾），DMA 缓冲一次分配 2048 字节；长度字公式不变（[14:1] 放得下 1980）。各返回值的语义写在 include/linux/zx279133-nppt.h（-ETIMEDOUT 之后描述符留在环里、之后的调用 -EBUSY；-ENETDOWN 是 NPPT 的发送环没在跑——现在只有交换驱动的 LAN 口打开时才在跑：PON SerDes 接光前端的板子 eth0 打不开，别的板子上打开 eth0 也与 XG-PON 互斥，光口一侧自己成为数据通路的用户留到 GEM 数据面那一步，所以上行 OMCI 实际依赖 LAN 数据面；-ETIMEDOUT 时这一条可能仍会发出，其余返回值都是确定没交给硬件；卡住的那一条也让有线一侧的发送排空 zx279133_idm_tx_drain 等满 100 ms）。NPPT 驱动对调用方不可达时是返回 -ENODEV 的空实现。
+
+描述符八个字都已对本机原厂 plat_132.ko 核过（XG-PON：g_pon_work_mode 落在 0x600 与 0x4e40 里的分支；zte-f7615mv3 的 docs/15-PON-XGPON.md 附录 B.1、B.2，tools/kmod-trace/idm_trace.py 复现）：
+- +0、+4、+8 由 idm_omci_tx@0x11340–0x1139c 写：+0 是 skb 数据的物理地址；+4 先整字清 0，[14:1] = 长度、[29:24] = 0xf，与 (len << 1) | 0x0f000000 一致（长度不足 15 时原厂在 0x1134c–0x1135c 把 skb->len 补到 15，本驱动照做、补 0）；+8 = 0x00400001，[21:16] 取的那个 skb 字节在 cpu_net_tx@0xc4a0 先清 0。
+- +24 由 cpu_net_tx@0xc434–0xc454 写：先清 0，低半字 local_omci_port_id、高半字 [8:0] = 7，即 0x00070000 | 端口。local_omci_port_id 是原厂 cpu_omci_rx@0xaf6c–0xaf7c 从最近一条下行 OMCI 的收包描述符字 2 [31:16] 记下的 PON 侧端口（原厂收包调用链写在补丁 495 的 zx279133_idm_rx_omci()）；这个端口就是 OMCC 是推断，本驱动填 PLOAM 给的 OMCC。原来取自 SK-D840N np_133.ko 的 0x1e070000 | 端口在 [28:25] 多四位，本补丁改成本机原厂的值（同一类照抄 SK-D840N 的字在 LAN 发包上出过事，板级 dts 的 zte,lan-tx-word6 与 docs/07 第十三轮）。
+- +12、+16、+20、+28 原厂从不写：队列 0 的描述符区在 idm_init@0x12618–0x1263c 清 0 之后别无写者，本驱动每次清 0 与之相同（预填 0xa5 复现，只有 +0、+4、+8、+24 被改写）；硬件完成时回写不回写这几个字静态判不了，原厂从不读回。
+- 门铃：idm_omci_tx@0x113f4–0x11404 写 idm_txq_reg[0] = 1 << 17，idm_init@0x12694–0x126a0 把 idm_txq_reg[0] 定为 NPPT + 0x280000 + 0x80，与本驱动队列 0 的门铃一致。
+- 发送环：原厂的 OMCI 发送环 omcioam_tq 就是 IDM 的发送队列 0（cpu_net_init@0xcc24–0xcc34 取 idm_get_cpu_tx_q(0)），基址寄存器 IDM+0x4，与本驱动同一条队列、同一个基址寄存器（先前“omci_oam_rx 结构 +1968”是标注工具把 .bss+0x2c8 起的一串全局量都标成了第一个符号名，+1968 就是 omcioam_tq）。
+- 扩展报文：原厂描述符与基线相同，整条内核路径没有 48 字节的限制（模拟发 1980 字节得长度字 0x0f000f78）；OLT 收不收是上机项。
+不接光纤的低层验证方案（本补丁不带钩子；上机那一轮用只在试验引用里的补丁加，加的钩子只在 MAC 已初始化、上行使能与长发光两位读回都为关、没放行时可用，不碰发射的三道开关）：start all 之后、tx_armed=0、0x17059800 读回 bit1 = 0（上行使能关）且 bit3 = 0（长发光关）时，经钩子用 zx279133_nppt_omci_send() 先后发 48 与 1980 字节的测试帧各一条（GEM 取 OMCC 以外的值，例如 0x3fe）；判据：每条都返回 0 且队列 0 的完成计数（NPPT + 0x280084 低 16 位）各加一，RED 与 QMG 的丢弃计数（经 debugfs zx279133-9132 读，寄存器照有线一线的 RED 丢帧排查）不涨，再发一条仍返回 0（没有卡住的描述符）；返回 -ETIMEDOUT 或之后 -EBUSY 说明描述符没被取走，再对照原厂 plat_132 的发送环设置找差异。上行关着时帧进了 MAC 之后是丢还是留，没有证据，所以测试帧不用 OMCC 端口。
+
+只动 zx279133-omci.c、zx279133-omci-wire.h 并加一个头文件：有线一线的 470–479（组主分支 0195–0198）都不碰这几个文件。
+
+类别：长远可用方案。适用范围：SoC 专用（ZX279133 的 NPPT）。边界：长度为 0 或超过 1980 的拒发（-EINVAL）；不足 15 字节的补 0 到 15，14 字节的扩展报文在 MIC 之后多出一个 0 字节，OLT 收不收待上机；返回 0 只表示 IDM 取走了描述符，不表示 OLT 收到。
+验证层级：内核编译（arm64，W=1，0 告警）；描述符与原厂反汇编逐字核对（+0、+4、+8 的写序与补到 15、cpu_omci_rx 取字 2 [31:16] 亲验，其余转录自 docs/15 附录 B 与模拟）；发送路径没在真机上走过（随本栈无光上机加载，见定型口径）。
+定型口径：未经光纤验证——没接过光纤、没对 OLT 跑过，数据通路只验到无光 sanity 与主机测试；发射一律拒绝放行（489 的 tx_armed 门，ben_verified 恒假）。新底上机：2026-12-10 04:46–05:04 在组主分支 1d541fa2232 加本栈（试验 pon-m4）上跑了一轮，没接光纤（zte-f7615mv3 的 captures/20261210-pon-m4/）：boot-userland、业务 pon（XG-PON 无光 sanity）、业务 nat pass，业务 lan 与主线持平（udp_loss 在主线与试验件上同为测法判不了）；NPPT+0x10 开机 0x000f8146，479 的 wan_ports 把 lan1 设成上行口后 0x000f814d、撤销后回 0x000f8146，与 495 置的 [19:14] 互不覆盖；475 的 MF 镜像内存 0 第 3 字等于 SPA 字 19（0x00060000）。本补丁所在的组主分支 7590d9ffbc1 比那一轮多 0199（478 的 flow_stats，与 PON 无交集）与 0200（econet 的 board.d，与 zx279 无关），推送后在新主线上由 verifyflow 再补核一轮组合。本补丁：内核编译与描述符对原厂反汇编的核对；没在真机上经 IDM 队列 0 发过 OMCI（上面的低层钩子方案没做）。
+
+--- a/drivers/net/ethernet/zte/zx279133-omci-wire.h
++++ b/drivers/net/ethernet/zte/zx279133-omci-wire.h
+@@ -1,10 +1,22 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ #ifndef ZX279133_OMCI_WIRE_H
+ #define ZX279133_OMCI_WIRE_H
+-/* np_133.ko idm_net_cpu_tx +0x12e00..0x132cc, XG-PON branch.
+- * Queue 0 is management, not an Ethernet TX queue. Caller supplies the MIC.
+- * These helpers are also compiled by the offline descriptor contract test.
++/*
++ * 经 IDM 队列 0 发 OMCI 的描述符，八个字都照本机原厂 plat_132.ko（XG-PON：g_pon_work_mode 落在 0x600 与 0x4e40 里）核过（zte-f7615mv3 的 docs/15-PON-XGPON.md 附录 B.1、B.2）：
++ *  - 地址（+0）：idm_omci_tx@0x11340–0x11348 写 skb 数据的物理地址；
++ *  - 长度字（+4）：idm_omci_tx@0x1136c–0x1138c 先整字清 0，把 skb->len 放进 [14:1]、[29:24] 写 0xf；长度不足 15 先把 skb->len 补到 15（0x1134c–0x1135c），本驱动照做、补 0。基线与扩展报文同一种写法，[14:1] 够放 1980；
++ *  - 控制字（+8）：idm_omci_tx 写 0x00400001，[21:16] 取 skb 的一个字节，cpu_net_tx@0xc4a0 在 OMCI 分支先把它清 0；
++ *  - +12、+16、+20、+28：原厂从不写，队列 0 的描述符区在 idm_init@0x12618–0x1263c 清 0 之后别无写者，本驱动每次清 0 与之相同；
++ *  - GEM 字（+24，metadata[4]）：cpu_net_tx@0xc434–0xc454 先清 0，低半字是 local_omci_port_id，高半字 [8:0] 写 7，即 0x00070000 | 端口。
++ *    local_omci_port_id 是原厂 cpu_omci_rx@0xaf6c–0xaf7c 从最近一条下行 OMCI 的收包描述符字 2 [31:16] 记下的 PON 侧端口；它就是 OMCC 是推断（本驱动填 PLOAM 给的 OMCC）。
++ *    SK-D840N 的 np_133.ko（idm_net_cpu_tx 的 XG 分支）写的是 0x1e070000 | 端口，[28:25] 多四位，这里按本机原厂；
++ *  - 门铃：idm_omci_tx@0x113f4–0x11404 往 idm_txq_reg[0] 写 1 << 17，idm_init@0x12694–0x126a0 把它定为 NPPT + 0x280000 + 0x80，即本驱动的队列 0 门铃。
++ * 原厂的 OMCI 发送环 omcioam_tq 就是 IDM 的发送队列 0（cpu_net_init@0xcc24–0xcc34 取 idm_get_cpu_tx_q(0)），基址寄存器 IDM+0x4 与本驱动相同；
++ * 它是管理队列，不是以太网发送队列；MIC 由调用方填好（原厂 cpu_net_tx 在这之前调 OMCI MIC 钩子）。
+  */
++#define ZX279133_OMCI_TX_MIN_LEN	15	/* idm_omci_tx 把更短的补到 15：扩展报文内容为空时（头 10、MIC 4，共 14 字节）MIC 之后多出一个字节，本驱动补 0 */
++#define ZX279133_OMCI_MAX_LEN		1980	/* G.988 扩展报文连 MIC 的上限 */
++#define ZX279133_OMCI_BUFFER_SIZE	2048
+ static inline unsigned int zx279133_omci_length_word(unsigned int length)
+ {
+ 	return (length << 1) | 0x0f000000;
+@@ -15,6 +27,6 @@ static inline unsigned int zx279133_omci_control_word(void)
+ }
+ static inline unsigned int zx279133_omci_gem_word(unsigned int gem)
+ {
+-	return 0x1e070000 | (gem & 0xffff);
++	return 0x00070000 | (gem & 0xffff);
+ }
+ #endif
+--- a/drivers/net/ethernet/zte/zx279133-omci.c
++++ b/drivers/net/ethernet/zte/zx279133-omci.c
+@@ -1,9 +1,13 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+-/* Raw baseline XG-PON OMCI submission through the dedicated IDM queue 0.
++/* Raw XG-PON OMCI submission (baseline and extended) through IDM queue 0.
+  * The optical MAC activation, OMCC provisioning and integrity key lifecycle
+  * are separate prerequisites, not inferred from an Ethernet carrier bit.
+  */
+ #include <linux/iopoll.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++#include <linux/zx279133-nppt.h>
+ #include "zx279133.h"
+ #include "zx279133-omci-wire.h"
+ 
+@@ -39,10 +43,11 @@ int zx279133_omci_send(struct zx279133_eth *eth, u16 gem,
+ 			const u8 *frame, size_t length)
+ {
+ 	struct zx279133_idm_desc *descriptor;
++	size_t wire = max_t(size_t, length, ZX279133_OMCI_TX_MIN_LEN);
+ 	u32 done;
+ 	int result;
+ 
+-	if (length != 48 || gem >= 0xfffe)
++	if (!length || length > ZX279133_OMCI_MAX_LEN || gem >= 0xfffe)
+ 		return -EINVAL;
+ 	mutex_lock(&eth->datapath_lock);
+ 	if (!eth->tx_prepared || eth->tx_stopping) {
+@@ -55,7 +60,7 @@ int zx279133_omci_send(struct zx279133_eth *eth, u16 gem,
+ 		goto out;
+ 	}
+ 	if (!eth->omci_buffer) {
+-		eth->omci_buffer = dmam_alloc_coherent(eth->dev, 48,
++		eth->omci_buffer = dmam_alloc_coherent(eth->dev, ZX279133_OMCI_BUFFER_SIZE,
+ 						      &eth->omci_dma, GFP_KERNEL);
+ 		if (!eth->omci_buffer) {
+ 			result = -ENOMEM;
+@@ -70,14 +75,16 @@ int zx279133_omci_send(struct zx279133_eth *eth, u16 gem,
+ 		result = -ERANGE;
+ 		goto out;
+ 	}
+-	memcpy(eth->omci_buffer, frame, 48);
++	memcpy(eth->omci_buffer, frame, length);
++	/* 不足 15 字节照原厂补到 15（补 0），长度字按补后的长度 */
++	memset(eth->omci_buffer + length, 0, wire - length);
+ 	/* The reserved first ring is already covered by tx_descs' coherent DMA
+ 	 * allocation. Do not pad to ETH_ZLEN or use LAN/PON data metadata.
+ 	 */
+ 	descriptor = eth->tx_descs + eth->omci_producer;
+ 	memset(descriptor, 0, sizeof(*descriptor));
+ 	descriptor->address = cpu_to_le32(lower_32_bits(eth->omci_dma));
+-	descriptor->length_flags = cpu_to_le32(zx279133_omci_length_word(48));
++	descriptor->length_flags = cpu_to_le32(zx279133_omci_length_word(wire));
+ 	descriptor->metadata[0] = cpu_to_le32(zx279133_omci_control_word());
+ 	descriptor->metadata[4] = cpu_to_le32(zx279133_omci_gem_word(gem));
+ 	eth->omci_pending = true;
+@@ -100,3 +107,37 @@ int zx279133_omci_send(struct zx279133_eth *eth, u16 gem,
+ 	/* 0 means IDM consumed the descriptor, NOT that an OLT accepted it. */
+ 	return result;
+ }
++
++/* 绑在这个设备上的是 NPPT 驱动：按驱动的匹配表认，driver_override 绑上的别的驱动不算 */
++static bool zx279133_nppt_bound(struct device *dev)
++{
++	const struct of_device_id *id;
++
++	if (!device_is_bound(dev) || !dev->driver->of_match_table)
++		return false;
++	id = of_match_node(dev->driver->of_match_table, dev->of_node);
++	return id && !strcmp(id->compatible, "zte,zx279133-nppt");
++}
++
++/*
++ * 给光口一侧的 XG-PON MAC 驱动（drivers/net/pon/zx279133-xgpon.c）：按设备树节点找到已绑定的 NPPT 实例，经上面的 zx279133_omci_send() 发一条 OMCI（语义见 include/linux/zx279133-nppt.h）。
++ * 持着 NPPT 设备的锁取实例：解绑要拿同一把锁，发送期间实例不会被拆；NPPT 正在 probe 时等它做完。
++ */
++int zx279133_nppt_omci_send(struct device_node *nppt, u16 gem, const u8 *frame, size_t len)
++{
++	struct platform_device *pdev = of_find_device_by_node(nppt);
++	struct zx279133_lan_service *service;
++	int ret = -ENODEV;
++
++	if (!pdev)
++		return -ENODEV;
++	device_lock(&pdev->dev);
++	service = zx279133_nppt_bound(&pdev->dev) ? platform_get_drvdata(pdev) : NULL;
++	if (service)
++		ret = zx279133_omci_send(container_of(service, struct zx279133_eth, lan_service),
++					 gem, frame, len);
++	device_unlock(&pdev->dev);
++	put_device(&pdev->dev);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(zx279133_nppt_omci_send);
+--- /dev/null
++++ b/include/linux/zx279133-nppt.h
+@@ -0,0 +1,35 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * ZX279133 的 NPPT（网络处理器与以太网，drivers/net/ethernet/zte）给光口一侧（drivers/net/pon/zx279133-xgpon.c）的接口。
++ */
++#ifndef _LINUX_ZX279133_NPPT_H
++#define _LINUX_ZX279133_NPPT_H
++
++#include <linux/errno.h>
++#include <linux/types.h>
++
++struct device_node;
++
++#if IS_REACHABLE(CONFIG_ZTE_ZX279133_ETH)
++/*
++ * 经 IDM 队列 0 发一条上行 OMCI：frame 是带 MIC 的完整报文（基线 48 字节或扩展报文，14–1980 字节），gem 是 OMCC 的 XGEM Port-ID；nppt 是 NPPT（zte,zx279133-nppt）的设备树节点。
++ * 会睡眠：持 NPPT 的设备锁与数据通路锁，等 IDM 取走描述符最多 20 ms。返回值：
++ *  - 0：IDM 取走了描述符（不表示 MAC 已发出，更不表示 OLT 收到；MAC 只在放行后的授权里发）；
++ *  - -EINVAL：长度为 0 或超过 1980，或 GEM ≥ 0xfffe。不足 15 字节的照原厂补 0 到 15 再发（内容为空的扩展报文共 14 字节，MIC 之后多出一个 0 字节，OLT 收不收待上机）；
++ *  - -ENODEV：节点没有平台设备，或绑着的不是 NPPT 驱动；
++ *  - -ENETDOWN：NPPT 的发送环没准备好或正在停。发送环随 NPPT 的数据通路准备，现在只有交换驱动的 LAN 口打开时才在跑：PON SerDes 接光前端的板子（如 F7615MV3）eth0 打不开，
++ *    别的板子上打开 eth0 也与 XG-PON 互斥（PON SerDes 拒绝换模式，-EBUSY），光口一侧自己成为数据通路的用户留到 GEM 数据面那一步。所以上行 OMCI 实际依赖 LAN 数据面在跑；
++ *  - -ETIMEDOUT：20 ms 里 IDM 没取走描述符；描述符与缓冲留在环里，直到硬件完成计数前进，其间再调返回 -EBUSY；
++ *  - -EBUSY：上一条还没被取走（同上）。卡住的这一条也让 NPPT 一侧的发送排空（zx279133_idm_tx_drain，有线一侧停发送时用）等满 100 ms 才返回失败；
++ *  - -ERANGE、-ENOMEM：DMA 缓冲分配失败或不在 32 位地址里。
++ */
++int zx279133_nppt_omci_send(struct device_node *nppt, u16 gem, const u8 *frame, size_t len);
++#else
++static inline int zx279133_nppt_omci_send(struct device_node *nppt, u16 gem, const u8 *frame,
++					  size_t len)
++{
++	return -ENODEV;
++}
++#endif
++
++#endif

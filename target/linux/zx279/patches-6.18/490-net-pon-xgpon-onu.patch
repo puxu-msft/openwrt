@@ -1,0 +1,1579 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] net: pon: xgpon_onu：XG-PON ONU 给用户态的 PON 网口、OMCI 网口与 xpon 属性组
+
+与 PON MAC 无关的用户态接口，ABI 照 Airoha 一线的 OMCI 引擎 airoha-pond（pbs05-openwrt-pon-userspace）对它的内核驱动 airoha-xpon 的用法，让 airoha-pond 不改就能跑；下一颗带 XG-PON MAC 的 SoC 只写自己的 ops（进出协议状态的临界区、OMCI 发送、MIC 在软件还是硬件里算）。
+- omci%d：ARPHRD_NONE、没有链路层头、MTU 1980、发送队列 32，iflink 指向 pon%d；经 AF_PACKET 收发原始 OMCI PDU（从 Transaction Correlation Identifier 起）。发送：基线 44 或 48 字节、扩展按头里的内容长度（G.988 11.2：内容至多 1966 字节，连 MIC 至多 1980 字节），带不带结尾 4 字节 MIC 都收，先去掉；ops->sw_mic 时在 ndo_start_xmit 里按这一刻该用的 OMCI_IK 追加 MIC（CMAC 不睡），钥匙在入队时定下，工作队列只把帧交给 ops->omci_tx（可以睡眠），出队时 OMCI 通道已断开或 OMCC 变了就丢。超过 G.988 上限（-E2BIG）的扩展报文拒发、计 tx_errors 与 tx_oversize 并限速告警；只是实际长度与头不符（-EMSGSIZE）的只计 tx_errors。收包入口 xgpon_onu_omci_rx(onu, skb, port) 给 MAC 或 NP 驱动调用：报文要带 MIC，sw_mic 时按当前可用的 OMCI_IK 核对（C_dir = 0x01），不对的丢掉、计 rx_crc_errors，核过的连 MIC 一起交给用户态；port 是 MAC 报出的 XGEM Port-ID（报不出给负数），通道可用时与 OMCC 不同计 omci_state 的 rx_port_mismatch 并限速告警，帧照常处理（端口与 OMCC 的对应在 ZX279133 上还是推断，先观察不丢）。OMCI MIC = AES-CMAC(OMCI_IK, C_dir ‖ 不含 MIC 的报文) 的前 4 字节，用 486 的 xgpon_cmac_dir。
+- OMCI 增强安全之后的换钥照 G.987.3 Amd.1 §15.8.2、§15.8.3（486 的 set_omci_msk 只派生、把新 OMCI_IK 放进 omci_ik_next）：上行从 ONU 发出 ME 332（Enhanced security control，G.988 9.13.11）属性 9 ONU authentication status = 3（认证成功）的 AVC 起用新钥，这条 AVC 本身就用新钥，此前（含 OLT 那条 Set 的回应）用旧钥；状态 = 4（认证失败）的 AVC 仍用旧钥，新钥丢掉；状态的其他取值（0 未定，1、2、5 保留）不动。起用新钥的那条 AVC 在本地没交出去（xmit 时通道不可用、出队时断开或 OMCC 变了、omci_tx 返回确定没交给硬件的错误、断开时被清掉），按没发出处理：OLT 收不到它就不会换钥，本 ONU 回到旧钥、新钥丢掉，队列里用了这一轮新钥算 MIC 的帧也不再发。工作队列在把它交给硬件之前就让 486 确认这一轮（confirm_omci_msk，不拿锁写一个字；omci_tx 等完成要到 20 ms，AVC 可能早已上行、OLT 换了钥，紧接着的 Request_Registration 要能换 PLOAM_IK 与 KEK），omci_tx 返回确定没交给硬件的错误就撤回确认（unconfirm_omci_msk）再按没发出处理；返回 -ETIMEDOUT 时描述符留在环里、硬件之后仍可能发出，保留确认与新钥（它若真没发出，与在光路上丢了一样，由 OLT 按 §15.8.4 恢复；那 20 ms 里 Request_Registration 可能已按确认换了 PLOAM_IK，这时回退 OMCI_IK 会让两边的轮次不一致），并计 omci_state 的 avc_tx_timeout，之后出现 §15.8.4 的 OMCI 通道丢失（LOOCi）时先看它。omci_tx 返回值的约定写在头文件：0 收下、-ETIMEDOUT 可能已交、其他负数必须是确定没交（xgpon_omci_tx_maybe_sent、xgpon_omci_switch_avc_done）；认证失败与没发出都让 486 丢掉这一轮（drop_omci_msk，要拿 MAC 驱动的锁，交给 key_work 做，按轮次 gen 认）。失败的那一轮拿不到确认，Request_Registration 换不到它的钥。下行在过渡期新旧两把都核，按新钥核过一帧之后只认新钥；上下行都到了新钥，过渡结束。认 AVC 按报文字段：消息类型字节 0x11、实体类 332、属性掩码里属性 1–8 都不在而属性 9 在（属性 9 的值紧跟在掩码后面，基线在字节 10、扩展在字节 12）；带了属性 1–8 的 AVC 不认（值的位置要按各属性长度去数，airoha-pond 每条 AVC 只带一个属性）。交给硬件之后在光路上丢了，本层看不到，由 OLT 按 §15.8.4 处理（LOOCi），这里不另设超时退路。换钥的进度留在本层（link_lock 保护），状态机的 omci_ik_gen 没变时 sync 不动它；过渡中又装一次，上行已换的那把成为旧钥。
+- carrier：omci%d 在 O5、ONU-ID 已分配、本轮密钥已派生、MAC 驱动放行了发射时 on（与 airoha-xpon 的 update_omci_link 同一组条件；O6 下行失步也断开），断开时清掉待发的帧、计 tx_dropped；MAC 驱动每次放锁之后调 xgpon_onu_flush()，通道不可用时它等工作队列做完手上那一帧（空闲时立即返回），对每个调用者都成立，返回之后只要通道仍不可用就不再有帧交给硬件；代价是通道刚断开时调用方可能等一次 omci_tx。carrier off 时 qdisc 先丢（计入核心统计），ndo_start_xmit 与出队时再各核一次。OMCI 发送不另开发射的路：帧交给 MAC 也只在放行后的授权里发出，MAC 驱动收回放行的同时 omci%d 断开。pon%d 是数据面的网口，OMCI 通道可用且数据通道配置好时 on；数据面（GEM ↔ NP，docs/15 §7 的 I 步）没做，现在恒 off，发送丢弃并计 tx_dropped；MAC 地址取设备树（of_get_ethdev_address），没有就随机。网口只是接口，admin up/down 不拉起也不停 PON 一侧（拉起仍由 MAC 驱动的 sysfs start 做）。
+- 属性组（挂在 MAC 设备上，pon%d/xpon 链接指向它；airoha-pond 由 omci%d 的 iflink 找到 pon%d 再读 xpon/<属性>）：serial_number（0600，写 16 位十六进制、default、none，读 none 或十六进制）、registration_id（0600，72 位十六进制、default、none，未配置读 default-zero）、active_serial_number（0444，本轮激活在用的 SN，没有为 none）、omci_msk（0200，32 位十六进制，只在 O5 接受，否则 -ENOLINK，见 486 的 xgpon_ploam_set_omci_msk）、data_path（0644，读 configured=0 count=0 pending=0；写法照 airoha-xpon：clear、replace alloc:gem:vlan:pbit掩码[:组播] …、旧的 alloc gem，格式或取值不对 -EINVAL，clear 成功，合格的路径 -EOPNOTSUPP）、service_ready（0644，写 1 要 O5 且数据通道配置好，现在恒 -ENOLINK；写 0 总是接受），另加本层自己的观测项 omci_state（0444：OMCI 通道、OMCC、换钥过渡的进度，与换钥、认证失败、换钥 AVC 没发出（avc_lost）、换钥 AVC 交给硬件后没等到完成（avc_tx_timeout）、超长拒发、下行收到的帧（rx_frames）、端口与 OMCC 不符（rx_port_mismatch）、下行按哪把钥核过、MIC 错的计数；设备上没有 ethtool，这些计数与 omci%d 的 /sys/class/net/omci%d/statistics/ 是不经 ethtool 的读法）。身份写入先记在本层，MAC 驱动的状态机起来之后（xgpon_onu_ploam_live）交给 486 的 xgpon_ploam_set_identity，按激活轮次生效。data_path 写 -EOPNOTSUPP 而不是 -EAGAIN 或先收下：airoha-pond 把 -EAGAIN 当作“等 PLOAM 分 Alloc-ID”、把成功当作已生效，两样都不实；它收到别的错误报 apply-failed 并带上错误串，继续跑；它每处理一条 OMCI 请求都重写一次 data_path，同一组路径（按顺序逐字段的 FNV-1a 摘要，xgpon_data_path_digest）只在第一次被拒时打 info，再被拒只打 dev_dbg；写 clear 与激活的新一轮时去重清零，之后同一组再被拒重新首报；新一轮按 xgpon_activation_renewed 认：上次同步之后激活派生了新的一轮密钥（密钥有效、omci_ik_gen 变了，且不是 OMCI 认证装入的新钥），每轮只算一次。不按 O1 或 keys_valid 认：Deactivate_ONU-ID、restart、TO1 到期、改 ONU-ID 都是回 O1 后立即进 O2-3，同一批下行 PLOAM 里紧跟 Burst_Profile 时就在同一个事件里重新派生，事件之后的同步看不到中间那一刻。
+- 与 MAC 驱动的约定写在 include/linux/xgpon_onu.h：sync 与 ploam_live 只在 MAC 驱动的锁里调；断开之后放锁再 flush；sw_mic = false 时本层不算不核 MIC、也不做换钥，MAC 驱动要在 end 里看 omci_ik_gen，一变就锁存 omci_ik 与 omci_ik_next（omci_ik_next 在 Request_Registration 换过钥之后与 drop 时会被清掉），自己按报文换用；拆除之前停止调用收包入口。拆除先在 begin/end 里只摘下 omci%d（此后事件路径上的 sync 见它为空就返回），再注销 omci%d、等两个工作队列，最后注销 pon%d；omci%d 的 iflink 读 pon%d 当前的 ifindex（pon%d 换了网络命名空间时 ifindex 会变，读当前值才对）：pon%d 先于 omci%d 注册、晚于它注销，注销途中内核经 ndo_get_iflink 发 RTM_DELLINK、RTM_NEWLINK 时 pon 指针仍有效。
+- 报文长度与 MIC、AVC 的认法、换钥过渡（xgpon_omci_keys_load/tx/rx）、链路判定、下行收包的记账（xgpon_omci_rx_account）、激活新一轮的判定（xgpon_activation_renewed）、sysfs 写入的解析与被拒 data_path 的摘要是纯函数（#ifdef __KERNEL__ 隔开网口与 sysfs），主机侧测试直接编译。
+
+与 Airoha 的对照：网口参数、iflink、xpon 链接、六个属性的名字、权限、读写格式、omci_msk 的 O5 门控与 carrier 条件照 airoha-xpon-omci.c、airoha-xpon-control.c、airoha-xpon-main.c（create_device_links）。不同处：MIC 可在软件里算（ZX279133 的 MAC 不算 OMCI MIC，原厂 fi_Configure_Ponmac_Omci_Mic_Add/Check 在软件里算）；收包在内核里核 MIC（Airoha 交给用户态，airoha-pond 并不核）；换钥按 §15.8.2 的 AVC 定时刻（Airoha 在 omci_msk 写入时就把 OIK 切到另一组）；扩展报文按 G.988 限到连 MIC 1980 字节（Airoha 不带 MIC 时可到 1980，加上 MIC 就超了）；身份按 486 的激活轮次锁存（Airoha 在 PON 网口 open 与失光时锁存）；data_path、service_ready 在数据面做成之前如实拒绝；没有 Airoha 的线路模式选择与 LED。airoha-pond 的扩展 Get next 回应可写到 1967 字节的值（EXTENDED_GET_NEXT_VALUE_CAPACITY = 1980 − 10 − 3），内容超过 1966 字节时这里拒发。airoha-pond 的现行顺序（收到 OLT 写结果的 Set → 写 omci_msk → 发 Set 的回应 → 发 ONU authentication status = 3 的 AVC，omci/mod.rs）在本层下合乎 §15.8.2：回应用旧钥、AVC 起用新钥。
+
+类别：长远可用方案（数据面相关的属性是 I 步之前的如实拒绝）。适用范围：协议通用（G.987.3、G.988 的 XG-PON ONU），与 SoC 无关。
+验证层级：主机侧测试（zte-f7615mv3 的 tools/openwrt/omci-hosttest.sh，ASan、UBSan，OpenSSL 作独立参照）：发送规整（基线 44/48 与错长、扩展各长度、G.988 上限、错的设备标识）、OMCI MIC 与 OpenSSL 在 300 组随机长度、两个方向上一致、下行核对的反例（方向字节错、不带方向字节、覆盖 48 字节、取 CMAC 尾 4 字节、钥错、改一位、补齐与缺 MIC）、下行扩展报文到 G.988 上限（1980 字节）收、多一字节 -E2BIG、AVC 的认法（基线、扩展、AR 置位、别的 ME、掩码带属性 8、不带属性 9、扩展内容不足 3 字节）、换钥过渡（Set 的回应用旧钥、成功 AVC 起用新钥且 MIC 与 OpenSSL 一致、下行过渡期新旧都收、新钥核过后拒旧钥、下行先到新钥、失败 AVC 丢新钥、状态值 0/1/2/5/255 不动、换钥 AVC 没发出回到旧钥且下行拒新钥、别的轮次与过渡结束后不回退、同一 gen 重取不回退、过渡中再装、O1 与重新激活在同一次事件里、密钥失效清掉）、超限 -E2BIG 与长度不符 -EMSGSIZE 分开、omci_tx 返回值的分类（-ETIMEDOUT 保留确认与新钥、Request_Registration 照换、只加 avc_tx_timeout，-EBUSY 等确定没交的撤回确认、回到旧钥、不换、只加 avc_lost，0 两个都不加）、sysfs 写入的解析（含 airoha-pond 实际写出的 data_path 与 ponctl 写的 default）、被拒 data_path 的摘要（同一组相同；翻 Alloc-ID、GEM、VLAN 的高字节、P 位掩码的高位或组播标志都变，防字段被截短；换顺序、少一条都变；空集与这两条不为 0）、carrier 与 service_ready 的判定、下行收包的记账（端口与 OMCC 不同且通道可用才计不符，端口报不出、通道不可用不计，端口不被截成 16 位）、激活派生新一轮的判定（初次、Deactivate_ONU-ID 之后的 Burst_Profile、同一批里两条紧挨着都算且只算一次；OMCI 认证装入新钥、没变化、回 O1 之后还没派生都不算），每个判据配反例，故意改错的变体都被测出；内核编译（arm64，W=1，0 告警）。在 ndo_start_xmit 里绑钥、队列里帧的标记与作废、key_work、flush、拆除次序（注销网口的过程是内核里的，主机侧测不到，靠 pon%d 晚于 omci%d 注销的次序保证 iflink 读到的指针有效）、超长告警、端口不符与 data_path 被拒的日志及其在 clear 与激活新一轮时的清零（判定本身有主机测试）、omci_state 只过了编译；网口与 sysfs 只在无光上机里核过在位与读数，工作队列的发送路径没在真机上走过（O5 之前通道不可用），airoha-pond 在本机无光起得来（都见定型口径）。
+定型口径：未经光纤验证——没接过光纤、没对 OLT 跑过，数据通路只验到无光 sanity 与主机测试；发射一律拒绝放行（489 的 tx_armed 门，ben_verified 恒假）。新底上机：2026-12-10 04:46–05:04 在组主分支 1d541fa2232 加本栈（试验 pon-m4）上跑了一轮，没接光纤（zte-f7615mv3 的 captures/20261210-pon-m4/）：boot-userland、业务 pon（XG-PON 无光 sanity）、业务 nat pass，业务 lan 与主线持平（udp_loss 在主线与试验件上同为测法判不了）；NPPT+0x10 开机 0x000f8146，479 的 wan_ports 把 lan1 设成上行口后 0x000f814d、撤销后回 0x000f8146，与 495 置的 [19:14] 互不覆盖；475 的 MF 镜像内存 0 第 3 字等于 SPA 字 19（0x00060000）。本补丁所在的组主分支 7590d9ffbc1 比那一轮多 0199（478 的 flow_stats，与 PON 无交集）与 0200（econet 的 board.d，与 zx279 无关），推送后在新主线上由 verifyflow 再补核一轮组合。本补丁：主机测试（上面那些）；新底上 pon0、omci0 在位（omci0 为 lowerlayerdown、carrier=0），airoha-pond 起得来（进程、控制套接字、kill -9 之后 respawn），线路身份从 nvmem 取、pon0/xpon/serial_number 与 nvmem 一致；OMCI 的收发、MIC 与换钥没在真机上跑过。历史出处：旧底上 pon-h3、pon-h11 的 omci_state 读数与 data_path 同组只首报、clear 之后再首报（captures/20261209-pon-h/onu-netdev-checks.txt、captures/20261209-pon-h11-lan/onboard.txt），airoha-pond 的旧底各轮（captures/20261209-pond/）。
+
+--- a/drivers/net/pon/Kconfig
++++ b/drivers/net/pon/Kconfig
+@@ -8,6 +8,12 @@ config XGPON_PLOAM
+ 	help
+ 	  ITU-T G.987.3 XG-PON 的 ONU 激活：PLOAM 报文收发与 MIC、密钥派生、O1–O7 状态机与 Key_Control 密钥交换。与 PON MAC 无关，由 MAC 驱动选上。
+ 
++config XGPON_ONU
++	tristate
++	select XGPON_PLOAM
++	help
++	  XG-PON ONU 给用户态的接口：PON 网口 pon%d、OMCI 网口 omci%d（原始 OMCI PDU，经 AF_PACKET 收发）与 pon%d/xpon 下的属性组（身份、OMCI 的 MSK、数据通道），ABI 照 Airoha 一线的 OMCI 引擎 airoha-pond。与 PON MAC 无关，由 MAC 驱动选上。
++
+ config ZX279133_XGPON
+ 	bool "ZTE ZX279133 XG-PON MAC"
+ 	depends on OF && HAS_IOMEM && MFD_SYSCON
+--- a/drivers/net/pon/Makefile
++++ b/drivers/net/pon/Makefile
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ 
+ obj-$(CONFIG_XGPON_PLOAM) += xgpon_ploam.o
++obj-$(CONFIG_XGPON_ONU) += xgpon_onu.o
+ obj-$(CONFIG_ZX279133_XGPON) += zx279133-xgpon.o
+--- /dev/null
++++ b/drivers/net/pon/xgpon_onu.c
+@@ -0,0 +1,1281 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * XG-PON ONU 给用户态的接口：pon%d、omci%d 与 xpon 属性组（说明见 include/linux/xgpon_onu.h）。
++ */
++#ifdef __KERNEL__
++#include <linux/ctype.h>
++#include <linux/etherdevice.h>
++#include <linux/hex.h>
++#include <linux/if_arp.h>
++#include <linux/kstrtox.h>
++#include <linux/module.h>
++#include <linux/of_net.h>
++#include <linux/string.h>
++#include <linux/sysfs.h>
++#include <linux/xgpon_onu.h>
++#else
++#include <ctype.h>
++#include <errno.h>
++#include <stdio.h>
++#include <string.h>
++#include "linux/xgpon_onu.h"
++#define EXPORT_SYMBOL_GPL(sym)
++#define memzero_explicit(p, n) memset((p), 0, (n))
++/* 主机侧测试提供这两个内核函数的同义实现 */
++bool sysfs_streq(const char *s1, const char *s2);
++int hex2bin(u8 *dst, const char *src, size_t count);
++#endif
++
++/* ---- 报文长度与 MIC ---- */
++
++/* 不含 MIC 的长度：基线 44；扩展 10 + 头里的内容长度（字节 8–9，大端）。只看头，不看实际长度 */
++static int xgpon_omci_body_len(const u8 *pdu, unsigned int len)
++{
++	unsigned int contents;
++
++	if (len < XGPON_OMCI_HDR_LEN)
++		return -EMSGSIZE;
++	if (pdu[3] == XGPON_OMCI_DEV_BASELINE)
++		return XGPON_OMCI_BASELINE_LEN;
++	if (pdu[3] != XGPON_OMCI_DEV_EXTENDED)
++		return -EPROTONOSUPPORT;
++	contents = (unsigned int)pdu[8] << 8 | pdu[9];
++	if (contents > XGPON_OMCI_MAX_CONTENTS)
++		return -E2BIG;
++	return XGPON_OMCI_HDR_LEN + contents;
++}
++
++/*
++ * airoha-xpon 的 normalize_tx 同一套规则，多出的上限按 G.988：扩展报文连 MIC 不超过 1980 字节、内容不超过 1966 字节。
++ * 超过上限返回 -E2BIG；实际长度与头里的不符（没超限）返回 -EMSGSIZE。
++ */
++int xgpon_omci_tx_len(const u8 *pdu, unsigned int len)
++{
++	int body;
++
++	if (len > XGPON_OMCI_MAX_LEN)
++		return -E2BIG;
++	body = xgpon_omci_body_len(pdu, len);
++	if (body < 0)
++		return body;
++	if (len != (unsigned int)body && len != (unsigned int)body + XGPON_OMCI_MIC_LEN)
++		return -EMSGSIZE;
++	return body;
++}
++EXPORT_SYMBOL_GPL(xgpon_omci_tx_len);
++
++int xgpon_omci_rx_len(const u8 *frame, unsigned int len)
++{
++	int body;
++
++	if (len > XGPON_OMCI_MAX_LEN)
++		return -E2BIG;
++	body = xgpon_omci_body_len(frame, len);
++	if (body < 0)
++		return body;
++	if (len != (unsigned int)body + XGPON_OMCI_MIC_LEN)
++		return -EMSGSIZE;
++	return body;
++}
++EXPORT_SYMBOL_GPL(xgpon_omci_rx_len);
++
++/*
++ * 原厂 fi_Configure_Ponmac_Omci_Mic_Add@0x6edc（上行，C_dir = 0x02）与 fi_Configure_Ponmac_Omci_Mic_Check@0x6d58（下行，0x01）：
++ * 在报文前加方向字节，AES_CMAC(OMCI_IK, 方向字节 ‖ 报文去掉最后 4 字节, 输出 4 字节)，即 CMAC 的前 4 字节，写在（核对）报文最后 4 字节。
++ */
++void xgpon_omci_mic(const u8 ik[XGPON_KEY_LEN], u8 dir, const u8 *pdu, unsigned int len,
++		    u8 mic[XGPON_OMCI_MIC_LEN])
++{
++	u8 mac[XGPON_KEY_LEN];
++
++	xgpon_cmac_dir(ik, dir, pdu, len, mac);
++	memcpy(mic, mac, XGPON_OMCI_MIC_LEN);
++}
++EXPORT_SYMBOL_GPL(xgpon_omci_mic);
++
++int xgpon_omci_rx_verify(const u8 ik[XGPON_KEY_LEN], const u8 *frame, unsigned int len)
++{
++	u8 mic[XGPON_OMCI_MIC_LEN];
++	int body = xgpon_omci_rx_len(frame, len);
++
++	if (body < 0)
++		return body;
++	xgpon_omci_mic(ik, XGPON_DIR_DOWN, frame, body, mic);
++	if (memcmp(mic, frame + body, XGPON_OMCI_MIC_LEN))
++		return -EBADMSG;
++	return body;
++}
++EXPORT_SYMBOL_GPL(xgpon_omci_rx_verify);
++
++/* ---- OMCI 增强安全之后的换钥（G.987.3 §15.8.2、§15.8.3） ---- */
++
++static u16 xgpon_be16(const u8 *b)
++{
++	return (u16)(b[0] << 8 | b[1]);
++}
++
++/*
++ * ME 332（Enhanced security control，G.988 9.13.11）上报属性 9 ONU authentication status 的 AVC：消息类型字节 0x11（DB、AR、AK 都是 0，MT = 17），
++ * 实体类 332；基线报文的属性掩码在字节 8–9、值从字节 10 起，扩展报文的掩码在内容的头两字节（字节 10–11）、值从字节 12 起。
++ * 属性值按掩码从属性 1 往后排，只有属性 1–8 都不在掩码里时属性 9 的值才紧跟在掩码后面；带了属性 1–8 的不认（要按各属性长度去数，OMCI 引擎不这样发）。
++ */
++int xgpon_omci_auth_avc(const u8 *pdu, unsigned int len)
++{
++	unsigned int at;
++
++	if (len < XGPON_OMCI_HDR_LEN || pdu[2] != XGPON_OMCI_MT_AVC ||
++	    xgpon_be16(pdu + 4) != XGPON_ME_ENHANCED_SECURITY)
++		return -1;
++	if (pdu[3] == XGPON_OMCI_DEV_BASELINE)
++		at = 8;
++	else if (pdu[3] == XGPON_OMCI_DEV_EXTENDED && xgpon_be16(pdu + 8) >= 3)
++		at = XGPON_OMCI_HDR_LEN;
++	else
++		return -1;
++	if (len < at + 3 || (xgpon_be16(pdu + at) & 0xff80) != XGPON_ATTR_ONU_AUTH_STATUS)
++		return -1;
++	return pdu[at + 2];
++}
++EXPORT_SYMBOL_GPL(xgpon_omci_auth_avc);
++
++static void xgpon_omci_keys_complete(struct xgpon_omci_keys *k)
++{
++	memcpy(k->cur, k->next, XGPON_KEY_LEN);
++	memzero_explicit(k->next, sizeof(k->next));
++	k->next_valid = false;
++	k->tx_next = false;
++	k->rx_next = false;
++}
++
++/*
++ * 从状态机取钥（持 MAC 驱动的锁）：密钥没派生就全清；omci_ik_gen 没变就不动（换钥过渡的进度留在本层）。
++ * 激活派生的新一轮：cur 换成 omci_ik，没有过渡。OMCI 认证装入的新钥：next 换成 omci_ik_next，上下行都从旧钥起；
++ * 上一轮过渡里上行已经换了（OLT 核到那条 AVC 就换了），旧钥按上一轮的新钥算。
++ */
++void xgpon_omci_keys_load(struct xgpon_omci_keys *k, const struct xgpon_ploam *p)
++{
++	if (!p->keys_valid) {
++		memzero_explicit(k, sizeof(*k));
++		return;
++	}
++	if (k->loaded && k->gen == p->omci_ik_gen)
++		return;
++	if (!k->loaded || !p->omci_ik_next_valid) {
++		memcpy(k->cur, p->omci_ik, XGPON_KEY_LEN);
++		memzero_explicit(k->next, sizeof(k->next));
++		k->next_valid = false;
++		k->tx_next = false;
++		k->rx_next = false;
++	}
++	if (p->omci_ik_next_valid) {
++		if (k->next_valid && k->tx_next)
++			memcpy(k->cur, k->next, XGPON_KEY_LEN);
++		memcpy(k->next, p->omci_ik_next, XGPON_KEY_LEN);
++		k->next_valid = true;
++		k->tx_next = false;
++		k->rx_next = false;
++	}
++	k->loaded = true;
++	k->gen = p->omci_ik_gen;
++}
++EXPORT_SYMBOL_GPL(xgpon_omci_keys_load);
++
++/*
++ * 一条上行 OMCI（不含 MIC）该用哪把钥。§15.8.2：ONU 报 ONU authentication status 的 AVC，认证成功（3）的这条起用新钥，此前（含 OLT 那条 Set 的回应）用旧钥；
++ * 认证失败（4）的这条仍用旧钥，新钥丢掉（OLT 收到旧钥的 AVC 同样丢掉这一轮的密钥材料）；其他取值（0 未定，1、2、5 保留）不动。event 报出这条报文引起的变化。
++ * 换用之后这条 AVC 若没能交给硬件，调用方用 xgpon_omci_keys_lost() 回到旧钥（OLT 收不到它就不会换）；交给硬件之后在光路上丢了，本层看不到，由 OLT 按 §15.8.4 处理。
++ */
++const u8 *xgpon_omci_keys_tx(struct xgpon_omci_keys *k, const u8 *pdu, unsigned int len, int *event)
++{
++	int status;
++
++	*event = XGPON_KEYS_NONE;
++	if (k->next_valid && !k->tx_next) {
++		status = xgpon_omci_auth_avc(pdu, len);
++		if (status == XGPON_AUTH_SUCCESS) {
++			k->tx_next = true;
++			*event = XGPON_KEYS_TX_SWITCH;
++			if (k->rx_next)
++				xgpon_omci_keys_complete(k);
++		} else if (status == XGPON_AUTH_FAILURE) {
++			memzero_explicit(k->next, sizeof(k->next));
++			k->next_valid = false;
++			k->rx_next = false;
++			*event = XGPON_KEYS_DROP;
++		}
++	}
++	return k->next_valid && k->tx_next ? k->next : k->cur;
++}
++EXPORT_SYMBOL_GPL(xgpon_omci_keys_tx);
++
++/* 这条上行报文是不是会推进换钥的 AVC（过渡中、上行还没换，ONU authentication status 报 3 或 4）：通道不可用时丢掉它要按没发出处理 */
++bool xgpon_omci_keys_switching_avc(const struct xgpon_omci_keys *k, const u8 *pdu, unsigned int len)
++{
++	int status;
++
++	if (!k->next_valid || k->tx_next)
++		return false;
++	status = xgpon_omci_auth_avc(pdu, len);
++	return status == XGPON_AUTH_SUCCESS || status == XGPON_AUTH_FAILURE;
++}
++EXPORT_SYMBOL_GPL(xgpon_omci_keys_switching_avc);
++
++/*
++ * 第 gen 轮换钥用的那条 AVC 没能交给硬件（发送失败、出队或断开时被丢）：OLT 收不到它，不会换钥，本 ONU 回到旧钥、新钥丢掉，返回 true。
++ * 不是这一轮、或过渡已经结束（下行已按新钥收到 OLT 的帧，说明 OLT 已换）时不动，返回 false。
++ */
++bool xgpon_omci_keys_lost(struct xgpon_omci_keys *k, u32 gen)
++{
++	if (!k->loaded || k->gen != gen || !k->next_valid)
++		return false;
++	memzero_explicit(k->next, sizeof(k->next));
++	k->next_valid = false;
++	k->tx_next = false;
++	k->rx_next = false;
++	return true;
++}
++EXPORT_SYMBOL_GPL(xgpon_omci_keys_lost);
++
++/*
++ * ops->omci_tx 的返回值约定：0 是硬件收下了；-ETIMEDOUT 是已交给硬件、没等到完成（描述符留在环里，硬件之后仍可能把它发出去）；
++ * 其他负数是确定没交给硬件（ZX279133 经 NPPT：-EINVAL、-ENODEV、-ENETDOWN、-EBUSY、-ENOMEM、-ERANGE，MAC 驱动停发后的 -ESHUTDOWN）。
++ */
++bool xgpon_omci_tx_maybe_sent(int ret)
++{
++	return !ret || ret == -ETIMEDOUT;
++}
++EXPORT_SYMBOL_GPL(xgpon_omci_tx_maybe_sent);
++
++/*
++ * 起用新钥的那条 AVC 交给硬件之后的收尾与计数（发送工作队列在 link_lock 里调用；交给硬件之前已 confirm）。
++ * 确定没交给硬件：撤回确认、回到旧钥；新钥确实丢了（还在这一轮的过渡里）记 avc_lost、返回 true，调用方再让状态机丢掉这一轮。
++ * 交给了硬件（0）或可能已交（-ETIMEDOUT）：确认与新钥都保留，返回 false——它若之后真没发出去，与在光路上丢了一样，由 OLT 按 G.987.3 §15.8.4 恢复；
++ * 在 -ETIMEDOUT 那 20 ms 里 Request_Registration 可能已按确认换了 PLOAM_IK，这里再回退 OMCI_IK 会让两边的轮次不一致。
++ * -ETIMEDOUT 记 avc_tx_timeout：之后若出现 §15.8.4 的 OMCI 通道丢失（LOOCi），先看它。
++ */
++bool xgpon_omci_switch_avc_done(struct xgpon_omci_keys *k, struct xgpon_ploam *p,
++				struct xgpon_onu_stats *st, u32 gen, int ret)
++{
++	if (xgpon_omci_tx_maybe_sent(ret)) {
++		if (ret)
++			st->avc_tx_timeout++;
++		return false;
++	}
++	xgpon_ploam_unconfirm_omci_msk(p, gen);
++	if (!xgpon_omci_keys_lost(k, gen))
++		return false;
++	st->avc_lost++;
++	return true;
++}
++EXPORT_SYMBOL_GPL(xgpon_omci_switch_avc_done);
++
++bool xgpon_activation_renewed(u32 *seen, const struct xgpon_ploam *p)
++{
++	bool renewed = p->keys_valid && p->omci_ik_gen != *seen && !p->omci_ik_next_valid;
++
++	*seen = p->omci_ik_gen;
++	return renewed;
++}
++EXPORT_SYMBOL_GPL(xgpon_activation_renewed);
++
++bool xgpon_omci_rx_account(struct xgpon_onu_stats *st, bool ready, u16 omcc, int port)
++{
++	st->rx_frames++;
++	if (!ready || port < 0 || port == omcc)
++		return false;
++	st->rx_port_mismatch++;
++	return true;
++}
++EXPORT_SYMBOL_GPL(xgpon_omci_rx_account);
++
++/*
++ * 一条下行 OMCI（带 MIC）：§15.8.3 过渡期新旧两把都核，按新钥核过一帧之后不再认旧钥；没有过渡时只有一把。返回不含 MIC 的长度，which 报出核过的是哪把。
++ */
++int xgpon_omci_keys_rx(struct xgpon_omci_keys *k, const u8 *frame, unsigned int len, int *which)
++{
++	int body = xgpon_omci_rx_len(frame, len);
++
++	*which = XGPON_KEYS_NONE;
++	if (body < 0)
++		return body;
++	if (!k->loaded)
++		return -EBADMSG;
++	if (k->next_valid && xgpon_omci_rx_verify(k->next, frame, len) == body) {
++		*which = XGPON_KEYS_RX_NEXT;
++		if (!k->rx_next) {
++			k->rx_next = true;
++			if (k->tx_next)
++				xgpon_omci_keys_complete(k);
++		}
++		return body;
++	}
++	if (!(k->next_valid && k->rx_next) && xgpon_omci_rx_verify(k->cur, frame, len) == body) {
++		*which = XGPON_KEYS_RX_CUR;
++		return body;
++	}
++	return -EBADMSG;
++}
++EXPORT_SYMBOL_GPL(xgpon_omci_keys_rx);
++
++/* ---- 链路判定 ---- */
++
++/*
++ * airoha-xpon 的 update_omci_link 同一组条件（O5、ONU-ID 已分配、密钥已派生、发射已放行）。O6 下行失步时也断开：那时 OLT 的 OMCI 到不了。
++ * 不放行就不开 OMCI：OMCI 发送不另开发射的路，MAC 驱动收回发射的同时 omci%d 断开、待发的帧清掉。
++ */
++bool xgpon_omci_ready(const struct xgpon_ploam *p, bool tx_allowed)
++{
++	return tx_allowed && p->state == XGPON_O5 && p->onu_id != XGPON_ONU_ID_BROADCAST &&
++	       p->keys_valid;
++}
++EXPORT_SYMBOL_GPL(xgpon_omci_ready);
++
++bool xgpon_pon_carrier(bool omci_ready, bool data_path_configured)
++{
++	return omci_ready && data_path_configured;
++}
++EXPORT_SYMBOL_GPL(xgpon_pon_carrier);
++
++int xgpon_service_ready_check(const struct xgpon_ploam *p, bool data_path_configured, bool ready)
++{
++	if (ready && (p->state != XGPON_O5 || !data_path_configured))
++		return -ENOLINK;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(xgpon_service_ready_check);
++
++/* ---- sysfs 写入的解析 ---- */
++
++static size_t xgpon_trimmed_len(const char *buf, size_t count)
++{
++	while (count && isspace((unsigned char)buf[count - 1]))
++		count--;
++	return count;
++}
++
++int xgpon_parse_hex(const char *buf, size_t count, u8 *out, unsigned int n)
++{
++	if (xgpon_trimmed_len(buf, count) != 2 * (size_t)n || hex2bin(out, buf, n))
++		return -EINVAL;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(xgpon_parse_hex);
++
++int xgpon_parse_identity(const char *buf, size_t count, u8 *out, unsigned int n)
++{
++	if (sysfs_streq(buf, "default"))
++		return XGPON_IDENT_DEFAULT;
++	if (sysfs_streq(buf, "none"))
++		return XGPON_IDENT_NONE;
++	return xgpon_parse_hex(buf, count, out, n) ?: XGPON_IDENT_VALUE;
++}
++EXPORT_SYMBOL_GPL(xgpon_parse_identity);
++
++/* 一条 alloc:gem:vlan:pbit[:组播]；字段只许十进制与十六进制数字（不接受符号、0x 前缀与空白，主机与内核的 sscanf 在这些上不一致） */
++static int xgpon_parse_one_path(const char *tok, size_t len, struct xgpon_data_path *path)
++{
++	unsigned int alloc_id, gem_id, vlan_id, pbit, mcast = 0;
++	char s[48];
++	int fields, used = 0;
++	size_t i;
++
++	if (!len || len >= sizeof(s))
++		return -EINVAL;
++	for (i = 0; i < len; i++)
++		if (!isxdigit((unsigned char)tok[i]) && tok[i] != ':')
++			return -EINVAL;
++	memcpy(s, tok, len);
++	s[len] = '\0';
++	fields = sscanf(s, "%u:%u:%u:%x:%u%n", &alloc_id, &gem_id, &vlan_id, &pbit, &mcast, &used);
++	if (fields != 5 || s[used]) {
++		/* 四个字段的旧写法是单播 */
++		mcast = 0;
++		used = 0;
++		fields = sscanf(s, "%u:%u:%u:%x%n", &alloc_id, &gem_id, &vlan_id, &pbit, &used);
++		if (fields != 4 || s[used])
++			return -EINVAL;
++	}
++	if (mcast > 1 || (!mcast && alloc_id > 0x3fff) || (mcast && alloc_id != XGPON_MCAST_ALLOC_ID) ||
++	    gem_id > 0xffff || (vlan_id > 4094 && vlan_id != XGPON_VID_ANY) || !pbit || pbit > 0xff)
++		return -EINVAL;
++	path->alloc_id = alloc_id;
++	path->gem_id = gem_id;
++	path->vlan_id = vlan_id;
++	path->pbit_mask = pbit;
++	path->multicast = mcast;
++	return 0;
++}
++
++int xgpon_parse_data_path(const char *buf, size_t count, struct xgpon_data_path *paths)
++{
++	size_t len = xgpon_trimmed_len(buf, count), pos, end;
++	unsigned int n = 0, i, j, alloc_id, gem_id;
++	int used = 0;
++
++	if (sysfs_streq(buf, "clear"))
++		return 0;
++	if (len > 8 && !strncmp(buf, "replace ", 8)) {
++		for (pos = 8; pos < len; pos = end) {
++			while (pos < len && isspace((unsigned char)buf[pos]))
++				pos++;
++			for (end = pos; end < len && !isspace((unsigned char)buf[end]); end++)
++				;
++			if (end == pos)
++				break;
++			if (n == XGPON_DATA_PATHS_MAX || xgpon_parse_one_path(buf + pos, end - pos, &paths[n]))
++				return -EINVAL;
++			n++;
++		}
++		if (!n)
++			return -EINVAL;
++		/* 单播路径之间：同一 VLAN 且 P 位掩码相交就分不清去哪个 GEM（airoha-xpon 的 replace_data_paths 同样拒绝） */
++		for (i = 0; i < n; i++)
++			for (j = 0; !paths[i].multicast && j < i; j++)
++				if (!paths[j].multicast && paths[i].vlan_id == paths[j].vlan_id &&
++				    (paths[i].pbit_mask & paths[j].pbit_mask))
++					return -EINVAL;
++		return n;
++	}
++	/* 旧写法 "alloc gem"：一条不限 VLAN、全部 P 位的单播路径 */
++	for (i = 0; i < len; i++)
++		if (!isdigit((unsigned char)buf[i]) && buf[i] != ' ')
++			return -EINVAL;
++	if (sscanf(buf, "%u %u%n", &alloc_id, &gem_id, &used) != 2 || (size_t)used != len ||
++	    alloc_id > 0x3fff || gem_id > 0xffff)
++		return -EINVAL;
++	paths[0].alloc_id = alloc_id;
++	paths[0].gem_id = gem_id;
++	paths[0].vlan_id = XGPON_VID_ANY;
++	paths[0].pbit_mask = 0xff;
++	paths[0].multicast = false;
++	return 1;
++}
++EXPORT_SYMBOL_GPL(xgpon_parse_data_path);
++
++static u32 xgpon_fnv1a(u32 h, unsigned int v, unsigned int bytes)
++{
++	while (bytes--) {
++		h = (h ^ (v & 0xff)) * 0x01000193;
++		v >>= 8;
++	}
++	return h;
++}
++
++u32 xgpon_data_path_digest(const struct xgpon_data_path *paths, int n)
++{
++	u32 h = xgpon_fnv1a(0x811c9dc5, n, 1);
++	int i;
++
++	for (i = 0; i < n; i++) {
++		h = xgpon_fnv1a(h, paths[i].alloc_id, 2);
++		h = xgpon_fnv1a(h, paths[i].gem_id, 2);
++		h = xgpon_fnv1a(h, paths[i].vlan_id, 2);
++		h = xgpon_fnv1a(h, paths[i].pbit_mask, 1);
++		h = xgpon_fnv1a(h, paths[i].multicast, 1);
++	}
++	return h ?: 1;
++}
++EXPORT_SYMBOL_GPL(xgpon_data_path_digest);
++
++#ifdef __KERNEL__
++
++/* ---- 链路状态与 omci%d 的收发 ---- */
++
++/*
++ * 发送队列里每一帧记下：入队时的 OMCC（出队时 OMCI 通道已换了一轮就丢掉）、换钥的轮次 gen、MIC 是不是用这一轮的新钥算的、
++ * 是不是起用新钥的那条 AVC（它没交给硬件就按没发出处理）。
++ */
++struct xgpon_omci_cb {
++	u32 gen;
++	u16 omcc;
++	bool new_key;
++	bool switch_avc;
++};
++
++static struct xgpon_omci_cb *xgpon_omci_cb(struct sk_buff *skb)
++{
++	BUILD_BUG_ON(sizeof(struct xgpon_omci_cb) > sizeof(skb->cb));
++	return (struct xgpon_omci_cb *)skb->cb;
++}
++
++static struct xgpon_onu *xgpon_netdev_onu(const struct net_device *ndev)
++{
++	return *(struct xgpon_onu **)netdev_priv(ndev);
++}
++
++static void xgpon_set_carrier(struct net_device *ndev, bool on)
++{
++	if (on == netif_carrier_ok(ndev))
++		return;
++	if (on) {
++		netif_carrier_on(ndev);
++		netif_wake_queue(ndev);
++	} else {
++		netif_carrier_off(ndev);
++	}
++}
++
++/* 换钥的确认与丢弃要拿 MAC 驱动的锁，交给 key_work 去做（发送路径与工作队列里都不拿那把锁） */
++static void xgpon_onu_key_event(struct xgpon_onu *onu, int event, u32 gen)
++{
++	spin_lock_bh(&onu->link_lock);
++	onu->key_evt = event;
++	onu->key_evt_gen = gen;
++	spin_unlock_bh(&onu->link_lock);
++	schedule_work(&onu->key_work);
++}
++
++/*
++ * 已入队的一帧确定没交给硬件（ret 是 omci_tx 确定没交的返回值，出队或断开时被丢用 -ECANCELED）就丢掉。它若是起用新钥的那条 AVC，按没发出处理：
++ * OLT 收不到它就不会换钥，本 ONU 撤回确认、回到旧钥、新钥丢掉，队列里用这一轮新钥算了 MIC 的帧也不再发（xgpon_omci_tx_work 查 abort_gen），
++ * 并让状态机丢掉同一轮记下的 PLOAM_IK、KEK。
++ */
++static void xgpon_omci_discard(struct xgpon_onu *onu, struct sk_buff *skb, struct net_device *ndev,
++			       int ret)
++{
++	struct xgpon_omci_cb *cb = xgpon_omci_cb(skb);
++	bool lost = false;
++
++	DEV_STATS_INC(ndev, tx_dropped);
++	if (cb->switch_avc) {
++		spin_lock_bh(&onu->link_lock);
++		lost = xgpon_omci_switch_avc_done(&onu->keys, onu->ploam, &onu->stats, cb->gen, ret);
++		if (lost) {
++			onu->abort_valid = true;
++			onu->abort_gen = cb->gen;
++		}
++		spin_unlock_bh(&onu->link_lock);
++	}
++	if (lost) {
++		netdev_warn(ndev, "OMCI authentication AVC not sent: back to the old OMCI_IK, new keys dropped\n");
++		xgpon_onu_key_event(onu, XGPON_KEYS_DROP, cb->gen);
++	}
++	dev_kfree_skb_any(skb);
++}
++
++static void xgpon_omci_purge(struct xgpon_onu *onu, struct net_device *ndev)
++{
++	struct sk_buff *skb;
++
++	while ((skb = skb_dequeue(&onu->txq)))
++		xgpon_omci_discard(onu, skb, ndev, -ECANCELED);
++}
++
++void xgpon_onu_sync(struct xgpon_onu *onu, bool tx_allowed)
++{
++	struct xgpon_ploam *p = onu->ploam;
++	bool ready = onu->ploam_live && xgpon_omci_ready(p, tx_allowed), was;
++	struct net_device *omci = onu->omci;
++
++	if (!omci)
++		return;
++	spin_lock_bh(&onu->link_lock);
++	was = onu->omci_ready;
++	onu->omci_ready = ready;
++	onu->omcc = ready ? p->onu_id : XGPON_ONU_ID_BROADCAST;
++	if (onu->ploam_live)
++		xgpon_omci_keys_load(&onu->keys, p);
++	else
++		memzero_explicit(&onu->keys, sizeof(onu->keys));
++	spin_unlock_bh(&onu->link_lock);
++	/* 激活的新一轮：data_path 被拒的去重重新开始，下一轮同一组路径被拒时再首报 */
++	if (onu->ploam_live && xgpon_activation_renewed(&onu->dp_gen, p))
++		WRITE_ONCE(onu->dp_refused, 0);
++	if (was && !ready)
++		xgpon_omci_purge(onu, omci);
++	if (ready != netif_carrier_ok(omci))
++		dev_info(onu->dev, "OMCI channel %s (%s, ONU-ID %u)\n", ready ? "up" : "down",
++			 onu->ploam_live ? xgpon_ploam_state_name(p->state) : "not started",
++			 onu->ploam_live ? p->onu_id : XGPON_ONU_ID_BROADCAST);
++	xgpon_set_carrier(omci, ready);
++	/* 数据通道（GEM ↔ NP）在 I 步，配置好之前 pon%d 不报 carrier */
++	xgpon_set_carrier(onu->pon, xgpon_pon_carrier(ready, false));
++}
++EXPORT_SYMBOL_GPL(xgpon_onu_sync);
++
++/* 通道不可用时无条件等：每个调用者返回时都成立（工作队列空闲时 flush_work 立即返回） */
++void xgpon_onu_flush(struct xgpon_onu *onu)
++{
++	if (smp_load_acquire(&onu->works_ready) && !READ_ONCE(onu->omci_ready))
++		flush_work(&onu->tx_work);
++}
++EXPORT_SYMBOL_GPL(xgpon_onu_flush);
++
++void xgpon_onu_ploam_live(struct xgpon_onu *onu)
++{
++	const struct xgpon_onu_identity *id = &onu->pending;
++
++	onu->ploam_live = true;
++	xgpon_ploam_set_identity(onu->ploam, id->sn_set ? id->sn : NULL, id->regid);
++}
++EXPORT_SYMBOL_GPL(xgpon_onu_ploam_live);
++
++/*
++ * omci%d 的发送：校验长度、去掉用户态带的 MIC；sw_mic 时按这一刻该用的 OMCI_IK（§15.8.2 的换钥在这里按报文推进）追加 MIC，
++ * 钥匙在入队时就定下，装钥前后入队的帧各用各的钥。CMAC 不睡；交给硬件的那一步（ZX279133 经 NPPT，会睡）留给工作队列。
++ * OMCI 通道不可用时丢弃并计数（carrier off 时 qdisc 已经在前面丢了，这里接住 carrier 切换的窗口）；丢的若是会推进换钥的 AVC，按没发出处理。
++ */
++static netdev_tx_t xgpon_omci_xmit(struct sk_buff *skb, struct net_device *ndev)
++{
++	struct xgpon_onu *onu = xgpon_netdev_onu(ndev);
++	int len, event = XGPON_KEYS_NONE;
++	bool ready, new_key = false, lost = false;
++	u8 ik[XGPON_KEY_LEN];
++	struct xgpon_omci_cb *cb;
++	const u8 *key;
++	u32 gen;
++	u16 omcc;
++
++	if (skb_linearize(skb))
++		goto drop;
++	len = xgpon_omci_tx_len(skb->data, skb->len);
++	if (len < 0) {
++		DEV_STATS_INC(ndev, tx_errors);
++		if (len == -E2BIG) {
++			spin_lock(&onu->link_lock);
++			onu->stats.tx_oversize++;
++			spin_unlock(&onu->link_lock);
++			net_warn_ratelimited("%s: OMCI of %u bytes exceeds G.988 (at most %u content bytes, %u bytes with the MIC), dropped\n",
++					     netdev_name(ndev), skb->len, XGPON_OMCI_MAX_CONTENTS,
++					     XGPON_OMCI_MAX_LEN);
++		}
++		goto drop;
++	}
++	if (pskb_trim(skb, len))
++		goto drop;
++	if (onu->ops->sw_mic) {
++		int need = XGPON_OMCI_MIC_LEN - skb_tailroom(skb);
++
++		if ((need > 0 || skb_cloned(skb)) &&
++		    pskb_expand_head(skb, 0, max(need, 0), GFP_ATOMIC))
++			goto drop;
++	}
++	spin_lock(&onu->link_lock);
++	ready = onu->omci_ready;
++	omcc = onu->omcc;
++	gen = onu->keys.gen;
++	if (onu->ops->sw_mic && ready) {
++		key = xgpon_omci_keys_tx(&onu->keys, skb->data, len, &event);
++		new_key = onu->keys.next_valid && key == onu->keys.next;
++		memcpy(ik, key, XGPON_KEY_LEN);
++		if (event == XGPON_KEYS_TX_SWITCH)
++			onu->stats.tx_key_switch++;
++		else if (event == XGPON_KEYS_DROP)
++			onu->stats.auth_fail++;
++	} else if (onu->ops->sw_mic && xgpon_omci_keys_switching_avc(&onu->keys, skb->data, len)) {
++		lost = xgpon_omci_keys_lost(&onu->keys, gen);
++		if (lost)
++			onu->stats.avc_lost++;
++	}
++	spin_unlock(&onu->link_lock);
++	if (!ready) {
++		if (lost)
++			xgpon_onu_key_event(onu, XGPON_KEYS_DROP, gen);
++		goto drop;
++	}
++	if (onu->ops->sw_mic) {
++		xgpon_omci_mic(ik, XGPON_DIR_UP, skb->data, len, skb_put(skb, XGPON_OMCI_MIC_LEN));
++		memzero_explicit(ik, sizeof(ik));
++	}
++	if (event == XGPON_KEYS_DROP)
++		xgpon_onu_key_event(onu, XGPON_KEYS_DROP, gen);
++	cb = xgpon_omci_cb(skb);
++	cb->omcc = omcc;
++	cb->gen = gen;
++	cb->new_key = new_key;
++	cb->switch_avc = event == XGPON_KEYS_TX_SWITCH;
++	skb_queue_tail(&onu->txq, skb);
++	if (skb_queue_len(&onu->txq) >= XGPON_OMCI_TXQ_LEN)
++		netif_stop_queue(ndev);
++	schedule_work(&onu->tx_work);
++	return NETDEV_TX_OK;
++
++drop:
++	DEV_STATS_INC(ndev, tx_dropped);
++	dev_kfree_skb_any(skb);
++	return NETDEV_TX_OK;
++}
++
++/*
++ * 出队时再核一次链路：OMCI 通道已断开、换了 OMCC、或这一帧用了已作废那一轮的新钥，就按没发出丢掉；否则交给硬件（可以睡眠）。
++ * 起用新钥的那条 AVC 在交给硬件之前就让状态机确认这一轮（不拿锁写一个字）：omci_tx 等完成要到 20 ms，AVC 可能早已上行、OLT 换了钥，
++ * 紧接着来的 Request_Registration 要能换 PLOAM_IK 与 KEK。确定没交给硬件就撤回确认、按没发出处理；-ETIMEDOUT（可能已发出）保留确认与新钥（xgpon_omci_switch_avc_done）。
++ */
++static void xgpon_omci_tx_work(struct work_struct *work)
++{
++	struct xgpon_onu *onu = container_of(work, struct xgpon_onu, tx_work);
++	struct sk_buff *skb;
++
++	while ((skb = skb_dequeue(&onu->txq))) {
++		struct xgpon_omci_cb *cb = xgpon_omci_cb(skb);
++		struct net_device *ndev = skb->dev;
++		bool ready, aborted;
++		u16 omcc;
++		int ret;
++
++		spin_lock_bh(&onu->link_lock);
++		ready = onu->omci_ready;
++		omcc = onu->omcc;
++		aborted = cb->new_key && onu->abort_valid && cb->gen == onu->abort_gen;
++		spin_unlock_bh(&onu->link_lock);
++		if (!ready || omcc != cb->omcc || aborted) {
++			xgpon_omci_discard(onu, skb, ndev, -ECANCELED);
++			goto wake;
++		}
++		if (cb->switch_avc)
++			xgpon_ploam_confirm_omci_msk(onu->ploam, cb->gen);
++		ret = onu->ops->omci_tx(onu->priv, omcc, skb->data, skb->len);
++		if (!ret) {
++			DEV_STATS_INC(ndev, tx_packets);
++			DEV_STATS_ADD(ndev, tx_bytes, skb->len);
++			consume_skb(skb);
++			goto wake;
++		}
++		DEV_STATS_INC(ndev, tx_errors);
++		if (xgpon_omci_tx_maybe_sent(ret)) {
++			/* -ETIMEDOUT：描述符留在环里，硬件之后仍可能发出；起用新钥的 AVC 保留确认与新钥，记 avc_tx_timeout */
++			if (cb->switch_avc) {
++				spin_lock_bh(&onu->link_lock);
++				xgpon_omci_switch_avc_done(&onu->keys, onu->ploam, &onu->stats, cb->gen, ret);
++				spin_unlock_bh(&onu->link_lock);
++			}
++			dev_warn_ratelimited(onu->dev, "OMCI transmit (%u bytes) not completed in time: %d; it may still go out%s\n",
++					     skb->len, ret, cb->switch_avc ? ", keeping the new OMCI_IK" : "");
++			dev_kfree_skb(skb);
++			goto wake;
++		}
++		dev_warn_ratelimited(onu->dev, "OMCI transmit (%u bytes) failed: %d\n", skb->len, ret);
++		xgpon_omci_discard(onu, skb, ndev, ret);
++wake:
++		if (netif_queue_stopped(ndev) && skb_queue_len(&onu->txq) < XGPON_OMCI_TXQ_LEN / 2)
++			netif_wake_queue(ndev);
++	}
++}
++
++/*
++ * 换钥的丢弃落到状态机（要拿 MAC 驱动的锁，所以不在发送路径里做）：认证失败，或起用新钥的那条 AVC 没发出，让同一轮记下的钥作废。
++ * 按轮次 gen 认，状态机已换了一轮就不动。确认不走这里（xgpon_omci_tx_work 交给硬件之前不拿锁记下）。
++ */
++static void xgpon_onu_key_work(struct work_struct *work)
++{
++	struct xgpon_onu *onu = container_of(work, struct xgpon_onu, key_work);
++	int event;
++	u32 gen;
++
++	spin_lock_bh(&onu->link_lock);
++	event = onu->key_evt;
++	gen = onu->key_evt_gen;
++	onu->key_evt = XGPON_KEYS_NONE;
++	spin_unlock_bh(&onu->link_lock);
++	if (event == XGPON_KEYS_NONE)
++		return;
++	onu->ops->begin(onu->priv);
++	if (onu->ploam_live)
++		xgpon_ploam_drop_omci_msk(onu->ploam, gen);
++	onu->ops->end(onu->priv);
++	dev_info(onu->dev, "keys derived from the OMCI MSK dropped (authentication failed or the switching AVC was not sent)\n");
++}
++
++void xgpon_onu_omci_rx(struct xgpon_onu *onu, struct sk_buff *skb, int port)
++{
++	struct net_device *ndev = onu->omci;
++	int len = -EBADMSG, which = XGPON_KEYS_NONE;
++	bool ready, mismatch;
++	u16 omcc;
++
++	if (skb_linearize(skb)) {
++		DEV_STATS_INC(ndev, rx_dropped);
++		goto drop;
++	}
++	spin_lock_bh(&onu->link_lock);
++	ready = onu->omci_ready;
++	omcc = onu->omcc;
++	mismatch = xgpon_omci_rx_account(&onu->stats, ready, omcc, port);
++	if (ready) {
++		len = onu->ops->sw_mic ? xgpon_omci_keys_rx(&onu->keys, skb->data, skb->len, &which) :
++					 xgpon_omci_rx_len(skb->data, skb->len);
++		if (which == XGPON_KEYS_RX_CUR)
++			onu->stats.rx_key_cur++;
++		else if (which == XGPON_KEYS_RX_NEXT)
++			onu->stats.rx_key_next++;
++		else if (len == -EBADMSG)
++			onu->stats.rx_mic_error++;
++	}
++	spin_unlock_bh(&onu->link_lock);
++	if (mismatch)
++		dev_warn_ratelimited(onu->dev, "downstream OMCI on XGEM port %d, the OMCC is %u (counted, not dropped)\n",
++				     port, omcc);
++	if (!ready || !netif_running(ndev)) {
++		DEV_STATS_INC(ndev, rx_dropped);
++		goto drop;
++	}
++	if (len < 0) {
++		DEV_STATS_INC(ndev, rx_errors);
++		if (len == -EBADMSG)
++			DEV_STATS_INC(ndev, rx_crc_errors);
++		else
++			DEV_STATS_INC(ndev, rx_length_errors);
++		goto drop;
++	}
++	/* 结尾的 MIC 留在报文里交给用户态（airoha-xpon 的收包 ABI） */
++	skb->dev = ndev;
++	skb->protocol = 0;
++	skb->pkt_type = PACKET_HOST;
++	skb_reset_mac_header(skb);
++	skb_reset_network_header(skb);
++	DEV_STATS_INC(ndev, rx_packets);
++	DEV_STATS_ADD(ndev, rx_bytes, skb->len);
++	netif_rx(skb);
++	return;
++
++drop:
++	dev_kfree_skb_any(skb);
++}
++EXPORT_SYMBOL_GPL(xgpon_onu_omci_rx);
++
++static int xgpon_omci_open(struct net_device *ndev)
++{
++	netif_start_queue(ndev);
++	return 0;
++}
++
++static int xgpon_omci_stop(struct net_device *ndev)
++{
++	netif_stop_queue(ndev);
++	xgpon_omci_purge(xgpon_netdev_onu(ndev), ndev);
++	return 0;
++}
++
++/*
++ * iflink 指向 pon%d：airoha-pond 由它找父网口，再读父网口下的 xpon/<属性>。读 pon%d 当前的 ifindex（换了网络命名空间会变）。
++ * omci%d 注册着的整个期间 onu->pon 都有效：pon%d 先于 omci%d 注册、晚于它注销（xgpon_onu_teardown），注销 omci%d 时内核发
++ * RTM_DELLINK、dev_close 发 RTM_NEWLINK，经 dev_get_iflink() 调到这里时 pon 指针仍在。
++ */
++static int xgpon_omci_iflink(const struct net_device *ndev)
++{
++	return READ_ONCE(xgpon_netdev_onu(ndev)->pon->ifindex);
++}
++
++static const struct net_device_ops xgpon_omci_ops = {
++	.ndo_open = xgpon_omci_open,
++	.ndo_stop = xgpon_omci_stop,
++	.ndo_start_xmit = xgpon_omci_xmit,
++	.ndo_get_iflink = xgpon_omci_iflink,
++};
++
++/* 与 airoha-xpon 的 omci%d 相同：AF_PACKET 收发不带合成的链路层头 */
++static void xgpon_omci_setup(struct net_device *ndev)
++{
++	ndev->type = ARPHRD_NONE;
++	ndev->hard_header_len = 0;
++	ndev->addr_len = 0;
++	ndev->mtu = XGPON_OMCI_MAX_LEN;
++	ndev->min_mtu = XGPON_OMCI_HDR_LEN;
++	ndev->max_mtu = XGPON_OMCI_MAX_LEN;
++	ndev->tx_queue_len = XGPON_OMCI_TXQ_LEN;
++	ndev->flags = IFF_POINTOPOINT | IFF_NOARP;
++	ndev->netdev_ops = &xgpon_omci_ops;
++}
++
++/* pon%d：GEM 与 NP 之间的数据面是 I 步，现在发出的帧丢弃并计数 */
++static netdev_tx_t xgpon_pon_xmit(struct sk_buff *skb, struct net_device *ndev)
++{
++	DEV_STATS_INC(ndev, tx_dropped);
++	dev_kfree_skb_any(skb);
++	return NETDEV_TX_OK;
++}
++
++static int xgpon_pon_open(struct net_device *ndev)
++{
++	netif_start_queue(ndev);
++	return 0;
++}
++
++static int xgpon_pon_stop(struct net_device *ndev)
++{
++	netif_stop_queue(ndev);
++	return 0;
++}
++
++static const struct net_device_ops xgpon_pon_ops = {
++	.ndo_open = xgpon_pon_open,
++	.ndo_stop = xgpon_pon_stop,
++	.ndo_start_xmit = xgpon_pon_xmit,
++	.ndo_set_mac_address = eth_mac_addr,
++	.ndo_validate_addr = eth_validate_addr,
++};
++
++static void xgpon_pon_setup(struct net_device *ndev)
++{
++	ether_setup(ndev);
++	ndev->netdev_ops = &xgpon_pon_ops;
++}
++
++/* ---- 属性组 ---- */
++
++static struct xgpon_onu *xgpon_attr_onu(struct device_attribute *attr)
++{
++	return container_of(attr, struct dev_ext_attribute, attr)->var;
++}
++
++static void xgpon_onu_begin(struct xgpon_onu *onu)
++{
++	onu->ops->begin(onu->priv);
++}
++
++static void xgpon_onu_end(struct xgpon_onu *onu)
++{
++	onu->ops->end(onu->priv);
++}
++
++/* 把用户态写入的身份交给状态机（持锁）；O4–O6 里换了的身份要等下一轮激活 */
++static void xgpon_onu_apply_identity(struct xgpon_onu *onu)
++{
++	const struct xgpon_onu_identity *id = &onu->pending;
++
++	if (!onu->ploam_live)
++		return;
++	if (!xgpon_ploam_set_identity(onu->ploam, id->sn_set ? id->sn : NULL, id->regid))
++		dev_info(onu->dev, "identity takes effect from the next activation (now %s)\n",
++			 xgpon_ploam_state_name(onu->ploam->state));
++}
++
++static ssize_t serial_number_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct xgpon_onu *onu = xgpon_attr_onu(attr);
++	struct xgpon_onu_identity id;
++
++	xgpon_onu_begin(onu);
++	id = onu->pending;
++	xgpon_onu_end(onu);
++	if (!id.sn_set)
++		return sysfs_emit(buf, "none\n");
++	return sysfs_emit(buf, "%*phN\n", XGPON_SN_LEN, id.sn);
++}
++
++/* 写 16 位十六进制（Vendor-ID 4 字节 + VSSN 4 字节）、"default" 或 "none"；值不进日志 */
++static ssize_t serial_number_store(struct device *dev, struct device_attribute *attr,
++				   const char *buf, size_t count)
++{
++	struct xgpon_onu *onu = xgpon_attr_onu(attr);
++	u8 sn[XGPON_SN_LEN];
++	int kind = xgpon_parse_identity(buf, count, sn, XGPON_SN_LEN);
++
++	if (kind < 0)
++		return kind;
++	xgpon_onu_begin(onu);
++	if (kind == XGPON_IDENT_VALUE) {
++		onu->pending.sn_set = true;
++		memcpy(onu->pending.sn, sn, XGPON_SN_LEN);
++	} else if (kind == XGPON_IDENT_DEFAULT) {
++		onu->pending.sn_set = onu->defaults.sn_set;
++		memcpy(onu->pending.sn, onu->defaults.sn, XGPON_SN_LEN);
++	} else {
++		onu->pending.sn_set = false;
++		memset(onu->pending.sn, 0, XGPON_SN_LEN);
++	}
++	xgpon_onu_apply_identity(onu);
++	xgpon_onu_end(onu);
++	return count;
++}
++
++static ssize_t registration_id_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct xgpon_onu *onu = xgpon_attr_onu(attr);
++	struct xgpon_onu_identity id;
++	ssize_t n;
++
++	xgpon_onu_begin(onu);
++	id = onu->pending;
++	xgpon_onu_end(onu);
++	if (!id.regid_set)
++		n = sysfs_emit(buf, "default-zero\n");
++	else
++		n = sysfs_emit(buf, "%*phN\n", XGPON_REGID_LEN, id.regid);
++	memzero_explicit(&id, sizeof(id));
++	return n;
++}
++
++/* 写 72 位十六进制、"default" 或 "none"（全 0，G.987.3 的未配置）；值不进日志 */
++static ssize_t registration_id_store(struct device *dev, struct device_attribute *attr,
++				     const char *buf, size_t count)
++{
++	struct xgpon_onu *onu = xgpon_attr_onu(attr);
++	u8 regid[XGPON_REGID_LEN];
++	int kind = xgpon_parse_identity(buf, count, regid, XGPON_REGID_LEN);
++
++	if (kind < 0)
++		return kind;
++	xgpon_onu_begin(onu);
++	if (kind == XGPON_IDENT_VALUE) {
++		onu->pending.regid_set = true;
++		memcpy(onu->pending.regid, regid, XGPON_REGID_LEN);
++	} else if (kind == XGPON_IDENT_DEFAULT) {
++		onu->pending.regid_set = onu->defaults.regid_set;
++		memcpy(onu->pending.regid, onu->defaults.regid, XGPON_REGID_LEN);
++	} else {
++		onu->pending.regid_set = false;
++		memset(onu->pending.regid, 0, XGPON_REGID_LEN);
++	}
++	xgpon_onu_apply_identity(onu);
++	xgpon_onu_end(onu);
++	memzero_explicit(regid, sizeof(regid));
++	return count;
++}
++
++/* 本轮激活在用的 SN（PLOAM 与 OMCI 认证要用同一个）；状态机没起来或没配置时 "none" */
++static ssize_t active_serial_number_show(struct device *dev, struct device_attribute *attr,
++					 char *buf)
++{
++	struct xgpon_onu *onu = xgpon_attr_onu(attr);
++	u8 sn[XGPON_SN_LEN];
++	bool set;
++
++	xgpon_onu_begin(onu);
++	set = onu->ploam_live && onu->ploam->identity;
++	if (set)
++		memcpy(sn, onu->ploam->sn, XGPON_SN_LEN);
++	xgpon_onu_end(onu);
++	if (!set)
++		return sysfs_emit(buf, "none\n");
++	return sysfs_emit(buf, "%*phN\n", XGPON_SN_LEN, sn);
++}
++
++/* 写 32 位十六进制：OMCI 增强安全给出的 MSK；不在 O5 时 -ENOLINK（xgpon_ploam_set_omci_msk） */
++static ssize_t omci_msk_store(struct device *dev, struct device_attribute *attr,
++			      const char *buf, size_t count)
++{
++	struct xgpon_onu *onu = xgpon_attr_onu(attr);
++	u8 msk[XGPON_KEY_LEN];
++	int ret = xgpon_parse_hex(buf, count, msk, XGPON_KEY_LEN);
++
++	if (ret)
++		return ret;
++	xgpon_onu_begin(onu);
++	ret = onu->ploam_live ? xgpon_ploam_set_omci_msk(onu->ploam, msk) : -ENOLINK;
++	xgpon_onu_end(onu);
++	memzero_explicit(msk, sizeof(msk));
++	if (ret)
++		return ret;
++	dev_info(onu->dev, "OMCI MSK installed: new keys derived; OMCI_IK switches with the ONU authentication status AVC, PLOAM_IK and KEK after the next Request_Registration once that AVC has been sent\n");
++	return count;
++}
++
++/* 数据通道（GEM ↔ NP）在 I 步：没有配置好的路径 */
++static ssize_t data_path_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "configured=0 count=0 pending=0\n");
++}
++
++/*
++ * 写法照 airoha-xpon（xgpon_parse_data_path）。格式不对 -EINVAL；"clear" 成功（本来就没有）；
++ * 合格的路径 -EOPNOTSUPP：数据面在 I 步，不先收下再说（airoha-pond 遇到 -EAGAIN 会当作“等 Alloc-ID”、遇到成功会当作已生效，都不实）。
++ */
++static ssize_t data_path_store(struct device *dev, struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct xgpon_onu *onu = xgpon_attr_onu(attr);
++	struct xgpon_data_path paths[XGPON_DATA_PATHS_MAX];
++	int n = xgpon_parse_data_path(buf, count, paths);
++	u32 digest;
++
++	if (n < 0)
++		return n;
++	if (!n) {
++		/* clear 之后同一组路径再被拒时重新首报 */
++		WRITE_ONCE(onu->dp_refused, 0);
++		return count;
++	}
++	/* airoha-pond 每处理一条 OMCI 请求都重写一次 data_path：同一组路径只在第一次被拒时告警 */
++	digest = xgpon_data_path_digest(paths, n);
++	if (xchg(&onu->dp_refused, digest) != digest)
++		dev_info_ratelimited(dev, "data path request with %d path(s) refused: the GEM data plane is not implemented (the same paths again are logged at debug level)\n", n);
++	else
++		dev_dbg(dev, "data path request with %d path(s) refused again\n", n);
++	return -EOPNOTSUPP;
++}
++
++static ssize_t service_ready_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct xgpon_onu *onu = xgpon_attr_onu(attr);
++
++	return sysfs_emit(buf, "%d\n", READ_ONCE(onu->service_ready));
++}
++
++/* 写 1 要 O5 且数据通道配置好（现在没有数据通道，恒 -ENOLINK）；写 0 总是接受 */
++static ssize_t service_ready_store(struct device *dev, struct device_attribute *attr,
++				   const char *buf, size_t count)
++{
++	struct xgpon_onu *onu = xgpon_attr_onu(attr);
++	bool ready;
++	int ret = kstrtobool(buf, &ready);
++
++	if (ret)
++		return ret;
++	xgpon_onu_begin(onu);
++	ret = onu->ploam_live ? xgpon_service_ready_check(onu->ploam, false, ready) :
++				(ready ? -ENOLINK : 0);
++	if (!ret)
++		WRITE_ONCE(onu->service_ready, ready);
++	xgpon_onu_end(onu);
++	return ret ?: count;
++}
++
++/* OMCI 通道与换钥的现状和计数（本层自己的观测项，airoha-xpon 没有） */
++static ssize_t omci_state_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct xgpon_onu *onu = xgpon_attr_onu(attr);
++	struct xgpon_onu_stats st;
++	const char *keys;
++	bool ready, tx_next, rx_next;
++	u16 omcc;
++
++	spin_lock_bh(&onu->link_lock);
++	ready = onu->omci_ready;
++	omcc = onu->omcc;
++	keys = !onu->keys.loaded ? "none" : onu->keys.next_valid ? "switching" : "single";
++	tx_next = onu->keys.next_valid && onu->keys.tx_next;
++	rx_next = onu->keys.next_valid && onu->keys.rx_next;
++	st = onu->stats;
++	spin_unlock_bh(&onu->link_lock);
++	return sysfs_emit(buf, "ready=%d omcc=%u keys=%s tx_next=%d rx_next=%d tx_key_switch=%u auth_fail=%u avc_lost=%u avc_tx_timeout=%u tx_oversize=%u rx_frames=%u rx_port_mismatch=%u rx_key_cur=%u rx_key_next=%u rx_mic_error=%u\n",
++			  ready, omcc, keys, tx_next, rx_next, st.tx_key_switch, st.auth_fail,
++			  st.avc_lost, st.avc_tx_timeout, st.tx_oversize, st.rx_frames,
++			  st.rx_port_mismatch, st.rx_key_cur, st.rx_key_next, st.rx_mic_error);
++}
++
++static void xgpon_onu_attr(struct xgpon_onu *onu, unsigned int i, const char *name, umode_t mode,
++			   ssize_t (*show)(struct device *, struct device_attribute *, char *),
++			   ssize_t (*store)(struct device *, struct device_attribute *,
++					    const char *, size_t))
++{
++	struct dev_ext_attribute *a = &onu->attrs[i];
++
++	sysfs_attr_init(&a->attr.attr);
++	a->attr.attr.name = name;
++	a->attr.attr.mode = mode;
++	a->attr.show = show;
++	a->attr.store = store;
++	a->var = onu;
++	onu->attr_list[i] = &a->attr.attr;
++}
++
++/* ---- 注册与拆除 ---- */
++
++/*
++ * 先在 MAC 驱动的锁里摘下 omci%d：此后中断、定时器等事件路径上的 xgpon_onu_sync() 见它为空就返回，也就不再碰 pon%d。
++ * 再注销 omci%d（停发送；注销途中内核经 ndo_get_iflink 读 pon%d 的 ifindex，pon 指针这时仍有效）、等两个工作队列，最后注销 pon%d 再清指针。
++ */
++static void xgpon_onu_teardown(void *data)
++{
++	struct xgpon_onu *onu = data;
++	struct net_device *pon = onu->pon, *omci;
++
++	onu->ops->begin(onu->priv);
++	omci = onu->omci;
++	onu->omci = NULL;
++	onu->ops->end(onu->priv);
++	if (pon)
++		sysfs_remove_link(&pon->dev.kobj, "xpon");
++	if (omci)
++		unregister_netdev(omci);
++	cancel_work_sync(&onu->tx_work);
++	cancel_work_sync(&onu->key_work);
++	skb_queue_purge(&onu->txq);
++	if (omci)
++		free_netdev(omci);
++	if (pon) {
++		unregister_netdev(pon);
++		free_netdev(pon);
++		onu->pon = NULL;
++	}
++}
++
++static struct net_device *xgpon_onu_netdev(struct xgpon_onu *onu, const char *name,
++					   void (*setup)(struct net_device *))
++{
++	struct net_device *ndev = alloc_netdev(sizeof(struct xgpon_onu *), name, NET_NAME_ENUM, setup);
++
++	if (!ndev)
++		return NULL;
++	*(struct xgpon_onu **)netdev_priv(ndev) = onu;
++	SET_NETDEV_DEV(ndev, onu->dev);
++	netif_carrier_off(ndev);
++	return ndev;
++}
++
++int xgpon_onu_register(struct xgpon_onu *onu, struct device *dev, struct xgpon_ploam *ploam,
++		       const struct xgpon_onu_ops *ops, void *priv,
++		       const struct xgpon_onu_identity *defaults)
++{
++	struct net_device *ndev;
++	int ret;
++
++	onu->dev = dev;
++	onu->ploam = ploam;
++	onu->ops = ops;
++	onu->priv = priv;
++	if (defaults)
++		onu->defaults = *defaults;
++	onu->pending = onu->defaults;
++	onu->omcc = XGPON_ONU_ID_BROADCAST;
++	spin_lock_init(&onu->link_lock);
++	skb_queue_head_init(&onu->txq);
++	INIT_WORK(&onu->tx_work, xgpon_omci_tx_work);
++	INIT_WORK(&onu->key_work, xgpon_onu_key_work);
++	smp_store_release(&onu->works_ready, true);
++	ret = devm_add_action_or_reset(dev, xgpon_onu_teardown, onu);
++	if (ret)
++		return ret;
++
++	/* 网口注册成功之后才记进 onu：拆除只碰注册过的 */
++	ndev = xgpon_onu_netdev(onu, "pon%d", xgpon_pon_setup);
++	if (!ndev)
++		return -ENOMEM;
++	ret = of_get_ethdev_address(dev->of_node, ndev);
++	if (ret == -EPROBE_DEFER) {
++		free_netdev(ndev);
++		return ret;
++	}
++	if (ret)
++		eth_hw_addr_random(ndev);
++	ret = register_netdev(ndev);
++	if (ret) {
++		free_netdev(ndev);
++		return dev_err_probe(dev, ret, "register pon netdev\n");
++	}
++	onu->pon = ndev;
++	ndev = xgpon_onu_netdev(onu, "omci%d", xgpon_omci_setup);
++	if (!ndev)
++		return -ENOMEM;
++	ret = register_netdev(ndev);
++	if (ret) {
++		free_netdev(ndev);
++		return dev_err_probe(dev, ret, "register OMCI netdev\n");
++	}
++	onu->omci = ndev;
++	ret = sysfs_create_link(&onu->pon->dev.kobj, &dev->kobj, "xpon");
++	if (ret)
++		return ret;
++
++	xgpon_onu_attr(onu, 0, "serial_number", 0600, serial_number_show, serial_number_store);
++	xgpon_onu_attr(onu, 1, "registration_id", 0600, registration_id_show, registration_id_store);
++	xgpon_onu_attr(onu, 2, "active_serial_number", 0444, active_serial_number_show, NULL);
++	xgpon_onu_attr(onu, 3, "omci_msk", 0200, NULL, omci_msk_store);
++	xgpon_onu_attr(onu, 4, "data_path", 0644, data_path_show, data_path_store);
++	xgpon_onu_attr(onu, 5, "service_ready", 0644, service_ready_show, service_ready_store);
++	xgpon_onu_attr(onu, 6, "omci_state", 0444, omci_state_show, NULL);
++	onu->attr_list[ARRAY_SIZE(onu->attrs)] = NULL;
++	onu->group.attrs = onu->attr_list;
++	ret = devm_device_add_group(dev, &onu->group);
++	if (ret)
++		return ret;
++	dev_info(dev, "%s (data plane not implemented) and OMCI raw-PDU interface %s registered; carrier off until O5 and armed\n",
++		 netdev_name(onu->pon), netdev_name(onu->omci));
++	return 0;
++}
++EXPORT_SYMBOL_GPL(xgpon_onu_register);
++
++MODULE_DESCRIPTION("XG-PON ONU userspace interface: PON and OMCI netdevs, xpon attributes");
++MODULE_LICENSE("GPL");
++#endif
+--- /dev/null
++++ b/include/linux/xgpon_onu.h
+@@ -0,0 +1,252 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * XG-PON ONU 给用户态的接口：PON 网口 pon%d、OMCI 网口 omci%d，以及经 pon%d 下的 xpon 链接可达的属性组。
++ *
++ * ABI 照 Airoha 一线的 OMCI 引擎 airoha-pond 对它的内核驱动 airoha-xpon 的用法（pbs05-openwrt-pon-userspace、pbs05-openwrt-pon-drivers），让 airoha-pond 不改就能跑：
++ *  - omci%d：ARPHRD_NONE、没有链路层头、MTU 1980，iflink 指向 pon%d；经 AF_PACKET 收发原始 OMCI PDU（从 Transaction Correlation Identifier 起）。
++ *    发：基线 44 或 48 字节、扩展按头里的内容长度，带不带结尾 4 字节 MIC 都收，先去掉 MIC，再由本层（ops->sw_mic）在 ndo_start_xmit 里按当时该用的 OMCI_IK 重算；
++ *    收：结尾的 MIC 留给用户态；本层算 MIC 的（ops->sw_mic）先在内核里核对，不对的丢掉。
++ *    OMCI 增强安全之后的换钥照 G.987.3 §15.8.2、§15.8.3：上行从 ONU 报“认证成功”的 ONU authentication status AVC 起用新 OMCI_IK，下行新旧两把都核、新钥核过一帧之后只认新钥（xgpon_omci_keys_*）。
++ *    O5、OMCC 已建（ONU-ID 已分配）、本轮的 OMCI_IK 已派生、MAC 驱动放行了发射，四条都满足才 carrier on；否则发出的帧丢弃并计数。
++ *  - pon%d：数据面的网口；GEM 与 NP 之间的收发是下一步（docs/15 §7 的 I 步），现在发送丢弃并计数，数据通道配置好之前 carrier off。
++ *  - 属性组（在 MAC 设备上，pon%d/xpon 指向它）：serial_number、registration_id（本地写入的身份，按激活的轮次生效）、active_serial_number（本轮在用的 SN）、
++ *    omci_msk（OMCI 增强安全的 MSK，只在 O5 接受）、data_path、service_ready（数据面没做之前如实报告没有）。
++ * 协议状态在 struct xgpon_ploam（xgpon_ploam.h）里，由 MAC 驱动的锁串行化；本层碰它都经 ops->begin、ops->end。
++ * 报文长度与 MIC、链路判定、sysfs 写入的解析是纯函数，主机侧测试（zte-f7615mv3 的 tools/openwrt/omci-hosttest.sh）直接编译；网口与 sysfs 只在内核里。
++ */
++#ifndef _LINUX_XGPON_ONU_H
++#define _LINUX_XGPON_ONU_H
++
++#ifdef __KERNEL__
++#include <linux/device.h>
++#include <linux/netdevice.h>
++#include <linux/skbuff.h>
++#include <linux/spinlock.h>
++#include <linux/workqueue.h>
++#include <linux/xgpon_ploam.h>
++#else
++#include <stddef.h>
++#include "linux/xgpon_ploam.h"
++#endif
++
++/* OMCI 报文（G.988 11.2）：基线定长 48 字节（含 MIC）；扩展是 10 字节头 + 至多 1966 字节内容 + MIC，最长 1980 字节 */
++#define XGPON_OMCI_HDR_LEN		10
++#define XGPON_OMCI_BASELINE_LEN		44	/* 不含 MIC */
++#define XGPON_OMCI_MIC_LEN		4
++#define XGPON_OMCI_MAX_LEN		1980	/* 含 MIC */
++#define XGPON_OMCI_MAX_CONTENTS		(XGPON_OMCI_MAX_LEN - XGPON_OMCI_HDR_LEN - XGPON_OMCI_MIC_LEN)
++#define XGPON_OMCI_DEV_BASELINE		0x0a
++#define XGPON_OMCI_DEV_EXTENDED		0x0b
++#define XGPON_OMCI_MT_AVC		0x11	/* Attribute value change：DB、AR、AK 都是 0，MT = 17 */
++#define XGPON_ME_ENHANCED_SECURITY	332	/* G.988 9.13.11 Enhanced security control */
++#define XGPON_ATTR_ONU_AUTH_STATUS	0x0080	/* 属性 9 ONU authentication status 的掩码位 */
++#define XGPON_AUTH_SUCCESS		3	/* ONU authentication status 的值（G.988 9.13.11） */
++#define XGPON_AUTH_FAILURE		4
++/* omci%d 的发送队列：协议是一问一答，32 足够；满了停队列，排空一半再开 */
++#define XGPON_OMCI_TXQ_LEN		32
++
++/* data_path 的一条路径（格式照 airoha-xpon 的 data_path：alloc:gem:vlan:pbit掩码[:组播]） */
++#define XGPON_DATA_PATHS_MAX		32
++#define XGPON_VID_ANY			0xffff	/* 不限 VLAN（airoha-pond 的 DATA_PATH_VLAN_ANY = u16::MAX） */
++#define XGPON_MCAST_ALLOC_ID		0xffff	/* 组播路径没有 Alloc-ID */
++
++struct xgpon_data_path {
++	u16 alloc_id;
++	u16 gem_id;
++	u16 vlan_id;
++	u8 pbit_mask;
++	bool multicast;
++};
++
++/*
++ * OMCI_IK 的换钥过渡（OMCI 一层自己的状态，内核里由 link_lock 保护）：cur 是 OLT 与本 ONU 都在用的钥；next_valid 时 next 是 OMCI 认证派生、还在过渡中的新钥，
++ * tx_next：上行已发出认证成功的 AVC、改用 next；rx_next：下行已有一帧按 next 核过、不再认 cur。两者都到了 next 就成为 cur。gen 是已接手的 xgpon_ploam.omci_ik_gen。
++ */
++struct xgpon_omci_keys {
++	bool loaded;
++	bool next_valid;
++	bool tx_next;
++	bool rx_next;
++	u32 gen;
++	u8 cur[XGPON_KEY_LEN];
++	u8 next[XGPON_KEY_LEN];
++};
++
++/* omci_state 里报的计数（内核里由 link_lock 保护） */
++struct xgpon_onu_stats {
++	u32 tx_key_switch;		/* 认证成功的 AVC：上行改用新 OMCI_IK */
++	u32 auth_fail;			/* 认证失败的 AVC：新钥丢掉 */
++	u32 avc_lost;			/* 起用新钥的 AVC 确定没交给硬件：回到旧钥、新钥丢掉 */
++	u32 avc_tx_timeout;		/* 起用新钥的 AVC 交给硬件后没等到完成（-ETIMEDOUT）：可能仍会发出，确认与新钥保留；真没发出时两边的钥对不上，要靠 G.987.3 §15.8.4 恢复 */
++	u32 tx_oversize;		/* 超过 G.988 上限的扩展报文，拒发 */
++	u32 rx_frames;			/* MAC 驱动交来的下行 OMCI（含随后因通道不可用、长度不对、MIC 不对丢掉的） */
++	u32 rx_port_mismatch;		/* 通道可用时 MAC 报出的 XGEM 端口与 OMCC 不同（只计数、限速告警，帧照常处理） */
++	u32 rx_key_cur;			/* 下行按 cur 核过 */
++	u32 rx_key_next;		/* 下行按过渡中的新钥核过 */
++	u32 rx_mic_error;
++};
++
++/* xgpon_omci_keys_tx/rx 报出的事件与核过的钥 */
++enum {
++	XGPON_KEYS_NONE,
++	XGPON_KEYS_TX_SWITCH,		/* 这条认证成功的 AVC 起上行用新钥 */
++	XGPON_KEYS_DROP,		/* 这条认证失败的 AVC：新钥丢掉 */
++	XGPON_KEYS_RX_CUR,
++	XGPON_KEYS_RX_NEXT,
++};
++
++/* xgpon_parse_identity() 的结果：十六进制值、恢复缺省、清成未配置 */
++enum {
++	XGPON_IDENT_VALUE,
++	XGPON_IDENT_DEFAULT,
++	XGPON_IDENT_NONE,
++};
++
++/* 上行：去掉可选 MIC 之后的 OMCI 长度；超过 G.988 上限 -E2BIG，实际长度与头不符 -EMSGSIZE，设备标识不对 -EPROTONOSUPPORT */
++int xgpon_omci_tx_len(const u8 *pdu, unsigned int len);
++/* 下行：报文必须带 MIC，返回不含 MIC 的长度（硬件已核过 MIC 时用） */
++int xgpon_omci_rx_len(const u8 *frame, unsigned int len);
++/* OMCI MIC = AES-CMAC(OMCI_IK, C_dir ‖ 不含 MIC 的报文) 的前 4 字节 */
++void xgpon_omci_mic(const u8 ik[XGPON_KEY_LEN], u8 dir, const u8 *pdu, unsigned int len,
++		    u8 mic[XGPON_OMCI_MIC_LEN]);
++/* 下行：长度同 xgpon_omci_rx_len()（超限 -E2BIG、不符 -EMSGSIZE），再按 ik 核 MIC（C_dir = 下行），不对返回 -EBADMSG */
++int xgpon_omci_rx_verify(const u8 ik[XGPON_KEY_LEN], const u8 *frame, unsigned int len);
++/* 上行 OMCI（不含 MIC）是 ME 332 上报 ONU authentication status 的 AVC 就返回状态值，不是返回 -1 */
++int xgpon_omci_auth_avc(const u8 *pdu, unsigned int len);
++/* 从状态机取 OMCI_IK（持 MAC 驱动的锁）；omci_ik_gen 没变时不动过渡的进度 */
++void xgpon_omci_keys_load(struct xgpon_omci_keys *k, const struct xgpon_ploam *p);
++/* 上行一条报文用哪把钥（返回指向 k 里的钥），按 §15.8.2 推进过渡；event 是 XGPON_KEYS_NONE、TX_SWITCH 或 DROP */
++const u8 *xgpon_omci_keys_tx(struct xgpon_omci_keys *k, const u8 *pdu, unsigned int len, int *event);
++/* 下行一条报文：按 §15.8.3 核 MIC 并推进过渡，返回不含 MIC 的长度或 -EBADMSG、-EMSGSIZE 等；which 是 XGPON_KEYS_RX_CUR 或 RX_NEXT */
++int xgpon_omci_keys_rx(struct xgpon_omci_keys *k, const u8 *frame, unsigned int len, int *which);
++/* 这条上行报文会不会推进换钥（过渡中、上行还没换，ONU authentication status 报 3 或 4） */
++bool xgpon_omci_keys_switching_avc(const struct xgpon_omci_keys *k, const u8 *pdu, unsigned int len);
++/* 第 gen 轮换钥用的 AVC 没能交给硬件：回到旧钥、新钥丢掉；过渡已结束或不是这一轮时返回 false */
++bool xgpon_omci_keys_lost(struct xgpon_omci_keys *k, u32 gen);
++/* omci_tx 的返回值是不是“交给了硬件或可能已交”（0、-ETIMEDOUT） */
++bool xgpon_omci_tx_maybe_sent(int ret);
++/*
++ * 起用新钥的 AVC 交给硬件之后：确定没交时撤回确认、回到旧钥，新钥确实丢了时记 avc_lost 并返回 true（调用方再丢掉这一轮）；
++ * 0、-ETIMEDOUT 时都保留，返回 false，-ETIMEDOUT 记 avc_tx_timeout
++ */
++bool xgpon_omci_switch_avc_done(struct xgpon_omci_keys *k, struct xgpon_ploam *p,
++				struct xgpon_onu_stats *st, u32 gen, int ret);
++/*
++ * 上次看过之后，激活是否派生了新的一轮密钥（在 MAC 驱动的锁里调；seen 记下看过的 omci_ik_gen）：密钥有效、omci_ik_gen 变了，且不是 OMCI 认证装入的新钥。
++ * 按派生认、不按 O1 或 keys_valid 认：Deactivate_ONU-ID、restart、TO1 到期、改 ONU-ID 都是回 O1 后立即进 O2-3，同一批下行 PLOAM 里紧跟 Burst_Profile 时就在同一个事件里
++ * 重新派生，事件之后的同步看不到中间那一刻；一轮激活也只算一次。
++ */
++bool xgpon_activation_renewed(u32 *seen, const struct xgpon_ploam *p);
++/*
++ * 下行一帧的记账（内核里持 link_lock）：计 rx_frames；通道可用（ready）、MAC 报出了端口（port ≥ 0）且与 OMCC 不同时计 rx_port_mismatch、返回 true。
++ * 端口不一致只告警、不丢：端口与 OMCC 的对应还没在真机上核过（ZX279133 报的是收包描述符字 2 [31:16]）。
++ */
++bool xgpon_omci_rx_account(struct xgpon_onu_stats *st, bool ready, u16 omcc, int port);
++/* OMCI 通道可用（omci%d 的 carrier）：O5、ONU-ID 已分配、本轮密钥已派生、MAC 驱动放行了发射 */
++bool xgpon_omci_ready(const struct xgpon_ploam *p, bool tx_allowed);
++/* pon%d 的 carrier：OMCI 通道可用、数据通道配置好了 */
++bool xgpon_pon_carrier(bool omci_ready, bool data_path_configured);
++/* service_ready 写入：写 1 要 O5 且数据通道配置好了，否则 -ENOLINK；写 0 总是接受 */
++int xgpon_service_ready_check(const struct xgpon_ploam *p, bool data_path_configured, bool ready);
++
++/* sysfs 写入的解析（结尾空白忽略）：恰好 2n 位十六进制，否则 -EINVAL */
++int xgpon_parse_hex(const char *buf, size_t count, u8 *out, unsigned int n);
++/* "default"、"none" 或恰好 2n 位十六进制；返回 XGPON_IDENT_*，否则 -EINVAL */
++int xgpon_parse_identity(const char *buf, size_t count, u8 *out, unsigned int n);
++/*
++ * data_path 写入："clear" 返回 0；"replace <路径>…" 每条 alloc:gem:vlan:pbit掩码[:组播]（十进制，掩码十六进制），旧的两个数 "alloc gem" 是一条不限 VLAN 的单播路径；
++ * 返回路径数。取值照 airoha-xpon：单播 Alloc-ID ≤ 0x3fff、组播的 Alloc-ID 写 0xffff，VLAN ≤ 4094 或 0xffff（不限），掩码 1–0xff，至多 32 条，单播路径之间 VLAN 相同且掩码相交算冲突；不合格返回 -EINVAL。
++ */
++int xgpon_parse_data_path(const char *buf, size_t count, struct xgpon_data_path *paths);
++/* 一组 data_path 的摘要（FNV-1a，按顺序逐字段，不为 0）：数据面没做之前每次写入都被拒，同一组路径只在第一次被拒时告警 */
++u32 xgpon_data_path_digest(const struct xgpon_data_path *paths, int n);
++
++#ifdef __KERNEL__
++
++/*
++ * MAC 驱动与本层的约定：
++ *  - begin/end 是本层碰 struct xgpon_ploam 的临界区；xgpon_onu_sync()、xgpon_onu_ploam_live() 只在 MAC 驱动的这把锁里调用。
++ *  - MAC 驱动每次放锁之后调 xgpon_onu_flush()：OMCI 通道不可用时它等工作队列做完手上那一帧（空闲时立即返回），返回之后只要通道仍不可用就不再有帧交给 omci_tx。
++ *    代价：通道刚断开时调用方可能等一次 omci_tx（ZX279133 上是 NPPT 的设备锁、数据通路锁加最多 20 ms 的完成轮询）。
++ *  - sw_mic = false（硬件算与核 MIC）时，本层不算也不核 MIC，§15.8.2、§15.8.3 的换钥也不做：MAC 驱动要在 end 里看 omci_ik_gen，一变就锁存 omci_ik 与 omci_ik_next
++ *    （omci_ik_next 在 Request_Registration 换过 PLOAM_IK 之后与 drop 时会被清掉，不能等到用时再读），自己按报文换用（可用 xgpon_omci_auth_avc() 认出那条 AVC）。
++ *  - 拆除（devm）之前 MAC 驱动停止调用 xgpon_onu_omci_rx()；拆除在 begin/end 里把网口从本层摘下，此后的 xgpon_onu_sync() 什么也不做。
++ */
++struct xgpon_onu_ops {
++	/*
++	 * 进出协议状态的临界区：begin 拿 MAC 驱动串行化 struct xgpon_ploam 的锁、把流逝的时间推进进状态机；
++	 * end 做事件后的收尾（重排定时器、调 xgpon_onu_sync()）再放锁。
++	 */
++	void (*begin)(void *priv);
++	void (*end)(void *priv);
++	/*
++	 * 发一条上行 OMCI：frame 是完整报文（sw_mic 时已带 MIC），omcc 是 OMCC 的 XGEM Port-ID（= ONU-ID）。
++	 * 在本层的工作队列里调用，可以睡眠，不得拿 MAC 驱动的锁。返回值的约定（xgpon_omci_tx_maybe_sent）：0 是硬件收下了；
++	 * -ETIMEDOUT 是已交给硬件、没等到完成，硬件之后仍可能发出；其他负数必须是确定没交给硬件。起用新钥的 AVC 只在确定没交时回退换钥。
++	 */
++	int (*omci_tx)(void *priv, u16 omcc, const u8 *frame, unsigned int len);
++	/* true：MIC 由本层按 OMCI_IK 在软件里算（发送时追加、收包时核对）并按 §15.8 换钥；false：硬件算（见上面的约定） */
++	bool sw_mic;
++};
++
++struct xgpon_onu_identity {
++	bool sn_set;
++	bool regid_set;
++	u8 sn[XGPON_SN_LEN];
++	u8 regid[XGPON_REGID_LEN];	/* 没配置时全 0（G.987.3 的缺省） */
++};
++
++struct xgpon_onu {
++	struct device *dev;			/* MAC 设备：属性组在它上面 */
++	struct xgpon_ploam *ploam;
++	const struct xgpon_onu_ops *ops;
++	void *priv;
++	bool ploam_live;			/* MAC 驱动已初始化状态机（xgpon_onu_ploam_live） */
++	struct xgpon_onu_identity defaults;	/* 写 "default" 时用的身份 */
++	struct xgpon_onu_identity pending;	/* 用户态写入的身份 */
++	bool service_ready;
++	u32 dp_refused;				/* 上一组被拒的 data_path 的摘要（xgpon_data_path_digest），同一组再被拒只记调试日志；写 clear 与激活的新一轮时清零 */
++	u32 dp_gen;				/* xgpon_activation_renewed 看过的 omci_ik_gen（只在 MAC 驱动的锁里读写） */
++	struct net_device *pon;			/* 先于 omci%d 注册、晚于它注销：omci%d 注册着时一直有效（它的 iflink 读这里） */
++	struct net_device *omci;		/* 只在 MAC 驱动的锁里读写（拆除时先在锁里摘下它，sync 见它为空就返回） */
++	/* 发送与收包路径看的链路状态：xgpon_onu_sync() 在 MAC 驱动的锁里更新，发送、收包路径推进换钥的过渡 */
++	spinlock_t link_lock;
++	bool omci_ready;
++	u16 omcc;
++	struct xgpon_omci_keys keys;
++	struct xgpon_onu_stats stats;
++	int key_evt;				/* 交给 key_work 的事：丢弃第 key_evt_gen 轮的新钥 */
++	u32 key_evt_gen;
++	bool abort_valid;			/* 第 abort_gen 轮换钥用的 AVC 没发出：队列里用了那一轮新钥的帧不再发 */
++	u32 abort_gen;
++	bool works_ready;			/* 工作队列已初始化（flush 只在这之后做） */
++	struct sk_buff_head txq;
++	struct work_struct tx_work;
++	struct work_struct key_work;
++	struct dev_ext_attribute attrs[7];
++	struct attribute *attr_list[8];
++	struct attribute_group group;
++};
++
++/*
++ * 在 MAC 设备上注册 pon%d、omci%d、pon%d/xpon 链接与属性组，拆除挂在 dev 的 devm 上；在 MAC 驱动的 probe 里调用，不碰硬件。
++ * defaults 为 NULL 时缺省身份是未配置。
++ */
++int xgpon_onu_register(struct xgpon_onu *onu, struct device *dev, struct xgpon_ploam *ploam,
++		       const struct xgpon_onu_ops *ops, void *priv,
++		       const struct xgpon_onu_identity *defaults);
++/* MAC 驱动 xgpon_ploam_init() 之后（持锁）调用：此后本层才碰状态机，并把用户态已写入的身份交给它 */
++void xgpon_onu_ploam_live(struct xgpon_onu *onu);
++/* 每个事件之后（持锁）调用：按状态机与放行（tx_allowed）更新链路状态、取钥与两个网口的 carrier；OMCI 通道断开时清掉待发的帧 */
++void xgpon_onu_sync(struct xgpon_onu *onu, bool tx_allowed);
++/* 放锁之后调用：OMCI 通道不可用时等工作队列交完手上那一帧（空闲时立即返回）；可用时立即返回 */
++void xgpon_onu_flush(struct xgpon_onu *onu);
++/*
++ * 收到一帧下行 OMCI（XGEM 的 SDU 原长，带 MIC）：软中断或进程上下文；skb 交给本层。
++ * port 是 MAC 报出的 XGEM Port-ID，报不出给负数；通道可用时与 OMCC 不同计 omci_state 的 rx_port_mismatch 并限速告警，帧照常处理。
++ */
++void xgpon_onu_omci_rx(struct xgpon_onu *onu, struct sk_buff *skb, int port);
++
++#endif
++
++#endif

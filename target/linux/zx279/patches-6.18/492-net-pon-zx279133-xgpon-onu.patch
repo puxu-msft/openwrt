@@ -1,0 +1,519 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] net: pon: zx279133-xgpon：接上 xgpon_onu（pon%d、omci%d、xpon 属性组），上行 OMCI 经 NPPT 发
+
+把 490 的用户态接口接到 ZX279133 的 XG-PON MAC 驱动（489）：
+- xgpon_onu 的 ops：begin 拿本驱动的锁并把流逝的时间推进进状态机，end 重排 TO1/TO2、同步网口再放锁；omci_tx 经 491 的 zx279133_nppt_omci_send() 交给 NPPT 的 IDM 队列 0（设备树 zte,nppt），panic、die 停发之后返回 -ESHUTDOWN；sw_mic：MIC 在软件里算（原厂 fi_Configure_Ponmac_Omci_Mic_Add 经 plat_132 的钩子在 cpu_net_tx 里算，MAC 不算）。身份的写入口是 xgpon_onu 的 serial_number、registration_id（随时可写）与 active_serial_number，start 的 mac 段在 xgpon_ploam_init() 之后把已写入的身份交给状态机（按激活轮次生效，见 486）。
+- 每个事件之后（中断、定时器、tx_armed、downstream、o7、start，以及收回放行的每条路径：手动收回、限时到期、进 O7、关机）调 xgpon_onu_sync()，按状态与放行（tx_armed、没因 panic/die 停发、没关机）开关 omci%d：O5 之前、没放行时 OMCI 帧不发，丢弃并计数。收回放行时先关 MAC 上行、光前端与 BEN，最后才同步 OMCI（没放行过的那条路也同步）；本驱动放锁一律经 zx_xgpon_unlock()，在锁外调 xgpon_onu_flush()：OMCI 通道不可用时等工作队列交完手上那一帧（空闲时立即返回），之后不再有 OMCI 帧进 IDM（工作队列不拿本驱动的锁，在锁外等不会死锁）；代价是通道刚断开时中断线程、定时器或 sysfs 写入可能等一次 NPPT 发送（NPPT 的设备锁、数据通路锁加最多 20 ms）。不新增开发射的路：OMCI 帧只进 IDM 队列，上行使能、BEN、光前端仍只由 tx_armed 开关。
+- 关机与 probe 回滚（zx_xgpon_shut）在同一个临界区里置粘滞的停止标志、收回发射（先关 MAC 上行，再关光前端、BEN 回 GPIO 态）、关上行、屏蔽 PON 中断，放锁之后再撤两个定时器：此后放行一律拒绝（“shut down”），start、downstream、o7、tx_armed 的写入返回 -ESHUTDOWN（不再给 PON SerDes 上电、改路由、初始化 MAC、开中断；tx_armed 在推进状态机之前就拒绝，不碰 MAC 寄存器），事件路径与属性读写都不再重排定时器，OMCI 不再可用。xgpon_onu 的身份写入在关机之后仍会经状态机写 MAC 的寄存器（关上行、撤授权一类），不开发射。
+- 对 NPPT 建一条无状态的设备链接（本设备是消费者）：设备链表里本设备排到 NPPT 之后，关机先停本驱动、收回发射与 OMCI，再停 NPPT；不影响 probe 次序，NPPT 节点没有平台设备时告警、不链接，上行 OMCI 返回 -ENODEV。
+- Kconfig：ZX279133_XGPON 选 XGPON_ONU，并 depends on ZTE_ZX279133_ETH=y || !ZTE_ZX279133_ETH（本驱动内建，NPPT 是模块时调不到它的导出）。
+- 下行 OMCI 在本补丁里还没接：补丁 495 在 NPPT 的收包路径里认出 OMCI 帧（原厂调用链写在那里），经登记的回调交给 xgpon_onu_omci_rx()，拆除之前停止调用。
+- 设备树：binding 补上 zte,nppt；zx279133.dtsi 的 pon-mac 节点指向 nppt（不在本补丁里）。
+
+前提（说明并发结论时用）：489 的 ben_verified 现在恒为假，放行恒被拒，OMCI 通道在这一版里走不到可用；上面关于收回、flush 与关机次序的结论是按“BEN 的核对补上之后”推的，只过了编译。
+类别：长远可用方案。适用范围：SoC 专用（ZX279133）。边界：下行 OMCI 在本补丁里没接（495 接）；扩展 OMCI 经 491 发，1–1980 字节，不足 15 字节的补 0 到 15；接线只在无光上机时加载核过，O5 之后的路径没上真机。
+验证层级：内核编译（arm64，W=1，0 告警）；xgpon_onu 与 486 的部分有主机侧测试（omci-hosttest.sh），本补丁的接线没有。
+定型口径：未经光纤验证——没接过光纤、没对 OLT 跑过，数据通路只验到无光 sanity 与主机测试；发射一律拒绝放行（489 的 tx_armed 门，ben_verified 恒假）。新底上机：2026-12-10 04:46–05:04 在组主分支 1d541fa2232 加本栈（试验 pon-m4）上跑了一轮，没接光纤（zte-f7615mv3 的 captures/20261210-pon-m4/）：boot-userland、业务 pon（XG-PON 无光 sanity）、业务 nat pass，业务 lan 与主线持平（udp_loss 在主线与试验件上同为测法判不了）；NPPT+0x10 开机 0x000f8146，479 的 wan_ports 把 lan1 设成上行口后 0x000f814d、撤销后回 0x000f8146，与 495 置的 [19:14] 互不覆盖；475 的 MF 镜像内存 0 第 3 字等于 SPA 字 19（0x00060000）。本补丁所在的组主分支 7590d9ffbc1 比那一轮多 0199（478 的 flow_stats，与 PON 无交集）与 0200（econet 的 board.d，与 zx279 无关），推送后在新主线上由 verifyflow 再补核一轮组合。本补丁：内核编译；接线随新底上机加载（omci0 carrier=0、tx_armed=0、没试放行）；上行 OMCI 没发出过（O5 之前通道不可用）。历史出处：旧底 pon-h11 上 omci_rx 为 receiver=registered（captures/20261209-pon-h11-lan/onboard.txt）。
+
+--- a/Documentation/devicetree/bindings/net/zte,zx279133-xgpon.yaml
++++ b/Documentation/devicetree/bindings/net/zte,zx279133-xgpon.yaml
+@@ -80,6 +80,10 @@ properties:
+     $ref: /schemas/types.yaml#/definitions/phandle
+     description: 光前端（如 semtech,gn28l97）。放行上行发射之前要它确认配置表已加载、长发光关着，并由它开关发射；没有这一项就不放行。
+ 
++  zte,nppt:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description: NPPT（zte,zx279133-nppt）。上行 OMCI 经它的 IDM 队列 0 发；没有这一项 OMCI 发不出去（omci 网口照常注册，发送计错）。
++
+ required:
+   - compatible
+   - reg
+@@ -106,4 +110,5 @@ examples:
+         pinctrl-0 = <&pon_ben_gpio_pins>;
+         pinctrl-1 = <&pon_ben_pins>;
+         zte,optics = <&bosa>;
++        zte,nppt = <&nppt>;
+     };
+--- a/drivers/net/pon/Kconfig
++++ b/drivers/net/pon/Kconfig
+@@ -19,10 +19,12 @@ config ZX279133_XGPON
+ 	depends on OF && HAS_IOMEM && MFD_SYSCON
+ 	depends on COMMON_CLK_ZX279133 || COMPILE_TEST
+ 	depends on SEMTECH_GN28L9X=y || !SEMTECH_GN28L9X
++	depends on ZTE_ZX279133_ETH=y || !ZTE_ZX279133_ETH
+ 	select GENERIC_PHY
+ 	select XGPON_PLOAM
++	select XGPON_ONU
+ 	help
+-	  ZX279133 片内 XG-PON MAC（XGTC）的驱动：PON SerDes 的 XG-PON 模式与路由、初始化、中断、下行 PLOAM、硬件上发模板、EqD、Burst Profile、Alloc-ID 表与数据密钥，协议交给 XGPON_PLOAM。
++	  ZX279133 片内 XG-PON MAC（XGTC）的驱动：PON SerDes 的 XG-PON 模式与路由、初始化、中断、下行 PLOAM、硬件上发模板、EqD、Burst Profile、Alloc-ID 表与数据密钥，协议交给 XGPON_PLOAM，用户态接口（pon%d、omci%d、xpon 属性组）交给 XGPON_ONU；上行 OMCI 经 NPPT 的 IDM 队列 0 发。
+ 	  本驱动是发射的唯一所有者：MAC 上行使能、BEN 引脚与光前端的发射只在 sysfs 的 tx_armed 放行后才打开，缺省关。
+ 
+ endmenu
+--- a/drivers/net/pon/zx279133-xgpon.c
++++ b/drivers/net/pon/zx279133-xgpon.c
+@@ -16,6 +16,11 @@
+  * 收回、进 O7、关机（.shutdown：reboot、halt、poweroff、kexec）都先关 MAC 上行（最快的一道），再关光前端、BEN 回 GPIO 态；
+  * panic 与 die 时只写一次上行使能字（不拿锁、不碰 I2C），并粘滞停发。
+  *
++ * 用户态接口：pon%d、omci%d 与 pon%d/xpon 下的属性组由 xgpon_onu 提供（ABI 照 airoha-pond，见 include/linux/xgpon_onu.h），本驱动给它临界区（本驱动的锁）与 OMCI 的发送：
++ * 上行 OMCI 由 xgpon_onu 在软件里按 OMCI_IK 追加 MIC（原厂 fi_Configure_Ponmac_Omci_Mic_Add 同样在软件里算），经 NPPT 的 IDM 队列 0 交给硬件（zte,nppt，zx279133_nppt_omci_send）。
++ * OMCI 通道只在 O5 且已放行发射时可用（xgpon_omci_ready）：OMCI 不另开发射的路，收回放行的同时断开。
++ * 下行 OMCI 这里还没接（补丁 495 在 NPPT 的收包路径里接），接上之后把帧交给 xgpon_onu_omci_rx()。
++ *
+  * 启动：probe 只取资源、不碰 PON 一侧的硬件（唯一的例外在 probe 之前：驱动核心按 pinctrl 的 default 状态把 BEN 脚 p2-2 的焊盘由引导留下的 0x20 写成原厂的 0x10，复用保持 GPIO，见 docs/15 §5.7）；
+  * 由用户态写 sysfs start 分段拉起（serdes：PON SerDes 以 XG-PON 上电；route：路由给 PON MAC；
+  * mac：MAC 初始化写序与 PLOAM 状态机；all：再开中断、把 SerDes 交给 MAC），每段之前打一行日志，挂死时 pstore 里最后一行就是挂住的那段。
+@@ -38,6 +43,7 @@
+ #include <linux/mutex.h>
+ #include <linux/notifier.h>
+ #include <linux/of.h>
++#include <linux/of_platform.h>
+ #include <linux/panic_notifier.h>
+ #include <linux/phy/phy.h>
+ #include <linux/pinctrl/consumer.h>
+@@ -46,7 +52,9 @@
+ #include <linux/regmap.h>
+ #include <linux/seq_file.h>
+ #include <linux/workqueue.h>
++#include <linux/xgpon_onu.h>
+ #include <linux/xgpon_ploam.h>
++#include <linux/zx279133-nppt.h>
+ 
+ /* 顶层（pon_base + 0） */
+ #define TOP_MODE		0x018	/* [3:0] PON 模式：XG-PON = 3 */
+@@ -151,15 +159,18 @@ struct zx_xgpon {
+ 	struct gpio_desc *ben;		/* BEN 在 GPIO 态时驱动成无效电平；DT 没给（极性未定）就不放行 */
+ 	bool ben_verified;		/* MAC 控制下 BEN 的空闲电平核过是无效电平；核对手段补上之前恒为 false，放行一律拒绝 */
+ 	struct device_node *optics;
++	struct device_node *nppt;	/* 上行 OMCI 经它的 IDM 队列 0 发（zte,nppt） */
+ 	int irq;
+ 	struct mutex lock;		/* 串行化 PLOAM 状态机与全部寄存器序列 */
+ 	struct xgpon_ploam ploam;
++	struct xgpon_onu onu;		/* pon%d、omci%d 与 xpon 属性组 */
+ 	struct delayed_work timer;
+ 	struct delayed_work disarm_work;
+ 	unsigned long tick;		/* 上次推进 TO1/TO2 的 jiffies */
+ 	unsigned long arm_until;	/* 放行带时限时的到期 jiffies，0 = 不限时 */
+ 	bool tx_armed;			/* 发射放行；缺省 false */
+ 	bool halted;			/* panic 或 die 之后：上行使能再也不开（粘滞，不拿锁） */
++	bool stopped;			/* .shutdown 或 probe 回滚之后：不再放行、不再重排定时器（粘滞，持锁写） */
+ 	bool upstream_wanted;		/* 状态机最近一次要求的上行状态 */
+ 	bool downstream;
+ 	bool o7;			/* 上一次报给用户态的 O7 */
+@@ -381,6 +392,8 @@ static void zx_us_ploam_clear(struct zx_xgpon *z)
+ /* ---- xgpon_ploam 的 ops ---- */
+ 
+ static void zx_disarm(struct zx_xgpon *z);
++static void zx_onu_sync(struct zx_xgpon *z);
++static void zx_xgpon_unlock(struct zx_xgpon *z);
+ 
+ static void zx_o7_notify(struct zx_xgpon *z, bool o7)
+ {
+@@ -639,15 +652,17 @@ static void zx_disarm(struct zx_xgpon *z)
+ 		if (xr(z, X_US_CTRL) & (US_EN | US_LONG))
+ 			dev_err(z->dev, "upstream enable still reads set after disarm: %#x\n", xr(z, X_US_CTRL));
+ 	}
+-	if (!was_armed)
+-		return;
+-	if (z->optics) {
+-		ret = gn28l9x_tx_set(z->optics, false);
+-		if (ret && ret != -EPROBE_DEFER)
+-			dev_err(z->dev, "optics did not confirm transmitter off: %d\n", ret);
++	if (was_armed) {
++		if (z->optics) {
++			ret = gn28l9x_tx_set(z->optics, false);
++			if (ret && ret != -EPROBE_DEFER)
++				dev_err(z->dev, "optics did not confirm transmitter off: %d\n", ret);
++		}
++		if (z->pins_gpio)
++			pinctrl_select_state(z->pinctrl, z->pins_gpio);
+ 	}
+-	if (z->pins_gpio)
+-		pinctrl_select_state(z->pinctrl, z->pins_gpio);
++	/* 三道发射开关都收回之后再断开 OMCI；工作队列手上那一帧由放锁之后的 xgpon_onu_flush() 等它交完 */
++	zx_onu_sync(z);
+ }
+ 
+ static int zx_arm_refuse(struct zx_xgpon *z, const char *why, int err)
+@@ -672,6 +687,8 @@ static int zx_arm(struct zx_xgpon *z, unsigned int seconds)
+ 		return zx_arm_refuse(z, "not started", 0);
+ 	if (READ_ONCE(z->halted))
+ 		return zx_arm_refuse(z, "halted after panic or die", 0);
++	if (z->stopped)
++		return zx_arm_refuse(z, "shut down", 0);
+ 	if (z->ploam.state == XGPON_O7)
+ 		return zx_arm_refuse(z, "O7: disabled by the OLT", 0);
+ 	if (!z->serdes_on)
+@@ -737,7 +754,7 @@ static void zx_disarm_timeout(struct work_struct *work)
+ 		zx_disarm(z);
+ 		dev_warn(z->dev, "transmitter disarmed: arm time limit reached\n");
+ 	}
+-	mutex_unlock(&z->lock);
++	zx_xgpon_unlock(z);
+ }
+ 
+ /* panic 与 die：只关 MAC 上行，不拿锁、不碰 I2C 与 pinctrl */
+@@ -803,6 +820,7 @@ static int zx_start(struct zx_xgpon *z, int upto)
+ 		zx_alloc_table_clear(z);
+ 		WRITE_ONCE(z->mac_done, true);
+ 		xgpon_ploam_init(&z->ploam, &zx_ploam_ops, z);
++		xgpon_onu_ploam_live(&z->onu);
+ 	}
+ 	if (upto < ZX_START_ALL)
+ 		return 0;
+@@ -835,20 +853,48 @@ static void zx_xgpon_tick(struct zx_xgpon *z)
+ 
+ static void zx_xgpon_rearm(struct zx_xgpon *z)
+ {
++	if (z->stopped) {
++		cancel_delayed_work(&z->timer);
++		return;
++	}
+ 	if (z->ploam.timer_ms)
+ 		mod_delayed_work(system_wq, &z->timer, msecs_to_jiffies(z->ploam.timer_ms));
+ 	else
+ 		cancel_delayed_work(&z->timer);
+ }
+ 
++/* 状态与放行同步给 OMCI 与 PON 网口（状态机起来之后）；panic、die 之后不再开 OMCI。持锁调用 */
++static void zx_onu_sync(struct zx_xgpon *z)
++{
++	if (z->mac_done)
++		xgpon_onu_sync(&z->onu, z->tx_armed && !READ_ONCE(z->halted) && !z->stopped);
++}
++
++/*
++ * 放本驱动的锁。持锁期间 OMCI 通道断开过（收回放行、离开 O5 等）就在锁外等 xgpon_onu 的工作队列交完手上那一帧，
++ * 让断开之后不再有 OMCI 帧进 IDM（工作队列不拿本驱动的锁，等它不会死锁）。
++ */
++static void zx_xgpon_unlock(struct zx_xgpon *z)
++{
++	mutex_unlock(&z->lock);
++	xgpon_onu_flush(&z->onu);
++}
++
++/* 每个事件之后：重排 TO1/TO2，同步网口。持锁调用 */
++static void zx_xgpon_settle(struct zx_xgpon *z)
++{
++	zx_xgpon_rearm(z);
++	zx_onu_sync(z);
++}
++
+ static void zx_xgpon_timer(struct work_struct *work)
+ {
+ 	struct zx_xgpon *z = container_of(to_delayed_work(work), struct zx_xgpon, timer);
+ 
+ 	mutex_lock(&z->lock);
+ 	zx_xgpon_tick(z);
+-	zx_xgpon_rearm(z);
+-	mutex_unlock(&z->lock);
++	zx_xgpon_settle(z);
++	zx_xgpon_unlock(z);
+ }
+ 
+ /* 下行 PLOAM FIFO：bit0 有效就读 12 字、逐字字节反转（寄存器最高字节是报文字节 0），写 0 释放 */
+@@ -894,8 +940,8 @@ static irqreturn_t zx_xgpon_irq(int irq, void *data)
+ 		xgpon_ploam_sync(&z->ploam, z->downstream && !(xr(z, X_DS_SYNC) & X_DS_SYNC_LODS));
+ 	if (st & XIRQ_DPLM)
+ 		zx_xgpon_drain_ploam(z);
+-	zx_xgpon_rearm(z);
+-	mutex_unlock(&z->lock);
++	zx_xgpon_settle(z);
++	zx_xgpon_unlock(z);
+ 	return IRQ_HANDLED;
+ }
+ 
+@@ -912,7 +958,7 @@ static ssize_t state_show(struct device *dev, struct device_attribute *attr, cha
+ 		n = sysfs_emit(buf, "started=0 serdes=%s serdes_err=%d route=%s\n",
+ 			       z->serdes_on ? "xgpon" : "off", z->serdes_err,
+ 			       z->route_done ? (zx_route_is_pon(z) ? "pon-mac" : "other") : "-");
+-		mutex_unlock(&z->lock);
++		zx_xgpon_unlock(z);
+ 		return n;
+ 	}
+ 	n = sysfs_emit(buf, "started=%d halted=%d state=%s onu_id=%u eqd=%u synced=%d downstream=%d lods=%d los=%d serdes=%s route=%s tx_armed=%d upstream_wanted=%d us_ctrl=%#x tx_blocked=%u irq=%u dplm=%u rx=%u mic_err=%u ignored=%u profile_rejected=%u tx=%u tx_err=%u hw_err=%u to1=%u to2=%u\n",
+@@ -924,7 +970,7 @@ static ssize_t state_show(struct device *dev, struct device_attribute *attr, cha
+ 		       z->irq_count, z->dplm_count, s->rx, s->rx_mic_error, s->rx_ignored,
+ 		       s->profile_rejected, s->tx, s->tx_error, s->hw_error, s->to1_expired,
+ 		       s->to2_expired);
+-	mutex_unlock(&z->lock);
++	zx_xgpon_unlock(z);
+ 	return n;
+ }
+ static DEVICE_ATTR_RO(state);
+@@ -941,7 +987,7 @@ static ssize_t tx_armed_show(struct device *dev, struct device_attribute *attr,
+ 		left = max_t(long, 0, (long)(z->arm_until - jiffies)) / HZ;
+ 	n = sysfs_emit(buf, "armed=%d seconds_left=%ld refused=%s err=%d\n", z->tx_armed, left,
+ 		       z->arm_refused ?: "-", z->arm_refused_err);
+-	mutex_unlock(&z->lock);
++	zx_xgpon_unlock(z);
+ 	return n;
+ }
+ 
+@@ -956,7 +1002,7 @@ static ssize_t tx_armed_store(struct device *dev, struct device_attribute *attr,
+ 		cancel_delayed_work_sync(&z->disarm_work);
+ 		mutex_lock(&z->lock);
+ 		zx_disarm(z);
+-		mutex_unlock(&z->lock);
++		zx_xgpon_unlock(z);
+ 		dev_warn(z->dev, "transmitter disarmed\n");
+ 		return count;
+ 	}
+@@ -967,18 +1013,23 @@ static ssize_t tx_armed_store(struct device *dev, struct device_attribute *attr,
+ 	}
+ 	cancel_delayed_work_sync(&z->disarm_work);
+ 	mutex_lock(&z->lock);
++	if (z->stopped) {
++		/* 关机之后：不推进状态机、不碰 MAC 寄存器，直接拒绝 */
++		zx_xgpon_unlock(z);
++		return -ESHUTDOWN;
++	}
+ 	if (z->tx_armed) {
+ 		/* 已放行：不重走放行流程，只按这次的写法续时限或改成不限时 */
+ 		z->arm_until = seconds ? jiffies + secs_to_jiffies(seconds) : 0;
+ 		if (seconds)
+ 			mod_delayed_work(system_wq, &z->disarm_work, secs_to_jiffies(seconds));
+-		mutex_unlock(&z->lock);
++		zx_xgpon_unlock(z);
+ 		return count;
+ 	}
+ 	zx_xgpon_tick(z);
+ 	ret = zx_arm(z, seconds);
+-	zx_xgpon_rearm(z);
+-	mutex_unlock(&z->lock);
++	zx_xgpon_settle(z);
++	zx_xgpon_unlock(z);
+ 	return ret ? ret : count;
+ }
+ static DEVICE_ATTR_RW(tx_armed);
+@@ -1001,7 +1052,9 @@ static ssize_t downstream_store(struct device *dev, struct device_attribute *att
+ 	if (ret)
+ 		return ret;
+ 	mutex_lock(&z->lock);
+-	if (!z->irq_on)
++	if (z->stopped)
++		ret = -ESHUTDOWN;
++	else if (!z->irq_on)
+ 		ret = -EAGAIN;
+ 	else if (on) {
+ 		ret = zx_serdes_up(z);
+@@ -1015,9 +1068,9 @@ static ssize_t downstream_store(struct device *dev, struct device_attribute *att
+ 		z->downstream = on;
+ 		xset(z, X_DS_CTRL, BIT(0), on ? BIT(0) : 0);
+ 		xgpon_ploam_sync(&z->ploam, on && !(xr(z, X_DS_SYNC) & X_DS_SYNC_LODS));
+-		zx_xgpon_rearm(z);
++		zx_xgpon_settle(z);
+ 	}
+-	mutex_unlock(&z->lock);
++	zx_xgpon_unlock(z);
+ 	return ret ? ret : count;
+ }
+ static DEVICE_ATTR_RW(downstream);
+@@ -1046,8 +1099,10 @@ static ssize_t start_store(struct device *dev, struct device_attribute *attr,
+ 	if (upto < 0)
+ 		return -EINVAL;
+ 	mutex_lock(&z->lock);
+-	ret = zx_start(z, upto);
+-	mutex_unlock(&z->lock);
++	/* 关机与 probe 回滚之后不再给 PON SerDes 上电、改路由、初始化 MAC、开中断 */
++	ret = z->stopped ? -ESHUTDOWN : zx_start(z, upto);
++	zx_onu_sync(z);
++	zx_xgpon_unlock(z);
+ 	return ret ? ret : count;
+ }
+ static DEVICE_ATTR_WO(start);
+@@ -1062,16 +1117,17 @@ static ssize_t o7_store(struct device *dev, struct device_attribute *attr,
+ 	if (ret)
+ 		return ret;
+ 	mutex_lock(&z->lock);
+-	if (!z->irq_on) {
+-		mutex_unlock(&z->lock);
+-		return -EAGAIN;
++	if (z->stopped || !z->irq_on) {
++		ret = z->stopped ? -ESHUTDOWN : -EAGAIN;
++		zx_xgpon_unlock(z);
++		return ret;
+ 	}
+ 	zx_xgpon_tick(z);
+ 	if (!on && z->ploam.state == XGPON_O7)
+ 		dev_warn(z->dev, "O7 lifted locally\n");
+ 	xgpon_ploam_set_o7(&z->ploam, on);
+-	zx_xgpon_rearm(z);
+-	mutex_unlock(&z->lock);
++	zx_xgpon_settle(z);
++	zx_xgpon_unlock(z);
+ 	return count;
+ }
+ static DEVICE_ATTR_RW(o7);
+@@ -1125,7 +1181,7 @@ static int zx_regs_show(struct seq_file *s, void *unused)
+ 	mutex_lock(&z->lock);
+ 	if (!z->mac_done) {
+ 		seq_puts(s, "not started (start mac)\n");
+-		mutex_unlock(&z->lock);
++		zx_xgpon_unlock(z);
+ 		return 0;
+ 	}
+ 	for (i = 0; i < ARRAY_SIZE(zx_regs); i++)
+@@ -1134,17 +1190,64 @@ static int zx_regs_show(struct seq_file *s, void *unused)
+ 	regmap_read(z->pon_route, 0, &route);
+ 	seq_printf(s, "%-14s %#010x\n%-14s %#010x\n%-14s %#010x\n", "route.pon", route,
+ 		   "route.clk", readl(z->route_clk), "route.ctrl", readl(z->route_ctrl));
+-	mutex_unlock(&z->lock);
++	zx_xgpon_unlock(z);
+ 	return 0;
+ }
+ DEFINE_SHOW_ATTRIBUTE(zx_regs);
+ 
++/* ---- xgpon_onu 的 ops：用户态接口碰状态机的临界区与 OMCI 的发送 ---- */
++
++static void zx_onu_begin(void *priv)
++{
++	struct zx_xgpon *z = priv;
++
++	mutex_lock(&z->lock);
++	if (z->mac_done)
++		zx_xgpon_tick(z);
++}
++
++static void zx_onu_end(void *priv)
++{
++	struct zx_xgpon *z = priv;
++
++	if (z->mac_done)
++		zx_xgpon_settle(z);
++	zx_xgpon_unlock(z);
++}
++
++/*
++ * 带 MIC 的上行 OMCI 经 NPPT 的 IDM 队列 0 交给硬件（描述符八个字与门铃都已按本机原厂 plat_132.ko 的 cpu_net_tx、idm_omci_tx 核过，见 zx279133-omci-wire.h；
++ * 基线与扩展报文都收，1–1980 字节，不足 15 字节的由 NPPT 补 0 到 15）。不碰上行使能、BEN 与光前端：帧进了 MAC 也只在放行后的授权里发出。在 xgpon_onu 的工作队列里调用，会睡眠。
++ */
++static int zx_onu_omci_tx(void *priv, u16 omcc, const u8 *frame, unsigned int len)
++{
++	struct zx_xgpon *z = priv;
++
++	if (READ_ONCE(z->halted))
++		return -ESHUTDOWN;
++	if (!z->nppt)
++		return -ENODEV;
++	return zx279133_nppt_omci_send(z->nppt, omcc, frame, len);
++}
++
++static const struct xgpon_onu_ops zx_onu_ops = {
++	.begin = zx_onu_begin,
++	.end = zx_onu_end,
++	.omci_tx = zx_onu_omci_tx,
++	.sw_mic = true,
++};
++
+ /* ---- probe 与拆除 ---- */
+ 
+-/* 收回发射、关中断、SerDes 交回并断电；remove 与关机共用。不拿 lock 之外的锁 */
+-static void zx_xgpon_stop(struct zx_xgpon *z)
++/*
++ * 关机与 probe 回滚共用，在同一个临界区里：置粘滞的停止标志（之后放行、start、downstream、o7 一律拒绝，事件路径不再重排定时器，OMCI 不再可用），
++ * 收回发射（先关 MAC 上行，再关光前端、BEN 回 GPIO 态），关上行、屏蔽 PON 中断；放锁之后再撤两个定时器（它们已无法重排）。
++ * PON SerDes 不断电、共用门控不关（见 zx_xgpon_quiesce）。
++ */
++static void zx_xgpon_shut(struct zx_xgpon *z)
+ {
+ 	mutex_lock(&z->lock);
++	z->stopped = true;
+ 	if (z->mac_done) {
+ 		zx_disarm(z);
+ 		z->upstream_wanted = false;
+@@ -1152,16 +1255,16 @@ static void zx_xgpon_stop(struct zx_xgpon *z)
+ 	}
+ 	if (z->irq_on)
+ 		writel(~0u, z->top + TOP_IRQ_MASK);
+-	mutex_unlock(&z->lock);
++	zx_xgpon_unlock(z);
++	cancel_delayed_work_sync(&z->disarm_work);
++	cancel_delayed_work_sync(&z->timer);
+ }
+ 
+ static void zx_xgpon_quiesce(void *data)
+ {
+ 	struct zx_xgpon *z = data;
+ 
+-	cancel_delayed_work_sync(&z->disarm_work);
+-	cancel_delayed_work_sync(&z->timer);
+-	zx_xgpon_stop(z);
++	zx_xgpon_shut(z);
+ 	/*
+ 	 * PON SerDes 不断电、共用门控不关：路由指向 PON MAC、PLL 是 XG-PON 时断电或关门，与 docs/07 ⑤ 的 tvr（运行中改 PLL 后读 NPPT 挂死）同型。
+ 	 * 驱动是内建的且禁了解绑，走到这里只有 probe 失败的回滚，那时还没拉起过。
+@@ -1181,6 +1284,35 @@ static void zx_xgpon_put_node(void *data)
+ 	of_node_put(data);
+ }
+ 
++static void zx_xgpon_del_link(void *data)
++{
++	device_link_del(data);
++}
++
++/*
++ * 对 NPPT 建一条无状态的设备链接（本设备是消费者）：设备链表里本设备排到 NPPT 之后，关机（.shutdown）先停本驱动、收回发射与 OMCI，再停 NPPT。
++ * 不影响 probe 次序（NPPT 没绑上时上行 OMCI 返回 -ENODEV）；解绑 NPPT 不连带本设备，发送入口持 NPPT 的设备锁、核对绑着的是 NPPT 驱动。
++ */
++static int zx_xgpon_link_nppt(struct zx_xgpon *z)
++{
++	struct platform_device *nppt;
++	struct device_link *link;
++
++	if (!z->nppt)
++		return 0;
++	nppt = of_find_device_by_node(z->nppt);
++	if (!nppt) {
++		/* 节点 disabled 时没有平台设备：不链接，上行 OMCI 返回 -ENODEV */
++		dev_warn(z->dev, "zte,nppt has no platform device; OMCI cannot be sent\n");
++		return 0;
++	}
++	link = device_link_add(z->dev, &nppt->dev, DL_FLAG_STATELESS);
++	put_device(&nppt->dev);
++	if (!link)
++		return dev_err_probe(z->dev, -EINVAL, "device link to the NPPT\n");
++	return devm_add_action_or_reset(z->dev, zx_xgpon_del_link, link);
++}
++
+ static void zx_xgpon_debugfs_remove(void *data)
+ {
+ 	debugfs_remove_recursive(data);
+@@ -1260,6 +1392,13 @@ static int zx_xgpon_probe(struct platform_device *pdev)
+ 
+ 	z->optics = of_parse_phandle(dev->of_node, "zte,optics", 0);
+ 	ret = devm_add_action_or_reset(dev, zx_xgpon_put_node, z->optics);
++	if (ret)
++		return ret;
++	z->nppt = of_parse_phandle(dev->of_node, "zte,nppt", 0);
++	ret = devm_add_action_or_reset(dev, zx_xgpon_put_node, z->nppt);
++	if (ret)
++		return ret;
++	ret = zx_xgpon_link_nppt(z);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1299,6 +1438,11 @@ static int zx_xgpon_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	/* 只注册网口与属性，不碰硬件；放在最后，前面推迟或失败时不留网口 */
++	ret = xgpon_onu_register(&z->onu, dev, &z->ploam, &zx_onu_ops, z, NULL);
++	if (ret)
++		return ret;
++
+ 	dev_info(dev, "XG-PON MAC bound (probe attempt %u), hardware untouched until started (sysfs start)%s\n",
+ 		 zx_xgpon_probe_attempts, z->ben ? "" : "; BEN polarity unknown, arming refused");
+ 	return 0;
+@@ -1311,9 +1455,7 @@ static void zx_xgpon_shutdown(struct platform_device *pdev)
+ 
+ 	if (!z)
+ 		return;
+-	cancel_delayed_work_sync(&z->disarm_work);
+-	cancel_delayed_work_sync(&z->timer);
+-	zx_xgpon_stop(z);
++	zx_xgpon_shut(z);
+ }
+ 
+ static const struct of_device_id zx_xgpon_of_match[] = {

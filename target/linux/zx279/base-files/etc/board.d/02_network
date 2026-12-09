@@ -9,16 +9,21 @@ case "$(board_name)" in
 zte,f7615mv3)
 	# LAN 桥：面板四个口（lan1 = 2.5G 口，lan2..4 = 千兆口）加上 9132 的 0 号口 lan0（面板不接）。
 	# CPU 口的 conduit lan-cpu0 不进桥：6.18 的 dsa_bridge_prechangelower_sanity_check() 拒绝 DSA conduit 与 DSA 口同桥（"Cannot do software bridging with a DSA conduit"），它若先入桥，后面的 lanN 全被拒；收侧由 tagger 把帧分到各 lanN，DSA 口打开时内核自己把 conduit 拉起（net/dsa/user.c 的 dsa_user_open）。woodnaonly 的 docs/26、docs/64 记的也是“主口不在桥里是对的、内核拒加”。
-	# 只列此刻在的口：9132 驱动没起来时退到 conduit 本身，再不行退到 NPPT 的 eth0（PON 侧），总有一个口带着地址。
+	# 只列此刻在的口：9132 驱动没起来时退到 conduit 本身。不退到 NPPT 的 eth0：本板它接的是 PON 光前端、没有以太网对端，板级设备树标了 zte,pon-serdes-optical，驱动不许打开它。
 	# 地址 192.168.76.15/24（用户 2026-11-27 定；主机侧服务地址 192.168.76.2），不设网关；DHCP 与路由通告由 uci-defaults 的 90_f7615mv3-lan-services 关掉。
 	ports=""
 	for d in lan1 lan2 lan3 lan4 lan0; do
 		[ -e "/sys/class/net/$d" ] && ports="$ports${ports:+ }$d"
 	done
 	[ -n "$ports" ] || { [ -e /sys/class/net/lan-cpu0 ] && ports=lan-cpu0; }
-	[ -n "$ports" ] || ports=eth0
-	ucidef_set_interface "lan" device "$ports" protocol "static" \
-		ipaddr "192.168.76.15" netmask "255.255.255.0"
+	# 一个口都没有时不写 lan：ucidef_set_interface 遇到空的 device 会把后面的地址一并丢掉，config_generate 与 preinit 随之不配 lan，这里把它报出来。
+	# board.d 只在 preinit 里跑，那时 logd 还没起来，所以写进内核日志（dmesg、netconsole、ramoops 都看得到）；这个状态随首次生成的 board.json 固化，口回来之后要重新生成 board.json 与 network。
+	if [ -n "$ports" ]; then
+		ucidef_set_interface "lan" device "$ports" protocol "static" \
+			ipaddr "192.168.76.15" netmask "255.255.255.0"
+	else
+		echo "<4>board.d: zte,f7615mv3: no LAN netdev (lan0..4, lan-cpu0) present, network.lan not generated" > /dev/kmsg
+	fi
 	;;
 zte,f7610m)
 	# eth0 是四个 LAN 口共用的 netdev（补丁 614），收发都做；内核 netconsole 也从它发（设备树 bootargs 的 netconsole=…/eth0,…）。

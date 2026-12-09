@@ -27,7 +27,7 @@ Signed-off-by: ZCode <noreply@localhost>
 +++ b/drivers/net/ethernet/zte/Makefile
 @@ -5,5 +5,7 @@
  	       zx279133-mac.o zx279133-netdev.o zx279133-offload.o \
- 	       zx279133-ptp.o zxpon.o zx279133-pon.o zx279133-omci.o
+ 	       zx279133-ptp.o zx279133-omci.o
  
 +obj-$(CONFIG_ZTE_ZX279131_SW) += zx279131-sw.o
 +
