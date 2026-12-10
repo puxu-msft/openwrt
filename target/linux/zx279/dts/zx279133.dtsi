@@ -759,6 +759,16 @@
 			};
 		};
 
+		/* IPsec 引擎里的 TRNG：原厂运行时设备树 ipsec@12000000 节点的第二段窗口（他机 SK-D840N 原厂 np_133.ko 的 trng_base），只用开头 0x8c 字节；时钟与复位与 IPsec 引擎共用 */
+		rng: rng@13000000 {
+			compatible = "zte,zx279133-trng";
+			reg = <0x0 0x13000000 0x0 0x1000>;
+			clocks = <&topcrm ZX279133_TOPCRM_CLK_IPSEC_WCLK>,
+				 <&topcrm ZX279133_TOPCRM_CLK_IPSEC_ACLK>;
+			clock-names = "wclk", "aclk";
+			resets = <&top_reset 13>;
+		};
+
 		watchdog0: watchdog@14f09000 {
 			compatible = "zte,zx279133-watchdog";
 			reg = <0x0 0x14f09000 0x0 0x1000>;

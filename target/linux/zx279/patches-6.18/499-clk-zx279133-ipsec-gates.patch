@@ -1,0 +1,59 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] clk: zx279133: IPsec 引擎的两路门控 ipsec_wclk、ipsec_aclk
+
+给 TOPCRM 时钟驱动加 IPsec 引擎（含 TRNG）的两路门控：ipsec_wclk（0x38 bit17，父 cci_aclk）与 ipsec_aclk（0x38 bit19，父 sys_aclk），编号 29、30（dt-bindings/clock/zte,zx279133-topcrm.h），ZX279133_TOPCRM_NUM_CLKS 随之到 31。父时钟取原厂运行时设备树 top_clk_gate2 的 parent-names 与 output-names（同序，0 起第 10、11 项，zte-f7615mv3 的 build/crypto-re/bin/fdt-133.dts:229-230）。
+这两路不标 CLK_IGNORE_UNUSED，是本驱动“建了模的门控一律标”的例外（写在门控表上方的注释里）：原厂自己在不启用 IPsec 时也关它们（np.ko 的 low_power_api_ipsec_clk_reset 清 bit17、bit19 并拉 toprst bit13，/bin/lowpower ipsec 另清 bit18；关掉 bit17 不影响别的块在本机实测过，bit19 只有原厂代码与原厂系统读数作依据），所以没有消费者时由 clk_disable_unused 在开机后关掉，省下接驱动之前白耗的电（zte-f7615mv3 的 docs/TASKS.md“加密引擎、IPsec 引擎与 TRNG”条里的那一项）；TRNG 驱动（补丁 435）绑定时取来开着。关掉之后读 IPsec 两段窗口可能挂总线，任何读它们的代码都要先经时钟框架开、或核门控位。
+不建的位：bit18 在本机写 1 读回仍是 0（2026-12-10 两次，captures/20261210-crypto-b18、-b17），是只读 0，不是门控；安全引擎的 sec_hclk、sec_wclk（bit28、bit29）这里不建，时钟框架不碰它们，clk_disable_unused 也不会关。门控的读改写与同一个寄存器上的 lsp0、lsp1、spifc 门控共用驱动的自旋锁，只改各自那一位。
+号取 499：组主分支的 450 在同一头文件末尾追加了 28（clk416m）并改了 NUM_CLKS 那一行，这条要排在它之后。
+
+类别：长远可用方案；根因在我方（缺时钟建模）。适用范围：范围内通用（中兴微 ZX279133 的 TOPCRM），位与父时钟出自本机原厂运行时设备树（亲验字节），bit17 写得进在本机实测过（经 syscon，清 0 读回 0x33f9f77f、置 1 读回 0x33fbf77f，期间外设照常）。
+验证层级：内核编译（arm64，W=1，0 告警）；clk_disable_unused 关掉这两路与 TRNG 驱动开着它们的效果未上机，按 verifyflow 业务 trng 读 /sys/kernel/debug/clk 核。
+
+--- a/drivers/clk/clk-zx279133.c
++++ b/drivers/clk/clk-zx279133.c
+@@ -36,7 +36,7 @@
+ #define ZX279133_TOPCRM_CLK416M_DIV_CTRL	0x58
+ #define ZX279133_TOPCRM_CLK416M_DIV_SHIFT	19
+ #define ZX279133_TOPCRM_CLK416M_DIV_WIDTH	6
+-#define ZX279133_TOPCRM_NUM_CLKS	(ZX279133_TOPCRM_CLK_CLK416M + 1)
++#define ZX279133_TOPCRM_NUM_CLKS	(ZX279133_TOPCRM_CLK_IPSEC_ACLK + 1)
+ #define ZX279133_UART0_CLK_CTRL	0x24
+ #define ZX279133_UART_PCLK_GATE	0
+ #define ZX279133_UART_WCLK_GATE	1
+@@ -294,6 +294,7 @@ static const struct clk_ops zx279133_clk416m_ops = {
+ /*
+  * 本驱动建了模的门控（TOPCRM 与下面 LSP0、LSP1 两组）一律标 CLK_IGNORE_UNUSED，clk_disable_unused 不关没人用的：依据是原厂运行内核的实测（2026-11-27 经 debugfs 读 /sys/kernel/debug/clk/<名>/clk_flags），原厂内核 105 路时钟都标了 CLK_IGNORE_UNUSED 或 CLK_IS_CRITICAL，本驱动建了模的门控全在其中；原厂驱动也不经时钟框架开关它们（enable、prepare 计数都是 0），靠的是固件留下的门控状态。原厂运行时设备树里 zx-clock,ignore-unused 那张表与内核实际的标志不一致，不作依据。
+  * 从原厂系统 kexec 进来时这些门控开着却没有驱动认领：lsp1_25m 是核电压 PWM（pwm_wclk）的父时钟，关掉它核电压就冻在当时的占空比；PON/SerDes 门控下原厂 NP 的 DMA 可能还在跑。
++ * 例外是 IPsec 引擎（含 TRNG）的 ipsec_wclk（0x38 bit17，父 cci_aclk）与 ipsec_aclk（bit19，父 sys_aclk），父时钟取原厂运行时设备树 top_clk_gate2 的 parent-names：这两路不标 CLK_IGNORE_UNUSED，没有消费者时由 clk_disable_unused 在开机后关掉。依据是原厂自己在不启用 IPsec 时也关它们（np.ko 的 low_power_api_ipsec_clk_reset 清 bit17、bit19 并拉 toprst bit13，/bin/lowpower ipsec 另清 bit18）；关了不影响别的块，bit17 在本机实测过（清 0 期间 LAN 收包、以太网中断与 PCIe 两个 MT7916 功能照常），bit19 只有原厂低功耗代码与原厂系统里关掉后的读数作依据、本机没单独关过；有消费者（TRNG 驱动）时由它开着。bit18 在本机读来是只读 0（写 1 读回仍是 0），不是门控，不建；安全引擎的 sec_hclk、sec_wclk（bit28、bit29）这里不建，时钟框架不碰。
+  */
+ static const struct zx279133_topcrm_gate_desc topcrm_gates[] = {
+ 	[ZX279133_TOPCRM_CLK_LSP0_100M] = {
+@@ -414,6 +415,18 @@ static const struct zx279133_topcrm_gate_desc topcrm_gates[] = {
+ 		.bit_idx = 12,
+ 		.parent = ZX279133_PARENT_CLK250M,
+ 	},
++	[ZX279133_TOPCRM_CLK_IPSEC_WCLK] = {
++		.name = "ipsec_wclk",
++		.reg_offset = ZX279133_TOPCRM_GATE_CTRL,
++		.bit_idx = 17,
++		.parent = ZX279133_PARENT_CCI_ACLK,
++	},
++	[ZX279133_TOPCRM_CLK_IPSEC_ACLK] = {
++		.name = "ipsec_aclk",
++		.reg_offset = ZX279133_TOPCRM_GATE_CTRL,
++		.bit_idx = 19,
++		.parent = ZX279133_PARENT_SYS_ACLK,
++	},
+ };
+ 
+ static struct clk_hw *
+--- a/include/dt-bindings/clock/zte,zx279133-topcrm.h
++++ b/include/dt-bindings/clock/zte,zx279133-topcrm.h
+@@ -31,5 +31,7 @@
+ #define ZX279133_TOPCRM_CLK_PON_MAC_WCLK	26
+ #define ZX279133_TOPCRM_CLK_UNI_SERDES_50M	27
+ #define ZX279133_TOPCRM_CLK_CLK416M	28
++#define ZX279133_TOPCRM_CLK_IPSEC_WCLK	29
++#define ZX279133_TOPCRM_CLK_IPSEC_ACLK	30
+ 
+ #endif

@@ -1,0 +1,339 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] hwrng: zx279133: IPsec 引擎里的 TRNG
+
+中兴微 ZX279133 IPsec 引擎第二段窗口（0x13000000）里的 TRNG 的 hw_random 驱动 zx279133-trng（Kconfig HW_RANDOM_ZX279133），带设备树绑定 zte,zx279133-trng。
+- 探测：先取 wclk、aclk 两路门控时钟（ipsec_wclk、ipsec_aclk，补丁 499 在 TOPCRM 时钟驱动里建模）开着，按共享方式取 toprst bit13（IPsec 引擎的 BTTL 与 TRNG 共用）并放开，再读一次复位状态核对已放开（这次读同在 TOPCRM 页里，顺带逼前面两笔可提前应答的写落地）、等 10–20 µs，之后才碰寄存器；控制字的环振源使能 bits[7:4] 为 0 时不注册（原厂取数前要求它非 0）；照原厂 trng_reg_init 初始化：使能清 0 → 状态写 7（清全部）→ 使能置 1，模式停在 DRNG 时先复成 TRNG。
+- 取数：等状态 bit1 就绪（10 µs 一查、100 ms 超时，原厂忙等没有上限），连读数据口 0x0c 八字（32 B）、把状态 bit1 写 1，按要的字节数拼；不等待的读在没就绪时返回 0，等待的读超时返回 -ETIMEDOUT 并打一行限速告警。写一律经原厂那样的读改写（读整字、只改字段、写回；清就绪时读回为 1 的其他状态位也随之清掉，与原厂同）。
+- quality = 1：hw_random 核心把 0 当成没给、换成 1024（满分），所以给 1，把数据混进内核熵池而几乎不计分；统计检验过了再定，运行期可经 /sys/class/misc/hw_random/rng_quality 改。
+- debugfs（<设备名>/regs，只读）：控制、模式、状态、健康测试控制 0x60 与状态 0x70、环振源 0x80/0x84、时钟档 0x88；健康测试控制保持上电缺省，驱动不写。
+- 解绑：注销 hwrng，复位计数归零时拉住复位，关两路时钟。
+
+与原厂核对：寄存器与序列照同 SoC 他机 SK-D840N 的原厂 np_133.ko（4.19.136，未去符号）的反汇编：probe 0x554 把 IPsec 节点第二段 reg 映射成 trng_base；trng_reg_init 0x13b7e8、trng_get_rand_data_once 0x13be54、读改写助手 .text+0x13b1f0；位义见 trng_set_trng_enable 0x13b2ac、trng_get_ro_enable 0x13b498、trng_set_trng_mode 0x13b64c、trng_get_data_ready 0x13b54c、trng_clear_data_ready 0x13b600（zte-f7615mv3 的 build/crypto-re/notes.md §5.7）。本机原厂件里没有这个驱动。本机上机读数（2026-12-10，试验 crypto-sec，captures/20261210-crypto-b17/，notes §5.12，只读）：控制 0x010100f1（使能、环振源全开）、模式 TRNG、状态 2（就绪）、健康测试控制 0x33、状态 0、时钟档 3。
+
+类别：长远可用方案；根因在我方（缺驱动）。适用范围：范围内通用（中兴微 ZX279133 的 IPsec 引擎 TRNG），寄存器出自他机原厂件、只读读数在本机核过。证据等级：寄存器与序列是他机原厂反汇编；本机只读读数亲手实测；取数、初始化与时钟复位的写路径未上机。边界：中断不用（原厂不取，用途未核）；健康测试告警（0x70 非 0）的位义不明，驱动只经 debugfs 报出、不据它停用；TRNG 归 ipsec_wclk、ipsec_aclk 门控是按窗口归属推的，原厂 TRNG 代码不碰时钟。
+验证层级：内核编译（arm64，W=1，0 告警；checkpatch --strict 除行宽外干净）；QEMU virt 上假节点的绑定、注册、读取、经 sysfs 解绑再绑定与环振源关时的拒绝（假寄存器在内存里，不代表真硬件；取数超时在内存里造不出，只经静态评审）；独立评审（只读）的 P2 已改；真机按 verifyflow 业务 trng（FIPS 140-2 与 ent 的统计检验）验收，未上机。
+
+--- /dev/null
++++ b/Documentation/devicetree/bindings/rng/zte,zx279133-trng.yaml
+@@ -0,0 +1,63 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/rng/zte,zx279133-trng.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: ZTE ZX279133 true random number generator
++
++maintainers:
++  - xp <a.xp@live.com>
++
++description: |
++  中兴微 ZX279133 IPsec 引擎里的 TRNG：原厂运行时设备树 ipsec@12000000 节点的第二段窗口（0x13000000），同 SoC 他机 SK-D840N 的原厂 np_133.ko 把它映射成 trng_base。
++  寄存器只用到窗口开头的 0x8c 字节（控制、模式、状态、数据口、健康测试、环振源与时钟档）。时钟与复位跟 IPsec 引擎共用：ipsec_wclk、ipsec_aclk 门控，toprst 的 bit13。
++  原厂设备树给 IPsec 节点的第 11 路中断（SPI 184）用途未核，原厂驱动不取；本绑定不写中断，驱动轮询就绪位。
++
++properties:
++  compatible:
++    const: zte,zx279133-trng
++
++  reg:
++    maxItems: 1
++
++  clocks:
++    items:
++      - description: IPsec 引擎工作时钟 ipsec_wclk
++      - description: IPsec 引擎总线时钟 ipsec_aclk
++
++  clock-names:
++    items:
++      - const: wclk
++      - const: aclk
++
++  resets:
++    maxItems: 1
++    description: IPsec 引擎的复位（BTTL 与 TRNG 共用）
++
++required:
++  - compatible
++  - reg
++  - clocks
++  - clock-names
++  - resets
++
++additionalProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/clock/zte,zx279133-topcrm.h>
++
++    soc {
++        #address-cells = <2>;
++        #size-cells = <2>;
++
++        rng@13000000 {
++            compatible = "zte,zx279133-trng";
++            reg = <0x0 0x13000000 0x0 0x1000>;
++            clocks = <&topcrm ZX279133_TOPCRM_CLK_IPSEC_WCLK>,
++                     <&topcrm ZX279133_TOPCRM_CLK_IPSEC_ACLK>;
++            clock-names = "wclk", "aclk";
++            resets = <&top_reset 13>;
++        };
++    };
+--- a/drivers/char/hw_random/Kconfig
++++ b/drivers/char/hw_random/Kconfig
+@@ -615,6 +615,18 @@ config HW_RANDOM_ROCKCHIP
+ 
+ 	  If unsure, say Y.
+ 
++config HW_RANDOM_ZX279133
++	tristate "ZTE ZX279133 True Random Number Generator support"
++	depends on HW_RANDOM && (ARM64 || COMPILE_TEST)
++	depends on OF && HAS_IOMEM && COMMON_CLK
++	help
++	  This driver provides kernel-side support for the true random
++	  number generator in the IPsec engine of the ZTE ZX279133 SoC
++	  (register window at 0x13000000).
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called zx279133-trng.
++
+ endif # HW_RANDOM
+ 
+ config UML_RANDOM
+--- a/drivers/char/hw_random/Makefile
++++ b/drivers/char/hw_random/Makefile
+@@ -52,3 +52,4 @@ obj-$(CONFIG_HW_RANDOM_CN10K) += cn10k-rng.o
+ obj-$(CONFIG_HW_RANDOM_POLARFIRE_SOC) += mpfs-rng.o
+ obj-$(CONFIG_HW_RANDOM_ROCKCHIP) += rockchip-rng.o
+ obj-$(CONFIG_HW_RANDOM_JH7110) += jh7110-trng.o
++obj-$(CONFIG_HW_RANDOM_ZX279133) += zx279133-trng.o
+--- /dev/null
++++ b/drivers/char/hw_random/zx279133-trng.c
+@@ -0,0 +1,227 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * 中兴微 ZX279133 的 TRNG（IPsec 引擎的第二段窗口，物理 0x13000000）：hw_random 驱动。
++ *
++ * 寄存器与序列照同 SoC 他机 SK-D840N 的原厂 np_133.ko（4.19.136，未去符号）里的 TRNG 代码（trng_base 由 probe 0x554 映射 IPsec 节点的第二段 reg；
++ * 初始化 trng_reg_init 0x13b7e8，取数 trng_get_rand_data_once 0x13be54；出处逐项在 devices/openwrt/zte-f7615mv3/build/crypto-re/notes.md §5.7），本机原厂件里没有这个驱动：
++ *  - 0x00 控制：bit0 使能；bits[7:4] 环振源使能，原厂取数前要求非 0、只读检查；bit16、bit17、bit24 是中断位，原厂只读打印。
++ *  - 0x04 模式：bit0 = 1 是 DRNG，0 是 TRNG。原厂只在 DRNG 取数时临时置 1、取完复 0。
++ *  - 0x08 状态：bits[2:0]，写 7 清全部；bit1 数据就绪。
++ *  - 0x0c 数据口：一批连读 8 字（32 B），读完把状态的 bit1 写 1。
++ *  - 0x60 健康测试控制（原厂只读，也有写 0 关掉的函数，这里保持上电缺省）；0x70 健康测试状态；0x80、0x84 环振源 1、2；0x88 bits[1:0] 时钟档。
++ * 原厂的写一律经同一个读改写助手（读整字、改字段、写回），这里照用；原厂等就绪不设超时，这里加了超时。
++ * 本机上机实测（2026-12-10，试验 crypto-sec，zte-f7615mv3 的 captures/20261210-crypto-b17/）：0x00 = 0x010100f1（使能、环振源全开）、模式 TRNG、0x08 = 2（就绪）、0x60 = 0x33、0x70 = 0、0x88 = 3。
++ *
++ * 时钟与复位：ipsec_wclk、ipsec_aclk（TOPCRM 0x38 bit17、bit19）由 TOPCRM 时钟驱动建模，这里取来开着；toprst bit13 是整个 IPsec 引擎（BTTL 与 TRNG）共用的复位，按共享复位取、放开，
++ * 读一次复位状态核对已放开（顺带逼前面对 TOPCRM 的写落地）再碰寄存器；解绑时随复位计数归零而拉住。原厂 TRNG 代码不碰时钟与复位，靠上电缺省。
++ *
++ * 熵的计分（quality）：hw_random 核心把 0 当成“没给”、换成 1024（满分），所以这里给 1（每 1024 位记 1 位熵），把数据混进内核熵池而几乎不计分；
++ * 统计检验（FIPS 140-2、熵与卡方等，verifyflow 业务 trng）过了之后再定真正的值，运行期可经 /sys/class/misc/hw_random/rng_quality 改（写 0 即不计分）。
++ * 中断（设备树里 IPsec 节点的第 11 路，SPI 184，原厂不取，用途未核）不用，取数是轮询。
++ */
++
++#include <linux/bitfield.h>
++#include <linux/bits.h>
++#include <linux/clk.h>
++#include <linux/debugfs.h>
++#include <linux/delay.h>
++#include <linux/hw_random.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/minmax.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/reset.h>
++#include <linux/string.h>
++
++#define ZX_TRNG_CTRL		0x00
++#define  ZX_TRNG_CTRL_EN	BIT(0)
++#define  ZX_TRNG_CTRL_RO_EN	GENMASK(7, 4)
++#define ZX_TRNG_MODE		0x04
++#define  ZX_TRNG_MODE_DRNG	BIT(0)
++#define ZX_TRNG_STAT		0x08
++#define  ZX_TRNG_STAT_ALL	GENMASK(2, 0)
++#define  ZX_TRNG_STAT_READY	BIT(1)
++#define ZX_TRNG_DATA		0x0c
++#define ZX_TRNG_HLT_CTRL	0x60
++#define ZX_TRNG_HLT_STAT	0x70
++#define ZX_TRNG_RO1		0x80
++#define ZX_TRNG_RO2		0x84
++#define ZX_TRNG_CLK		0x88
++#define ZX_TRNG_WINDOW		0x8c
++
++#define ZX_TRNG_BATCH_WORDS	8
++#define ZX_TRNG_BATCH_BYTES	(ZX_TRNG_BATCH_WORDS * 4)
++#define ZX_TRNG_POLL_US		10
++#define ZX_TRNG_TIMEOUT_US	100000	/* 原厂忙等没有上限；就绪按上机读数是即时的，100 ms 远超正常 */
++#define ZX_TRNG_QUALITY		1
++
++struct zx_trng {
++	struct hwrng rng;
++	struct device *dev;
++	void __iomem *base;
++	struct debugfs_regset32 regset;
++	struct dentry *dbg;
++};
++
++static const struct debugfs_reg32 zx_trng_regs[] = {
++	{ .name = "ctrl", .offset = ZX_TRNG_CTRL },
++	{ .name = "mode", .offset = ZX_TRNG_MODE },
++	{ .name = "status", .offset = ZX_TRNG_STAT },
++	{ .name = "health_ctrl", .offset = ZX_TRNG_HLT_CTRL },
++	{ .name = "health_status", .offset = ZX_TRNG_HLT_STAT },
++	{ .name = "ro1", .offset = ZX_TRNG_RO1 },
++	{ .name = "ro2", .offset = ZX_TRNG_RO2 },
++	{ .name = "clk", .offset = ZX_TRNG_CLK },
++};
++
++/* 原厂的读改写助手（np_133.ko .text+0x13b1f0）：只改 mask 里的位，其余照读回的写回 */
++static void zx_trng_rmw(struct zx_trng *t, u32 off, u32 mask, u32 val)
++{
++	u32 v = readl(t->base + off);
++
++	writel((v & ~mask) | (val & mask), t->base + off);
++}
++
++static int zx_trng_read(struct hwrng *rng, void *data, size_t max, bool wait)
++{
++	struct zx_trng *t = container_of(rng, struct zx_trng, rng);
++	u32 batch[ZX_TRNG_BATCH_WORDS];
++	size_t done = 0, n;
++	unsigned int i;
++	u32 st;
++	int ret = 0;
++
++	while (done < max) {
++		if (wait)
++			ret = readl_poll_timeout(t->base + ZX_TRNG_STAT, st, st & ZX_TRNG_STAT_READY,
++						 ZX_TRNG_POLL_US, ZX_TRNG_TIMEOUT_US);
++		else
++			ret = readl(t->base + ZX_TRNG_STAT) & ZX_TRNG_STAT_READY ? 0 : -EAGAIN;
++		if (ret)
++			break;
++		/* 一批 8 字要读全再清就绪（原厂 trng_get_rand_data_once），读不满 max 的余下丢掉 */
++		for (i = 0; i < ZX_TRNG_BATCH_WORDS; i++)
++			batch[i] = readl(t->base + ZX_TRNG_DATA);
++		/* 同原厂：读改写把读回为 1 的其他状态位（bit0、bit2）也一并写 1 清掉 */
++		zx_trng_rmw(t, ZX_TRNG_STAT, ZX_TRNG_STAT_READY, ZX_TRNG_STAT_READY);
++		n = min_t(size_t, max - done, ZX_TRNG_BATCH_BYTES);
++		memcpy(data + done, batch, n);
++		done += n;
++	}
++	memzero_explicit(batch, sizeof(batch));
++	if (done)
++		return done;
++	if (ret == -ETIMEDOUT) {
++		dev_warn_ratelimited(t->dev, "no data ready within %u us (status %#x, ctrl %#x)\n",
++				     ZX_TRNG_TIMEOUT_US, readl(t->base + ZX_TRNG_STAT),
++				     readl(t->base + ZX_TRNG_CTRL));
++		return -ETIMEDOUT;
++	}
++	return 0;
++}
++
++/* 原厂 trng_reg_init：使能清 0 → 状态写 7（清全部）→ 使能置 1；模式若停在 DRNG 先复 0（原厂 DRNG 取数后也复 0） */
++static void zx_trng_hw_init(struct zx_trng *t)
++{
++	if (readl(t->base + ZX_TRNG_MODE) & ZX_TRNG_MODE_DRNG) {
++		dev_info(t->dev, "mode was DRNG, switching to TRNG\n");
++		zx_trng_rmw(t, ZX_TRNG_MODE, ZX_TRNG_MODE_DRNG, 0);
++	}
++	zx_trng_rmw(t, ZX_TRNG_CTRL, ZX_TRNG_CTRL_EN, 0);
++	zx_trng_rmw(t, ZX_TRNG_STAT, ZX_TRNG_STAT_ALL, ZX_TRNG_STAT_ALL);
++	zx_trng_rmw(t, ZX_TRNG_CTRL, ZX_TRNG_CTRL_EN, ZX_TRNG_CTRL_EN);
++}
++
++static void zx_trng_debugfs_remove(void *data)
++{
++	debugfs_remove_recursive(data);
++}
++
++static int zx_trng_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct reset_control *rst;
++	struct resource *res;
++	struct zx_trng *t;
++	struct clk *clk;
++	u32 ctrl;
++	int ret;
++
++	t = devm_kzalloc(dev, sizeof(*t), GFP_KERNEL);
++	if (!t)
++		return -ENOMEM;
++	t->dev = dev;
++
++	t->base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
++	if (IS_ERR(t->base))
++		return PTR_ERR(t->base);
++	if (resource_size(res) < ZX_TRNG_WINDOW)
++		return dev_err_probe(dev, -EINVAL, "reg smaller than %#x\n", ZX_TRNG_WINDOW);
++
++	/* 先开时钟、放开复位，再碰寄存器：门控着或复位中的块读起来可能挂住总线 */
++	clk = devm_clk_get_enabled(dev, "wclk");
++	if (IS_ERR(clk))
++		return dev_err_probe(dev, PTR_ERR(clk), "no wclk\n");
++	clk = devm_clk_get_enabled(dev, "aclk");
++	if (IS_ERR(clk))
++		return dev_err_probe(dev, PTR_ERR(clk), "no aclk\n");
++	rst = devm_reset_control_get_shared_deasserted(dev, NULL);
++	if (IS_ERR(rst))
++		return dev_err_probe(dev, PTR_ERR(rst), "cannot get and deassert reset\n");
++	/*
++	 * 开时钟（TOPCRM 0x38）与放复位（toprst 0x60）都是可提前应答的写，又和 TRNG 不在同一个外设上，架构不保证它们先于下面对 TRNG 的读生效：
++	 * 先读一次同在 TOPCRM 页里的复位状态，逼前面的写落地并核对已放开，再留一点稳定时间。上电缺省就是开着、放开的，晚于 clk_disable_unused 探测、解绑后重绑或从原厂 kexec 进来时才要靠这一步。
++	 */
++	ret = reset_control_status(rst);
++	if (ret)
++		return dev_err_probe(dev, ret < 0 ? ret : -EIO, "reset still asserted after deassert (%d)\n", ret);
++	usleep_range(10, 20);
++
++	ctrl = readl(t->base + ZX_TRNG_CTRL);
++	if (!FIELD_GET(ZX_TRNG_CTRL_RO_EN, ctrl))
++		return dev_err_probe(dev, -ENODEV, "no ring oscillator enabled (ctrl %#x)\n", ctrl);
++	zx_trng_hw_init(t);
++
++	t->regset.regs = zx_trng_regs;
++	t->regset.nregs = ARRAY_SIZE(zx_trng_regs);
++	t->regset.base = t->base;
++	t->dbg = debugfs_create_dir(dev_name(dev), NULL);
++	ret = devm_add_action_or_reset(dev, zx_trng_debugfs_remove, t->dbg);
++	if (ret)
++		return ret;
++	debugfs_create_regset32("regs", 0400, t->dbg, &t->regset);
++
++	t->rng.name = "zx279133-trng";
++	t->rng.read = zx_trng_read;
++	t->rng.quality = ZX_TRNG_QUALITY;
++	ret = devm_hwrng_register(dev, &t->rng);
++	if (ret)
++		return dev_err_probe(dev, ret, "hwrng registration failed\n");
++
++	dev_info(dev, "ctrl %#x, mode %#x, status %#x, health %#x/%#x, clk level %lu; quality %u\n",
++		 readl(t->base + ZX_TRNG_CTRL), readl(t->base + ZX_TRNG_MODE),
++		 readl(t->base + ZX_TRNG_STAT), readl(t->base + ZX_TRNG_HLT_CTRL),
++		 readl(t->base + ZX_TRNG_HLT_STAT),
++		 FIELD_GET(GENMASK(1, 0), readl(t->base + ZX_TRNG_CLK)), ZX_TRNG_QUALITY);
++	return 0;
++}
++
++static const struct of_device_id zx_trng_of_match[] = {
++	{ .compatible = "zte,zx279133-trng" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, zx_trng_of_match);
++
++static struct platform_driver zx_trng_driver = {
++	.probe = zx_trng_probe,
++	.driver = {
++		.name = "zx279133-trng",
++		.of_match_table = zx_trng_of_match,
++	},
++};
++module_platform_driver(zx_trng_driver);
++
++MODULE_DESCRIPTION("ZTE ZX279133 true random number generator");
++MODULE_LICENSE("GPL");
