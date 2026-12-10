@@ -1,0 +1,548 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] net: zx279133: LAN 口的 MTU 决定 NP 收多长的帧：SPA 字段 42 与 SMAC、XMAC0 的巨帧门限随口的 MTU，DSA 加 port_change_mtu、port_max_mtu
+
+问题：交换驱动没有 port_change_mtu，DSA 的 dsa_user_change_mtu() 对用户口一律返回 -EOPNOTSUPP，lan0..lan4 的 MTU 钉死在 1500、max_mtu 也是 1500（ether_setup 的缺省）；NP 一侧各口放行多长的帧又与 MTU 无关：zx279133_spa_port_attr_init() 给 64 个 SPA 内存的字 10（字段 42）写上限 10240（0x0a00000c），内存 5（2.5G 口）另写同值，SMAC0..3 与 XMAC0 的巨帧门限是原厂的 16383、16000——口的 MTU 是 1500，NP 却放行上万字节的帧。勘误：旧注释写原厂 spa_init() 给的是“0xFA00000C & 0x0fffffff”，那是把 16000 左移了 18 位；原厂经 spa_set_pkt_filter_len() 左移 14 位，写的是 16000/12 即 0x0fa0000c，0x0a00000c 是这一误读截出来的值。
+
+原厂取证（本机原厂 np.ko、switch.ko，反汇编加 kmod-trace 模拟器，亲验）：
+- 字段 42 的写法：spa_set_pkt_filter_len()（np.ko .text+0x687c），字 = 上限 << 14 | 下限。
+- 运行期的写者：用户态配置项 Mtu.mtusize 经 switch.ko 的能力函数表调 sw_other_set_onu_mtu()（.text+0x6f20，先钳到 ≤2000），再调 np.ko zte_api_sw_other_set_onu_mtu(2000)（.text+0xe5ee0，np.ko 自己的 zte_api_sw_global_init() 也调它）。它写 PON GMAC 的最大帧 2000，把 2000 − 4 交给全局 L2/L3 MTU（SDT 1 项 0 字 1 的 [27:14]、[13:0]，global_l2mtu_set()、global_l3mtu_set()）、SDET 上行最大帧（NPPT +0x2040 [27:14]）与 tm_stream_l2_maxframe_length_set()；后者给内存 0..50 写字段 42，g_pon_cputype 为 1 时把内存 0、12、15 钳到 ≥2000，钳过的值又沿用到后面所有内存，所以原厂系统上读到的是全口 0x01f4000c（上限 2000）。按口设的 zte_api_sw_set_port_mtu(口, m)（.text+0xea214）写 m − 4，原厂内核里没有调用者。tm_jumbo_init() 另写 SDET 下行最大帧 9600。np.ko 的 xmac_set_maxframe() 把值写进 XMAC +0x20（那是包过滤字），没有调用者。
+- MAC 的巨帧门限（寄存器的认定是推断，依据是与 Synopsys DesignWare 的寄存器对得上）：SMAC0..3 是 DW EQoS——原厂 nppt_smac_init() 给 +0x00 写 0x00fa2203（RE、TE、DCRS、DM、JD、WD、ACS、CST、S2KP、GPSLCE），+0x04 写 0x3fff（MAC_Ext_Configuration 的 GPSL），+0x08 写 0x80000001（MAC_Packet_Filter 的 RA、PR），偏移与上游 stmmac dwmac4.h 一致，WD、CST、GPSLCE 的位按 databook，MMC 在 +0x700 起、与 mmc_core.c 的偏移一致；XMAC0 是 DW XGMAC、寄存器偏移按 4 倍——原厂 xamc_init_conf_by_speed() 给 +0x10 写 0x3e8000c6（MAC_Rx_Configuration：GPSL [29:16] 16000、GPSLCE、WD、CST、ACS，位置同上游 dwxgmac2.h），+0x20 写 0x80000001，MMC 的发包计数 +0x2070 即 XGMAC 的 0x81c。
+
+驱动的改动：
+1. switch.c：DSA 加 port_max_mtu（返回 ZX279133_LAN_USER_MAX_MTU 即 1970：conduit lan-cpu0 的 max_mtu 是 1974，减掉标签 4；dsa_user_change_mtu() 本来就按 conduit 封顶，这里让 ip link 看到的 maxmtu 就是能设的）与 port_change_mtu（用户口经 LAN 服务接口写 NP 的字段 42，再写本口 MAC 的 GPSL；CPU 口不写硬件）。注册时置 ds->mtu_enforcement_ingress：门只在入口，NP 转发不查出口口的 MTU，DSA 因此把同一网桥里各口的 MTU 归一。口的 MTU 只由交换驱动持有（priv->port_mtu）：probe 时 SMAC 初始化之后按它把 NP 各口再写一遍（交换驱动解绑又绑定时 NP 里还留着上一次的值），SMAC 初始化与 lan1 每次车道编程（zx279133_lan1_xmac_init()）照它写 GPSL，不再写原厂的 0x3fff、16000。GPSL 取字段 42 加 FCS 4、不低于 1518（DW 的下限），所以 MAC 从不比 NP 严，MMC 的 rx_oversize 记的就是超过本口 MTU 的帧。寄存器名 ZX279133_SMAC_AN_CTRL2 改成 ZX279133_SMAC_EXT_CFG。
+2. np.c、netdev.c、lan.h：LAN 服务接口加 port_mtu_set，即 zx279133_np_lan_mtu_set()：PPU 口 1..5 的字段 42 写 MTU + 18（以太网头 14 加一个 VLAN 标签 4，ZX279133_SPA_FRAME_LEN()），读改写、只动字段 42，同原厂。NP 配置第一次写时 zx279133_lan_port_bringup() 给 LAN 口写 1500 对应的值。别的内存一律 2000（ZX279133_SPA_FRAME_LEN_FLOOR）：spa_port_attr_init() 给 64 个内存都写 2000/12（原厂运行期只改 0..50、51..63 留着 16000，这里不取 16000：没有口的内存不该比任何口放行更长的帧），CPU 注入口（内存 15）、PON 口（内存 0、伴随内存 14）、eth0 的上联（内存 6）与内存 5 的伴随内存 10 都留在 2000——它们在原厂就是 ≥2000 的下限，还过 OMCI 一类不经 netdev MTU 的帧；用户口封顶之后 CPU 发的任何一帧都在 2000 之内（static_assert）。
+3. zx279133.h：PPU 5 与 XMAC0 的旧说明（“XMAC0 后面没有对端”“XMAC0 加 Uni SerDes 加 XPCS0 是 CPU 口”）改成现状：F7615MV3 上 XMAC0 经 Uni SerDes、XPCS0 接 2.5G 口的 RTL8221B，是 DSA 口 8；CPU 与各口之间走 IDM 的队列。
+
+与原厂不同的几处：原厂各口的字段 42 实际一律 2000、不随口变，这里 LAN 口随 DSA 口的 MTU；原厂 MAC 的 GPSL 固定 16383、16000，这里随口的 MTU。全局 L2/L3 MTU（SDT 1，现为原厂运行期的 1996 与动作位）、SDET 上下行最大帧（驱动现写 2048）与 RED 的 jumbo 门不动：它们是全局的、在 PON 与路由一侧，LAN 口封顶 1970 时最长的帧 1992 字节（带 VLAN 标签与 FCS）在它们之内；CPU 收发巨帧时一起改（zte-f7615mv3 的 docs/TASKS.md「以太网的 MTU、风暴抑制、环路检测与 WOL」① 的后续条目）。
+
+真机（试验 wired5：组主分支 1b9ddbc29e1 加本补丁的上一版，加只在试验里的调试台 jtx——经 conduit 从任一 LAN 口发任意长度的帧、不经 MTU 检查；模拟条件：lan1 的 RTL8221B 做 PCS 环回；zte-f7615mv3 的 captures/20261210-wired5/）：MTU 1500 时字段 42 读回 0x017b800c、两种 GPSL 0x5f2，MTU 1970 时 0x01f1000c、XMAC0 的 GPSL 0x7c8。不带标签的帧 1518 字节（不含 FCS）过、1519 丢，带 VLAN 标签的 1518 过、1519 丢，MTU 1970 时 1988 过、1989–2000 丢：字段 42 按不含 FCS、含标签的整帧长比，丢的帧记 NP 的 SPA PKT FILTER（原厂 spa_stats() 打印的计数，NPPT +0x8ce8）。XMAC0 只把超过 GPSL 的帧记 rx_oversize（带 FCS 计，VLAN 帧多算 4）、照样交给 NP。2001–16000 字节在 CPU 注入口丢掉、不上线；ip link 设 1971、给 conduit 设 1975 都被拒。hw_fwd=1 时主机经 iTV 口送的真帧由 NP 直转 lan1，lan2 的 MTU 设 1400 时 1418 照转、1419 在 lan2 入口被丢。只在试验里抬开各门时：1989–2047 字节交到 CPU、被驱动按长度丢（记在 eth0 上），2048 起在 IDM 一级没有描述符回来。试验之后按独立评审改的（置 mtu_enforcement_ingress、口的 MTU 只由交换驱动持有与 probe 时补写 NP、注释）在新主线的 verifyflow 回归里上机。
+
+类别：长远可用方案。根因归属：我方（DSA 口没接 MTU；字段 42 的初值把原厂的数算错了）。适用范围：板型专用（本机 np.ko 的字段表与口号）；GPSL 的语义是 DW EQoS、XGMAC 通用的，XMAC0 的实测过，SMAC 的没量到（下一行）。验证：外部模块方式编译（-Werror、W=1），整条内核补丁 fuzz 0 重放，真机运行期（上一段）；独立评审一轮，没有 P1、P2，P3 都改了。待真机：千兆口 MTU 1970 一档与 SMAC 的 GPSL（主机网卡的 MTU 不动时主机帧够不着，lan0 的内部 PHY 环回与 SMAC 的 MAC 内环回都没把帧送回收端）。
+---
+diff --git a/drivers/net/ethernet/zte/zx279133-lan.h b/drivers/net/ethernet/zte/zx279133-lan.h
+index 64377c5..4931d7a 100644
+--- a/drivers/net/ethernet/zte/zx279133-lan.h
++++ b/drivers/net/ethernet/zte/zx279133-lan.h
+@@ -72,6 +72,8 @@ struct zx279133_lan_service_ops {
+ 	bool (*port_is_uplink)(struct zx279133_lan_service *service, u16 vid);
+ 	int (*port_fwd_set)(struct zx279133_lan_service *service, u32 ppu,
+ 			    u32 fwd_mask);
++	int (*port_mtu_set)(struct zx279133_lan_service *service, u32 ppu,
++			    unsigned int mtu);
+ 	int (*fdb_add)(struct zx279133_lan_service *service, u32 ppu,
+ 		       const u8 *mac, u16 vid);
+ 	int (*fdb_del)(struct zx279133_lan_service *service, const u8 *mac,
+@@ -173,6 +175,15 @@ zx279133_lan_service_port_fwd_set(struct zx279133_lan_service *service,
+ 	       service->ops->port_fwd_set(service, ppu, fwd_mask) : -EOPNOTSUPP;
+ }
+ 
++/* PPU 口 ppu 在 NP 入口放行的帧长随口的 MTU（SPA 字段 42）。调用方在 control 区段里。 */
++static inline int
++zx279133_lan_service_port_mtu_set(struct zx279133_lan_service *service,
++				  u32 ppu, unsigned int mtu)
++{
++	return service->ops->port_mtu_set ?
++	       service->ops->port_mtu_set(service, ppu, mtu) : -EOPNOTSUPP;
++}
++
+ /*
+  * NP 的 MAC 表（SDT 9）：(mac, vid) 在 PPU 口 ppu 上，开了目的 MAC 查表的口收到查表命中的帧由 NP 直接转去；
+  * 已有的项原地改口。fdb_hit 读出自上次读以来 NP 有没有查中过这一项并清零。调用方在 control 区段里。
+diff --git a/drivers/net/ethernet/zte/zx279133-main.c b/drivers/net/ethernet/zte/zx279133-main.c
+index c76379d..04d0ceb 100644
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -594,9 +594,9 @@ static void zx279133_diag_dump(struct zx279133_eth *eth)
+ 	for (i = 0; i < ZX279133_SMAC_COUNT; i++) {
+ 		u32 base = ZX279133_SMAC_BASE(i);
+ 
+-		dev_info(eth->dev, "DIAG smac%u an_ctrl  = 0x%08x an_ctrl2 = 0x%08x\n",
++		dev_info(eth->dev, "DIAG smac%u an_ctrl  = 0x%08x ext_cfg  = 0x%08x\n",
+ 			 i, readl(eth->base + base + ZX279133_SMAC_AN_CTRL),
+-			 readl(eth->base + base + ZX279133_SMAC_AN_CTRL2));
++			 readl(eth->base + base + ZX279133_SMAC_EXT_CFG));
+ 		dev_info(eth->dev, "DIAG smac%u pkt_filt = 0x%08x speed    = 0x%08x\n",
+ 			 i, readl(eth->base + base + ZX279133_SMAC_PKT_FILTER),
+ 			 readl(eth->base + base + ZX279133_SMAC_SPEED));
+diff --git a/drivers/net/ethernet/zte/zx279133-netdev.c b/drivers/net/ethernet/zte/zx279133-netdev.c
+index 49a9e13..4720a6c 100644
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -2709,6 +2709,13 @@ static int zx279133_lan_port_fwd_set(struct zx279133_lan_service *service,
+ 				       ppu, fwd_mask);
+ }
+ 
++static int zx279133_lan_port_mtu_set(struct zx279133_lan_service *service,
++				     u32 ppu, unsigned int mtu)
++{
++	return zx279133_np_lan_mtu_set(zx279133_lan_service_to_eth(service), ppu,
++				       mtu);
++}
++
+ static int zx279133_lan_fdb_add(struct zx279133_lan_service *service, u32 ppu,
+ 				const u8 *mac, u16 vid)
+ {
+@@ -2757,6 +2764,7 @@ const struct zx279133_lan_service_ops zx279133_lan_service_ops = {
+ 	.port_wan_set = zx279133_lan_port_wan_set,
+ 	.port_is_uplink = zx279133_lan_port_is_uplink,
+ 	.port_fwd_set = zx279133_lan_port_fwd_set,
++	.port_mtu_set = zx279133_lan_port_mtu_set,
+ 	.fdb_add = zx279133_lan_fdb_add,
+ 	.fdb_del = zx279133_lan_fdb_del,
+ 	.fdb_hit = zx279133_lan_fdb_hit,
+diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
+index 265d907..d3d5539 100644
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -8,6 +8,7 @@
+ #include <linux/device.h>
+ #include <linux/etherdevice.h>
+ #include <linux/firmware.h>
++#include <linux/if_vlan.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+ #include <linux/mdio.h>
+@@ -3797,6 +3798,39 @@ u32 zx279133_lan_up_port_held(struct zx279133_eth *eth)
+ 	return ppu;
+ }
+ 
++/* LAN 口 ppu（PPU 1..5）的 SPA 字段 42 按 MTU 写，同原厂 spa_set_pkt_filter_len() 只改字段 42、[31:28] 留着 */
++static int zx279133_lan_frame_len_write(struct zx279133_eth *eth, u32 ppu,
++					unsigned int mtu)
++{
++	u32 value;
++	int ret;
++
++	ret = zx279133_spa_indirect_read(eth, ppu, ZX279133_SPA_WORD_FRAME_LEN,
++					 &value);
++	if (ret)
++		return ret;
++	value = (value & ~(ZX279133_SPA_FRAME_LEN_MAX | ZX279133_SPA_FRAME_LEN_MIN)) |
++		ZX279133_SPA_FRAME_LEN_WORD(ZX279133_SPA_FRAME_LEN(mtu));
++	return zx279133_spa_indirect_write(eth, ppu, ZX279133_SPA_WORD_FRAME_LEN,
++					   value);
++}
++
++/* CPU 注入口（内存 15）留在 2000 的下限，靠的是 LAN 口的 MTU 封顶之后任何一帧都在它之内 */
++static_assert(ZX279133_SPA_FRAME_LEN(ZX279133_LAN_USER_MAX_MTU) <=
++	      ZX279133_SPA_FRAME_LEN_FLOOR);
++
++/*
++ * 交换驱动设 LAN 口的 MTU（DSA 的 port_change_mtu 与交换驱动 probe）：PPU 口 ppu（1..5）的 SPA 字段 42 改成 MTU 加以太网头与一个 VLAN 标签，这个口在 NP 入口放行的帧长就由它的 MTU 定，超过的丢掉。
++ * 调用方在 LAN 的 control 区段里（硬件已准备、时钟开着），读改写由 lan_control_lock 串起来。NP 配置只在第一次准备时写，之后拆、装硬件都留着这个字，不用补写。
++ */
++int zx279133_np_lan_mtu_set(struct zx279133_eth *eth, u32 ppu, unsigned int mtu)
++{
++	if (ppu < ZX279133_9132_UNI_PPU_FIRST || ppu > ZX279133_9132_OUTERPHY_PPU ||
++	    mtu < ETH_MIN_MTU || mtu > ZX279133_LAN_USER_MAX_MTU)
++		return -EINVAL;
++	return zx279133_lan_frame_len_write(eth, ppu, mtu);
++}
++
+ /*
+  * LAN 一侧的 PPU 状态：LAN 口的入口起始 PC、协议动作表与口属性。
+  *
+@@ -3834,13 +3868,16 @@ static int zx279133_lan_port_bringup(struct zx279133_eth *eth)
+ 	ret = zx279133_spa_indirect_write(eth, 10, 1, 0x0000088e);
+ 	if (ret)
+ 		return ret;
+-	ret = zx279133_spa_indirect_write(eth, 10, 10, 0x01f4000c);
++	ret = zx279133_spa_indirect_write(eth, 10, ZX279133_SPA_WORD_FRAME_LEN,
++					  ZX279133_SPA_FRAME_LEN_WORD(ZX279133_SPA_FRAME_LEN_FLOOR));
+ 	if (ret)
+ 		return ret;
+ 	ret = zx279133_spa_indirect_write(eth, 10, 13, 0x00008008);
+ 	if (ret)
+ 		return ret;
+-	ret = zx279133_spa_indirect_write(eth, 15, 10, 0x01f4000c);
++	ret = zx279133_spa_indirect_write(eth, ZX279133_9132_CONDUIT_PPU,
++					  ZX279133_SPA_WORD_FRAME_LEN,
++					  ZX279133_SPA_FRAME_LEN_WORD(ZX279133_SPA_FRAME_LEN_FLOOR));
+ 	if (ret)
+ 		return ret;
+ 	/*
+@@ -3855,9 +3892,6 @@ static int zx279133_lan_port_bringup(struct zx279133_eth *eth)
+ 	 * word 19 and its mirror back to 0x00042000 stopped them again).
+ 	 */
+ 	ret = zx279133_spa_indirect_write(eth, 5, 1, 0x0000088f);
+-	if (ret)
+-		return ret;
+-	ret = zx279133_spa_indirect_write(eth, 5, 10, 0x0a00000c);
+ 	if (ret)
+ 		return ret;
+ 	ret = zx279133_spa_indirect_write(eth, 5, 13, 0x00008008);
+@@ -3880,6 +3914,11 @@ static int zx279133_lan_port_bringup(struct zx279133_eth *eth)
+ 	ret = zx279133_mf_eram_sync(eth, 5);
+ 	if (ret)
+ 		return ret;
++	for (i = ZX279133_9132_UNI_PPU_FIRST; i <= ZX279133_9132_OUTERPHY_PPU; i++) {
++		ret = zx279133_lan_frame_len_write(eth, i, ETH_DATA_LEN);
++		if (ret)
++			return ret;
++	}
+ 
+ 	/*
+ 	 * NP 配置刚整套写过，硬件里没有 lan_up 口：口这一侧，内存 1..7 的字 0 由 zx279133_ppu_mcode_prepare() 按微码写回入口，内存 1..5 的 iswanport 由 zx279133_mf_port_ppuinit() 清掉，各 LAN 口的协议动作表在上面写回 LAN 表；全局这一侧，SDT 1 项 0 由 zx279133_np_ppu_init_tail() 重写，NPPT +0x10、+0x8000 被 NPPT 全局软复位清掉。期望的 lan_up 口由 zx279133_hardware_prepare() 末尾的 zx279133_lan_up_sync() 补写。
+@@ -3907,7 +3946,8 @@ int zx279133_wan_port_bringup(struct zx279133_eth *eth)
+ 	ret = zx279133_mcode_port_entry_set(eth, 0);
+ 	if (ret)
+ 		return ret;
+-	ret = zx279133_spa_indirect_write(eth, 0, 10, 0x01f4000c);
++	ret = zx279133_spa_indirect_write(eth, 0, ZX279133_SPA_WORD_FRAME_LEN,
++					  ZX279133_SPA_FRAME_LEN_WORD(ZX279133_SPA_FRAME_LEN_FLOOR));
+ 	if (ret)
+ 		return ret;
+ 
+@@ -3927,7 +3967,8 @@ int zx279133_wan_port_bringup(struct zx279133_eth *eth)
+ 	ret = zx279133_spa_indirect_write(eth, 6, 1, 0x0000088f);
+ 	if (ret)
+ 		return ret;
+-	ret = zx279133_spa_indirect_write(eth, 6, 10, 0x01f4000c);
++	ret = zx279133_spa_indirect_write(eth, 6, ZX279133_SPA_WORD_FRAME_LEN,
++					  ZX279133_SPA_FRAME_LEN_WORD(ZX279133_SPA_FRAME_LEN_FLOOR));
+ 	if (ret)
+ 		return ret;
+ 	ret = zx279133_spa_indirect_write(eth, 6, 13, 0x00008008);
+@@ -4847,20 +4888,19 @@ static void zx279133_spa_port_attr_init(struct zx279133_eth *eth)
+ 	int mem_id;
+ 
+ 	/*
+-	 * np.ko spa_init() per-port attribute tables for CPU133:
+-	 * attr 42 writes 0x0A00000C (0xFA00000C & 0x0fffffff) to the low
+-	 * 28 bits of SPA address 10, attr 8 writes 6 on the CPU-side
+-	 * memories {10,12,14} and 7 elsewhere, attr 9 writes 0x111 (both
+-	 * at address 1), and the per-port default TPID selection
+-	 * (attrs 48-67) writes 0x8008 at address 13 (attrs 49 and 53 = 1,
+-	 * the rest 0) for all 64 memories plus memory 15; addresses 14
+-	 * and 15 stay 0. attr 4 writes 7 at address 0 for the PON-side
+-	 * memory ids 49-54.
++	 * 原厂 np.ko spa_init() 给 CPU133 的口属性表：字 1 的属性 8 在 CPU 一侧的内存 10、12、14 写 6、别处写 7，属性 9 写 0x111；默认 TPID 选择（属性 48–67）给 64 个内存与内存 15 的字 13 写 0x8008（属性 49、53 为 1，其余 0），字 14、15 留 0；属性 4 给 PON 一侧的内存 49–54 的字 0 写 7。
++	 * 字段 42（字 10 的帧长上、下限）原厂 spa_init() 写 16000/12，这里写 2000/12，LAN 口随后由 zx279133_lan_port_bringup() 按口的 MTU 改写（ZX279133_SPA_FRAME_LEN_FLOOR 上方的说明）。
+ 	 */
+ 	for (mem_id = 0; mem_id < 64; mem_id++) {
+-		if (!zx279133_spa_indirect_read(eth, mem_id, 10, &value)) {
+-			value = (value & ~GENMASK(27, 0)) | 0x0a00000c;
+-			zx279133_spa_indirect_write(eth, mem_id, 10, value);
++		if (!zx279133_spa_indirect_read(eth, mem_id,
++						ZX279133_SPA_WORD_FRAME_LEN,
++						&value)) {
++			value = (value & ~(ZX279133_SPA_FRAME_LEN_MAX |
++					   ZX279133_SPA_FRAME_LEN_MIN)) |
++				ZX279133_SPA_FRAME_LEN_WORD(ZX279133_SPA_FRAME_LEN_FLOOR);
++			zx279133_spa_indirect_write(eth, mem_id,
++						    ZX279133_SPA_WORD_FRAME_LEN,
++						    value);
+ 		}
+ 
+ 		if (!zx279133_spa_indirect_read(eth, mem_id, 1, &value)) {
+diff --git a/drivers/net/ethernet/zte/zx279133-switch.c b/drivers/net/ethernet/zte/zx279133-switch.c
+index 83cee8b..016d47f 100644
+--- a/drivers/net/ethernet/zte/zx279133-switch.c
++++ b/drivers/net/ethernet/zte/zx279133-switch.c
+@@ -88,7 +88,7 @@
+ #define ZX279133_LAN1_XPCS_MII_DUPLEX		BIT(8)
+ #define ZX279133_LAN1_XPCS_MII_AN_EN		BIT(12)
+ 
+-/* XMAC0 words written by the vendor's xamc_init_conf_by_speed() */
++/* 原厂 xamc_init_conf_by_speed() 给 XMAC0 写的几个字；RX_INIT 里的 GPSL（原厂 16000）由 zx279133_lan1_xmac_init() 换成口的 MTU 对应的值 */
+ #define ZX279133_LAN1_XMAC_TX_INIT		0x00010000
+ #define ZX279133_LAN1_XMAC_RX_INIT		0x3e8000c6
+ #define ZX279133_LAN1_XMAC_FRAME_INIT		0x80000001
+@@ -161,6 +161,15 @@
+ 					 (port) - ZX279133_SWITCH_DSA_PORT_MIN)
+ #define ZX279133_UNI_DIAG_SIZE		0x100
+ 
++/*
++ * MAC 的巨帧门限（GPSL）：与 NP 入口的帧长门（SPA 字段 42，ZX279133_SPA_FRAME_LEN()）放同一个长度，再加上 MAC 计进去的 FCS，MMC 的 rx_oversize 记的就是超过本口 MTU 的帧。GPSL 只分类、不丢（XMAC0 实测：超过的照样交给 NP），截帧由字段 42 做。DW 的 GPSL 给带 VLAN 标签的帧自己多算 4 字节，低于 1518 的值按 1518 算（databook），这里不写低于 1518 的值。
++ */
++static u32 zx279133_switch_gpsl(int mtu)
++{
++	return max_t(u32, ZX279133_SPA_FRAME_LEN(mtu) + ETH_FCS_LEN,
++		     ETH_FRAME_LEN + ETH_FCS_LEN);
++}
++
+ struct zx279133_switch;
+ 
+ enum zx279133_lan1_lane {
+@@ -172,6 +181,8 @@ enum zx279133_lan1_lane {
+ struct zx279133_switch {
+ 	struct device *dev;
+ 	struct zx279133_lan_service *service;
++	/* 各 DSA 口的 MTU（zx279133_switch_port_change_mtu()）；SMAC、XMAC0 的巨帧门限照它写，XMAC0 的在 lane_lock 下改 */
++	int port_mtu[ZX279133_SWITCH_DSA_NUM_PORTS];
+ 	/* The Uni SerDes ("lan-serdes" on the NPPT node) */
+ 	struct phy *serdes;
+ 	bool serdes_powered;
+@@ -494,7 +505,10 @@ static void zx279133_lan1_xmac_init(struct zx279133_switch *priv, u32 sel)
+ 	zx279133_switch_nppt_write(priv, base + ZX279133_XMAC_DUPLEX,
+ 				   val & ~ZX279133_XMAC_HALF_DUPLEX);
+ 	zx279133_switch_nppt_write(priv, base + ZX279133_XMAC_RX_CTRL,
+-				   ZX279133_LAN1_XMAC_RX_INIT);
++				   (ZX279133_LAN1_XMAC_RX_INIT &
++				    ~ZX279133_XMAC_RX_GPSL) |
++				   FIELD_PREP(ZX279133_XMAC_RX_GPSL,
++					      zx279133_switch_gpsl(priv->port_mtu[ZX279133_SWITCH_DSA_OUTER_PORT])));
+ 	zx279133_switch_nppt_write(priv, base + ZX279133_XMAC_FRAME_CFG,
+ 				   ZX279133_LAN1_XMAC_FRAME_INIT);
+ 	zx279133_switch_nppt_write(priv, base + ZX279133_XMAC_MODE_CFG,
+@@ -1180,8 +1194,10 @@ static void zx279133_switch_smac_init(struct zx279133_switch *priv)
+ 
+ 		zx279133_switch_nppt_write(priv, base + ZX279133_SMAC_AN_CTRL,
+ 					    ZX279133_SMAC_AN_CTRL_VALUE);
+-		zx279133_switch_nppt_write(priv, base + ZX279133_SMAC_AN_CTRL2,
+-					    ZX279133_SMAC_AN_CTRL2_VALUE);
++		/* 原厂写 GPSL 0x3fff，这里写口的 MTU 对应的值（zx279133_switch_port_change_mtu()） */
++		zx279133_switch_nppt_write(priv, base + ZX279133_SMAC_EXT_CFG,
++					    FIELD_PREP(ZX279133_SMAC_EXT_CFG_GPSL,
++						       zx279133_switch_gpsl(priv->port_mtu[ZX279133_SWITCH_DSA_PORT_MIN + mac])));
+ 		/*
+ 		 * The packet filter (+0x08) and the speed word (+0xe0), with the
+ 		 * vendor's values, in the vendor's order: the filter first, then
+@@ -2932,6 +2948,79 @@ static int zx279133_switch_set_ageing_time(struct dsa_switch *ds,
+ 	return 0;
+ }
+ 
++/*
++ * 用户口的 MTU 上限：conduit（lan-cpu0）的 max_mtu 是 ZX279133_LAN_MAX_MTU，即这个上限加标签的 4 字节，dsa_user_change_mtu() 本来就按 conduit 封顶（最大用户口 MTU 加标签超过 conduit 的 max_mtu 时 -ERANGE），这里报同一个数，ip link 看到的 maxmtu 就是能设的。
++ * CPU 收不了巨帧之前就是它：IDM 收包描述符字 1 bit 14 的帧（进了 jumbo 缓冲的）驱动丢掉。1970 出自上游 SR1010 的 RTL8372N 驱动（1970 + 以太网头 14 + FCS 4 + C-tag 4 + S-tag 4 = 1996，即原厂 SDT 1 的全局 L2 MTU）；本机线上没有 S-tag，最长的帧 1992 字节（带 VLAN 标签与 FCS）在它之内。巨帧接 IDM jumbo 池之后，conduit 上限、全局 L2/L3 MTU、SDET 与 RED 的 jumbo 门一起改。
++ */
++static int zx279133_switch_port_max_mtu(struct dsa_switch *ds, int port)
++{
++	return ZX279133_LAN_USER_MAX_MTU;
++}
++
++static void zx279133_switch_gpsl_write(struct zx279133_switch *priv, int port)
++{
++	u32 gpsl = zx279133_switch_gpsl(priv->port_mtu[port]);
++	u32 reg, value;
++
++	if (port == ZX279133_SWITCH_DSA_OUTER_PORT) {
++		reg = ZX279133_XMAC0_BASE + ZX279133_XMAC_RX_CTRL;
++		zx279133_switch_xmac_lock(priv);
++		value = zx279133_switch_nppt_read(priv, reg);
++		zx279133_switch_nppt_write(priv, reg,
++					   (value & ~ZX279133_XMAC_RX_GPSL) |
++					   FIELD_PREP(ZX279133_XMAC_RX_GPSL, gpsl));
++		zx279133_switch_xmac_unlock(priv);
++		return;
++	}
++	reg = ZX279133_SMAC_BASE(port - ZX279133_SWITCH_DSA_PORT_MIN) +
++	      ZX279133_SMAC_EXT_CFG;
++	value = zx279133_switch_nppt_read(priv, reg);
++	zx279133_switch_nppt_write(priv, reg,
++				   (value & ~ZX279133_SMAC_EXT_CFG_GPSL) |
++				   FIELD_PREP(ZX279133_SMAC_EXT_CFG_GPSL, gpsl));
++}
++
++/*
++ * 口的 MTU 决定这个口收多长的帧：NP 入口的帧长门（SPA 字段 42，zx279133_np_lan_mtu_set()）随它，超过的帧在 NP 入口丢掉、记 SPA PKT FILTER（NPPT +0x8ce8）；MAC 的巨帧门限（SMAC0..3、XMAC0 的 GPSL）也随它，只管 MMC 把哪些帧记成 oversize。门只在入口：NP 转发不查出口口的 MTU，所以交换注册时置 mtu_enforcement_ingress，DSA 把同一网桥里各口的 MTU 归一（dsa_bridge_mtu_normalization()），与 Linux 网桥按出口 MTU 丢的语义对齐。
++ * CPU 口（DSA 在 conduit 的 MTU 变了时用最大的用户口 MTU 调来）不写硬件：CPU 发进 NP 的帧过 CPU 注入口（SPA 内存 15），它留在原厂的 2000 下限（ZX279133_SPA_FRAME_LEN_FLOOR 上方的说明），用户口封顶之后任何一帧都在其内。
++ */
++static int zx279133_switch_port_change_mtu(struct dsa_switch *ds, int port,
++					   int new_mtu)
++{
++	struct zx279133_switch *priv = ds->priv;
++	bool outer = port == ZX279133_SWITCH_DSA_OUTER_PORT;
++	int ret;
++
++	if (port == ZX279133_SWITCH_DSA_CPU_PORT)
++		return 0;
++	if (port < ZX279133_SWITCH_DSA_PORT_MIN ||
++	    port > ZX279133_SWITCH_DSA_PORT_MAX)
++		return -EINVAL;
++
++	/* lan1 的车道编程（zx279133_lan1_xmac_init()）照 port_mtu 写 XMAC0 的 GPSL，在 lane_lock 下改 */
++	if (outer)
++		mutex_lock(&priv->lane_lock);
++	if (!zx279133_lan_service_control_begin(priv->service)) {
++		ret = -ENETDOWN;
++		goto out;
++	}
++	ret = zx279133_lan_service_port_mtu_set(priv->service,
++						ZX279133_SWITCH_DSA_PPU(port),
++						new_mtu);
++	if (!ret) {
++		priv->port_mtu[port] = new_mtu;
++		zx279133_switch_gpsl_write(priv, port);
++	}
++	zx279133_lan_service_control_end(priv->service);
++out:
++	if (outer)
++		mutex_unlock(&priv->lane_lock);
++	if (ret)
++		dev_err(priv->dev, "port %d: MTU %d not written to the NP (%d)\n",
++			port, new_mtu, ret);
++	return ret;
++}
++
+ static const struct dsa_switch_ops zx279133_switch_dsa_ops = {
+ 	.get_tag_protocol = zx279133_switch_get_tag_protocol,
+ 	.setup = zx279133_switch_setup,
+@@ -2944,6 +3033,8 @@ static const struct dsa_switch_ops zx279133_switch_dsa_ops = {
+ 	.port_vlan_add = zx279133_switch_port_vlan_add,
+ 	.port_vlan_del = zx279133_switch_port_vlan_del,
+ 	.port_stp_state_set = zx279133_switch_port_stp_state_set,
++	.port_change_mtu = zx279133_switch_port_change_mtu,
++	.port_max_mtu = zx279133_switch_port_max_mtu,
+ 	.port_fast_age = zx279133_switch_port_fast_age,
+ 	.port_fdb_add = zx279133_switch_port_fdb_add,
+ 	.port_fdb_del = zx279133_switch_port_fdb_del,
+@@ -3115,6 +3206,8 @@ static int zx279133_switch_dsa_register(struct device *dev,
+ 			      ZX279133_SWITCH_DSA_PORT_MIN + 1;
+ 	ds->ops = &zx279133_switch_dsa_ops;
+ 	ds->priv = priv;
++	/* 帧长门只在入口（SPA 字段 42），同一网桥的口要同一个 MTU（zx279133_switch_port_change_mtu() 上方的说明） */
++	ds->mtu_enforcement_ingress = true;
+ 	priv->ds = ds;
+ 
+ 	mutex_init(&priv->fdb_lock);
+@@ -3175,7 +3268,7 @@ static int zx279133_switch_probe(struct platform_device *pdev)
+ 	struct device_node *mdio_np;
+ 	struct zx279133_switch *priv;
+ 	u32 status;
+-	int ret;
++	int ret, i;
+ 
+ 	if (!dev->parent || !dev->parent->of_node)
+ 		return dev_err_probe(dev, -ENODEV,
+@@ -3188,6 +3281,8 @@ static int zx279133_switch_probe(struct platform_device *pdev)
+ 
+ 	priv->dev = dev;
+ 	dev_set_drvdata(dev, priv);
++	for (i = 0; i < ZX279133_SWITCH_DSA_NUM_PORTS; i++)
++		priv->port_mtu[i] = ETH_DATA_LEN;
+ 	mutex_init(&priv->lane_lock);
+ 	spin_lock_init(&priv->lan1_state_lock);
+ 	INIT_DELAYED_WORK(&priv->lan1_work, zx279133_lan1_work);
+@@ -3277,6 +3372,15 @@ static int zx279133_switch_probe(struct platform_device *pdev)
+ 	 * what this driver used to leave them at.
+ 	 */
+ 	zx279133_switch_smac_init(priv);
++	/* NP 入口的帧长门按各口的 MTU 再写一遍：交换驱动解绑又绑定时 NP 里还留着上一次的值 */
++	for (i = ZX279133_SWITCH_DSA_PORT_MIN; i <= ZX279133_SWITCH_DSA_PORT_MAX; i++) {
++		ret = zx279133_lan_service_port_mtu_set(priv->service,
++							ZX279133_SWITCH_DSA_PPU(i),
++							priv->port_mtu[i]);
++		if (ret)
++			dev_warn(dev, "port %d: MTU %d not written to the NP (%d)\n",
++				 i, priv->port_mtu[i], ret);
++	}
+ 
+ 	zx279133_lan_service_control_end(priv->service);
+ 
+diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
+index cdd6ce8..2e2a369 100644
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -127,44 +127,15 @@ extern u16 zx279133_tx_port;
+ #define ZX279133_LAN_VID		62
+ #define ZX279133_LAN_MAX_MTU		(ZX279133_MAX_MTU + VLAN_HLEN)
+ /*
+- * The 9132's per-port attribute memories (the SPA memory ids, which are the
+- * chip's own port numbers): 1..4 are the four UNI jacks, 5 is XMAC0 and 15
+- * is the CPU.
++ * 9132 的口属性内存（SPA 内存号，即芯片自己的口号）：1..4 是四个 UNI 口（SMAC0..3），5 是 XMAC0，15 是 CPU。
+  *
+- * The CPU is the trap port, not a MAC.  The vendor prints the namespace
+- * itself - print_p_port(), np_133.ko 0xf6c80: "SPA_CPU_MEMID = 0xf" - and
+- * its IDM transmit descriptors carry inport = 0x0f, while the outport map
+- * sends dest_port 15 to the CPU's queue 0x193.  PPU 5 is XMAC0, the 10G
+- * SerDes MAC, which on this board has no peer: the vendor's board reads zero
+- * in its registers, because the vendor never programs the block.
++ * CPU 是 trap 口、不是 MAC：原厂 print_p_port()（np_133.ko 0xf6c80）自己打印 "SPA_CPU_MEMID = 0xf"，原厂 IDM 发包描述符的 inport 是 0x0f，出口映射把目的口 15 送到 CPU 的队列 0x193。XMAC0 后面接什么随板子，F7615MV3 上是 2.5G 口（ZX279133_9132_OUTERPHY_PPU）。
+  */
+ #define ZX279133_9132_UNI_PPU_FIRST	1
+ #define ZX279133_9132_UNI_PPU_LAST	4
+ #define ZX279133_9132_CONDUIT_PPU	15
+ /*
+- * PPU 5 is the 2.5G jack's port on the 9132: the vendor's own port for that
+- * jack, whose attribute table it names spa_port_attr_xmac_0 (docs/92 §70.3).
+- * It is not one of the four UNI jacks and it is not the CPU trap port, so
+- * zx279133_9132_port_init() leaves it alone - zx279133_9132_ppu5_words()
+- * gives it the vendor's whole word set instead.
+- *
+- * What is on the far side of it, and what is not (docs/92 §82, measured):
+- *
+- *   - the far side is the **RTL8226**, over a 1000BASE-X link (the RTL8226
+- *     answers Clause 45 with a 1000BASE-X PCS BMCR of 0x3000, and U-Boot's
+- *     own net init brings that link up: "phy_id:0x5; port:0x4;", "mac 4 phy
+- *     status changed: 1000M full-duplex");
+- *   - the **XMAC0 lane is not this port**.  XMAC0 + Uni SerDes + XPCS0 is
+- *     the 9132's **CPU port** - the DSA conduit, the lane every 1G jack
+- *     reaches the SoC through, and the lane the switch driver programs.
+- *
+- * The port has a DSA user port of its own now: it is DSA port 8, it carries
+- * the transport VID 63, and the tagger dispatches on that VID (docs/92 §90).
+- *
+- * The IDM reports the source port of a frame in the descriptor's word 1, so
+- * a frame that came in on this port is the one with source 5 - and it is
+- * handed to the conduit with the transport VID 63, which is what the tagger
+- * reads to say which port it came in on.
++ * PPU 5 是 9132 的 outerphy 口，原厂把它的口属性表叫 spa_port_attr_xmac_0，即 XMAC0：F7615MV3 上它经 Uni SerDes 与 XPCS0 接 2.5G 口的 RTL8221B（交换驱动 zx279133-switch.c 的 lan1 部分照原厂 mac 4 的流程驱动），是 DSA 口 8、传输 VID 63（55 + 8），标签驱动按这个 VID 分派。IDM 收包描述符字 1 的源口是 5 的帧就是从这个口进来的。CPU 与各口之间不经 XMAC0，走 IDM 的队列（交换驱动开头的说明）。
+  */
+ #define ZX279133_9132_OUTERPHY_PPU	5
+ #define ZX279133_TX_RECLAIM_DELAY_MS	10
+@@ -831,6 +802,22 @@ enum {
+ #define ZX279133_SPA_PORT_WORD_ATTR4	GENMASK(23, 21)
+ /* The PPU's ports are its SPA memory ids, 0 to 63. */
+ #define ZX279133_9132_PORT_COUNT	64
++/*
++ * SPA 字 10 的字段 42：这个口收进来的帧的长度上、下限，超出的帧在 NP 入口丢掉。写法照原厂 spa_set_pkt_filter_len()（np.ko .text+0x687c）：字 = 上限 << 14 | 下限，[31:28] 是别的字段、读改写时留着。
++ *
++ * 原厂的取值（参照，亲验 np.ko 反汇编与 kmod-trace）：spa_init() 给 64 个内存写 16000/12；运行期用户态配置项 Mtu.mtusize 经 switch.ko sw_other_set_onu_mtu()（先钳到 ≤2000）调 np.ko zte_api_sw_other_set_onu_mtu(2000)，它把 2000 − 4 交给 tm_stream_l2_maxframe_length_set()，后者给内存 0..50 写、g_pon_cputype 为 1 时把内存 0、12、15 钳到 ≥2000，钳过的值又被沿用到后面所有内存，所以原厂系统上读到的是全口 0x01f4000c（上限 2000）；按口设的 zte_api_sw_set_port_mtu(口, m) 写 m − 4（原厂内核里没有调用者）。TM 一侧另有 tm_jumbo_init() 的 SDET 下行最大帧 9600。
++ *
++ * 比法是实测的（zte-f7615mv3 的 captures/20261210-wired5/）：不含 FCS、含 VLAN 标签的整帧长不超过上限就放行，超过的丢掉并记 SPA PKT FILTER（NPPT +0x8ce8 的低 16 位，原厂 spa_stats() 打印的计数）。本驱动：LAN 口（内存 1..5，DSA 口 4..8）的上限随口的 MTU 设（zx279133_np_lan_mtu_set()），即 MTU 加以太网头与一个 VLAN 标签。口的 MTU 只由交换驱动持有（zx279133_switch.port_mtu）：NP 配置第一次写时 LAN 口按缺省的 1500 写，交换驱动 probe 时与 SMAC 一起按它的 MTU 再写一遍（交换驱动解绑又绑定时 NP 里还留着上一次的值）。别的内存一律 2000（ZX279133_SPA_FRAME_LEN_FLOOR），不取 spa_init() 的 16000——原厂运行期只改内存 0..50，51..63 留着 16000，这里 64 个都写 2000，没有口的内存不该比任何口放行更长的帧：CPU 注入口（内存 15）、PON 口（内存 0 与伴随内存 14）与 eth0 的上联（内存 6）在原厂就是 ≥2000 的下限，它们除了 netdev 发的帧还过 OMCI 一类不经 netdev MTU 的帧；内存 10 是内存 5 的伴随项，原厂按口设 MTU 时只写口自己的内存，它也留在 2000。CPU 收不了巨帧之前 LAN 口的 MTU 封在 ZX279133_LAN_USER_MAX_MTU，任何一帧都在 2000 之内。
++ */
++#define ZX279133_SPA_WORD_FRAME_LEN	10
++#define ZX279133_SPA_FRAME_LEN_MAX	GENMASK(27, 14)
++#define ZX279133_SPA_FRAME_LEN_MIN	GENMASK(13, 0)
++#define ZX279133_SPA_FRAME_LEN_LOW	12
++#define ZX279133_SPA_FRAME_LEN_FLOOR	2000
++#define ZX279133_SPA_FRAME_LEN(mtu)	((mtu) + VLAN_ETH_HLEN)
++#define ZX279133_SPA_FRAME_LEN_WORD(max) \
++	(FIELD_PREP(ZX279133_SPA_FRAME_LEN_MAX, (max)) | \
++	 FIELD_PREP(ZX279133_SPA_FRAME_LEN_MIN, ZX279133_SPA_FRAME_LEN_LOW))
+ /*
+  * The whole network processing block: the device tree maps it at
+  * 0x19000000 with a size of 16 MiB, and every block in it is reachable
+@@ -1059,7 +1046,11 @@ static inline u32 zx279133_idm_tx_done_reg(unsigned int queue)
+ #define ZX279133_XMAC0_BASE	0x140000
+ #define ZX279133_XMAC1_BASE	0x180000
+ #define ZX279133_XMAC_TX_CTRL	0x0000
++/*
++ * +0x10 是 MAC_Rx_Configuration，[29:16] 是 GPSL（巨帧门限）：寄存器的认定是推断，依据是 XMAC 的寄存器按 4 倍偏移与 Synopsys DesignWare XGMAC（上游 stmmac 的 dwxgmac2.h：XGMAC_RX_CONFIG 0x4、XGMAC_CONFIG_GPSL [29:16]、GPSLCE bit 6、WD bit 7、CST bit 2、ACS bit 1、IPC bit 9，XGMAC_PACKET_FILTER 0x8 的 RA、PR）逐位对得上——原厂 xamc_init_conf_by_speed() 给 +0x10 写 0x3e8000c6（GPSL 16000、GPSLCE、WD、CST、ACS），给 +0x20 写 0x80000001（RA、PR），MMC 的发包计数 +0x2070 即 XGMAC 的 0x81c。GPSL 的作用是实测的（zte-f7615mv3 的 captures/20261210-wired5/）：按带 FCS 的帧长比、带 VLAN 标签的帧多算 4，超过的帧记 MMC 的 rx_oversize，照样交给 NP，不丢。np.ko 的 xmac_set_maxframe() 把最大帧写进 +0x20（包过滤字），原厂里没有调用者，不照它。
++ */
+ #define ZX279133_XMAC_RX_CTRL	0x0010
++#define ZX279133_XMAC_RX_GPSL	GENMASK(29, 16)
+ #define ZX279133_XMAC_RX_IPC	BIT(9)
+ #define ZX279133_XMAC_FRAME_CFG	0x0020
+ #define ZX279133_XMAC_MODE_CFG	0x0280
+@@ -1147,7 +1138,11 @@ u32 zx279133_sopc_send_enable(void);
+ #define ZX279133_SMAC_COUNT		4
+ #define ZX279133_SMAC_BASE(mac)		(0x40000 * ((mac) + 1))
+ #define ZX279133_SMAC_AN_CTRL		0x0000
+-#define ZX279133_SMAC_AN_CTRL2		0x0004
++/*
++ * +0x04 是 MAC_Ext_Configuration，[13:0] 是 GPSL（巨帧门限，单位字节）：推断，依据是 SMAC 的寄存器偏移与 Synopsys DesignWare EQoS 对得上（上游 stmmac 的 dwmac4.h：GMAC_CONFIG 0x0、GMAC_EXT_CONFIG 0x4、GMAC_PACKET_FILTER 0x8 及其 RA bit 31、PR bit 0，GMAC_CONFIG 的 RE、TE、DCRS、DM、JD、ACS、2K（S2KP）；WD bit 19、CST bit 21、GPSLCE bit 23 dwmac4.h 没定义，按 EQoS databook 的位定义，未在本机核对）——+0x00 原厂写 0x00fa2203 = RE、TE、DCRS、DM、JD、WD、ACS、CST、S2KP、GPSLCE，+0x08 原厂写 0x80000001 = RA、PR，MMC 计数（调试台 cnt 的 smacN 窗口，+0x700 起）在 EQoS 的 MMC 偏移上。原厂 nppt_smac_init() 给 GPSL 写 0x3fff（16383）；本驱动随口的 MTU 写（zx279133_switch_port_change_mtu()）。按 databook，GPSL 按带 FCS 的帧长比、VLAN 帧多算 4 字节；S2KP 也置着时 GPSL 是否仍起作用未核，SMAC 的 GPSL 也没在本机量过（XMAC0 的量过：只记 oversize、不丢，见 ZX279133_XMAC_RX_GPSL）。截帧靠的是 NP 入口的 SPA 字段 42。
++ */
++#define ZX279133_SMAC_EXT_CFG		0x0004
++#define ZX279133_SMAC_EXT_CFG_GPSL	GENMASK(13, 0)
+ #define ZX279133_SMAC_PKT_FILTER	0x0008
+ #define ZX279133_SMAC_SPEED		0x00e0
+ #define ZX279133_SMAC_PORT_CTRL		0x0b00
+@@ -1164,7 +1159,6 @@ u32 zx279133_sopc_send_enable(void);
+ #define ZX279133_SMAC_SOPC_PULSE	0x343f0
+ #define ZX279133_SMAC_AN_CTRL_VALUE	0x00fa2203
+ #define ZX279133_SMAC_AN_CTRL_RESET_VALUE	0x00ba2203
+-#define ZX279133_SMAC_AN_CTRL2_VALUE	0x3fff
+ /*
+  * The shared soft-reset word at NPPT + 0x2c0004 carries one bit per block;
+  * the vendor's smac_reset() pulses bit(mac) to reset that MAC and nothing
+@@ -1723,6 +1717,7 @@ int zx279133_lan_up_sync(struct zx279133_eth *eth);
+ u32 zx279133_lan_up_port_held(struct zx279133_eth *eth);
+ void zx279133_lan_port_name(struct zx279133_eth *eth, u32 ppu, char *name);
+ int zx279133_np_lan_fwd_set(struct zx279133_eth *eth, u32 ppu, u32 fwd_mask);
++int zx279133_np_lan_mtu_set(struct zx279133_eth *eth, u32 ppu, unsigned int mtu);
+ void zx279133_rx_mode_work(struct work_struct *work);
+ void zx279133_program_spa_cpu_mac(struct zx279133_eth *eth,
+ 				  const unsigned char *addr);
