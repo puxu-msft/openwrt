@@ -1,0 +1,230 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] net: zx279133: LAN 口收包的传输标签一律按描述符字 1 合成，客户 VLAN 帧交给用户口；LAN 帧的长度与巨帧丢弃记在 conduit 上
+
+传输标签到不了 CPU：9132 的入口根本不加，外接 RTL8372N 时它加的那一层由 NP 的入口程序剥掉；两种情况下源口都由 PPU 报在 IDM 收包描述符字 1 里，驱动按它合成传输 VID、直调标签驱动。可是帧里已经带着 VLAN 标签（或帧型是 0x8899）时，zx279133_idm_rx_preserve_dsa_vlan() 与 ETH_P_REALTEK 的判断把它当成已有的 DSA 头：不合成、帧交给 conduit，eth_type_trans() 给出 ETH_P_XDSA，标签驱动从帧里读——客户的 VID 不在 59..63 的整帧返回 NULL、被 DSA 核心丢掉（不记任何计数），VID 1 被“旧格式规范化”改成 62、帧记到 lan4 上，0x8899 的帧（Realtek 交换芯片的 RRCP、环路检测）同样被丢。于是 LAN 口上的 8021q 上层口收不到带标签的帧，VID 0 的优先级标签帧也到不了网桥；按 VLAN 过滤的网桥同理（推断，没测）。主线 5dc2012dae7 实测（captures/20261210-wired7/raw/vlan0-main.txt）：主机经 lan2 不带标签 ping 20/20、lan-cpu0 与 lan2 各收 41；带 VID 10 时 lan-cpu0 比 lan2 多收 6 帧（主机的 ARP 广播），lan2.10 收 0；带 VID 1 时 lan-cpu0 比 lan2 多 6、lan4 收 6。
+
+改法：字 1 认得出源口时，传输 VID 一律按它合成、放进硬件加速标签，直调标签驱动；它只清这层元数据，帧里的字节（客户的 802.1Q、QinQ 外层、VID 0 优先级标签、别的帧型）原样交给用户口。只有字 1 认不出源口时才按帧里的头判（原生 Realtek 头、仍在帧里的传输标签），这一段原样保留。客户用 VID 59..63 时同样交给用户口：9132 的入口不加传输标签，帧里这几个 VID 也是客户的。
+
+同一段收包循环里，按帧长、巨帧池（字 1 bit 14）、建 skb 失败丢掉的 LAN 帧先认来源、记到 conduit（lan-cpu0）上；补缓冲失败与认不出的描述符和帧的来源无关，照旧记在 eth0。先前这几项都记在 eth0 上，抬开 NP 的帧长门时 lan1 进来的超长帧在 lan-cpu0 上看不到（captures/20261210-wired5/ 第三节）；改后记在 lan-cpu0，lanN 上仍然看不到（帧在认出用户口之前就丢了）。字 1 的源口与 conduit 指针每帧只取一次。
+
+类别：最佳方案（在现有“驱动直调标签驱动”的收包结构里；改用上游的 METADATA_HW_PORT_MUX 是另一种结构，不在本补丁）。根因归属：我方（补丁 390 原样引入、按外接交换写的收包规范化）。适用范围：已在 F7615MV3（9132）上验证；外接 RTL8372N 的一侧照字 1 的语义推断成立，本树没有这样的板子、未验证。
+
+验证：外部模块方式编译（-Werror、W=1）；内核补丁 -F0 重放。真机运行期（试验 wired7b = 本补丁加只在试验里用的调试台 jtx，captures/20261210-wired7/ 第五节）：带 VID 10 的 ARP 广播 lan-cpu0 与 lan2 各 +28、lan2.10 收 6（主线上 lan2 少 6、lan2.10 收 0），带 VID 1 的 lan4 不再误记；不带标签 ping 20/20 与主线相同；lan1 环回发 2000 字节帧记在 lan-cpu0 的 rx_length_errors（+10），eth0 不动；业务 lan pass（up1 938.5、down1 931.8、UDP 1472 B 946.8 Mbit/s，主线 934.5、931.5、931.8），业务 nat pass（UDP、TCP、IPv6、PPPoE 各 300/300，池回 0）。发方向带标签的端到端没测：主机经 EA7500 的 VLAN 76 接入口接入，设备回的 VID 10 帧在 EA7500 上被按标签分类丢掉（本补丁没改发方向）。独立评审一轮：没有 P1；一条 P2（0x8899 帧在字 1 认得出源口时仍被当成 Realtek 头丢掉）改成两种头都只在字 1 认不出源口时判；P3（适用范围与措辞、旧注释与新行为矛盾、源口与 conduit 指针每帧只取一次）都改了，改后重新上机即上面的读数。
+---
+diff --git a/drivers/net/ethernet/zte/zx279133-idm.c b/drivers/net/ethernet/zte/zx279133-idm.c
+index 265e6eb..df7a725 100644
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -851,6 +851,9 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
+ 		struct page *replacement = NULL;
+ 		struct page *page = NULL;
+ 		struct sk_buff *skb = NULL;
++		struct net_device *err_ndev = ndev;
++		struct net_device *lan_ndev;
++		u16 vport;
+ 		void *data;
+ 		dma_addr_t dma;
+ 		u32 word1;
+@@ -910,23 +913,26 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
+ 			zx279133_idm_rx_omci(eth, napi, stats, queue, desc, &buffer, word1);
+ 			goto reuse_buffer;
+ 		}
++		/*
++		 * wan_ports 设成 NP 上行口（lan_up）的 LAN 口跑 PON 口的入口程序、用 WAN 的协议动作表，它上送 CPU 的帧（推断）进 WAN 一组的队列、由 eth->napi 收；描述符字 1 的源口仍是这个口（本机是 PPU 口号 1..5，SR1010 是传输 VID），按它认出是 LAN 口来的帧。
++		 * 下面按帧长、巨帧池与建 skb 失败丢掉的帧也先认来源：LAN 口来的记在 conduit（lan-cpu0）上，与交给 DSA 的帧同一处；补缓冲失败与认不出的描述符和帧的来源无关，照旧记在 eth0。
++		 */
++		jack_source = zx279133_idm_rx_is_jack(word1);
++		vport = zx279133_idm_rx_lan_vport(word1);
++		lan_source = queue < ZX279133_LAN_RX_QUEUE_COUNT || vport;
++		lan_ndev = READ_ONCE(eth->lan_ndev);
++		err_ndev = lan_source && lan_ndev ? lan_ndev : ndev;
+ 		if (word1 & BIT(14)) {
+ 			u64_stats_inc(&stats->rx_jumbo_drops);
+-			zx279133_stats_rx_dropped(eth, ndev);
+-			zx279133_stats_rx_error(eth, ndev);
++			zx279133_stats_rx_dropped(eth, err_ndev);
++			zx279133_stats_rx_error(eth, err_ndev);
+ 			goto reuse_buffer;
+ 		}
+ 		if (len < ETH_HLEN || len > ZX279133_IDM_RX_FRAME_LIMIT) {
+-			zx279133_stats_rx_error(eth, ndev);
+-			zx279133_stats_rx_length_error(eth, ndev);
++			zx279133_stats_rx_error(eth, err_ndev);
++			zx279133_stats_rx_length_error(eth, err_ndev);
+ 			goto reuse_buffer;
+ 		}
+-		/*
+-		 * wan_ports 设成 NP 上行口（lan_up）的 LAN 口跑 PON 口的入口程序、用 WAN 的协议动作表，它上送 CPU 的帧（推断）进 WAN 一组的队列、由 eth->napi 收；描述符字 1 的源口仍是这个口（本机是 PPU 口号 1..5，SR1010 是传输 VID），按它认出是 LAN 口来的帧。
+-		 */
+-		jack_source = zx279133_idm_rx_is_jack(word1);
+-		lan_source = queue < ZX279133_LAN_RX_QUEUE_COUNT ||
+-			     zx279133_idm_rx_lan_vport(word1);
+ 
+ 		if (buffer.xsk) {
+ 			struct xdp_buff *replacement_xsk;
+@@ -964,9 +970,9 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
+ 				if (xdp_prog)
+ 					u64_stats_inc(&stats->xdp_pass);
+ 				if (unlikely(!zx279133_idm_xdp_pass_valid(xdp, true))) {
+-					zx279133_stats_rx_error(eth, ndev);
+-					zx279133_stats_rx_length_error(eth, ndev);
+-					zx279133_stats_rx_dropped(eth, ndev);
++					zx279133_stats_rx_error(eth, err_ndev);
++					zx279133_stats_rx_length_error(eth, err_ndev);
++					zx279133_stats_rx_dropped(eth, err_ndev);
+ 					goto xsk_recycle;
+ 				}
+ 				data = xdp->data;
+@@ -1010,7 +1016,7 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
+ 				memcpy(skb_put(skb, len), data, len);
+ 			} else {
+ 				u64_stats_inc(&stats->rx_skb_alloc_failures);
+-				zx279133_stats_rx_dropped(eth, ndev);
++				zx279133_stats_rx_dropped(eth, err_ndev);
+ 			}
+ 
+ xsk_recycle:
+@@ -1160,9 +1166,9 @@ xsk_recycle:
+ 				case XDP_PASS:
+ 					u64_stats_inc(&stats->xdp_pass);
+ 					if (unlikely(!zx279133_idm_xdp_pass_valid(&xdp, false))) {
+-						zx279133_stats_rx_error(eth, ndev);
+-						zx279133_stats_rx_length_error(eth, ndev);
+-						zx279133_stats_rx_dropped(eth, ndev);
++						zx279133_stats_rx_error(eth, err_ndev);
++						zx279133_stats_rx_length_error(eth, err_ndev);
++						zx279133_stats_rx_dropped(eth, err_ndev);
+ 						goto xdp_recycle;
+ 					}
+ 					data = xdp.data;
+@@ -1216,7 +1222,7 @@ xsk_recycle:
+ 					     ZX279133_RX_PAGE_SIZE);
+ 			if (!skb) {
+ 				u64_stats_inc(&stats->rx_skb_alloc_failures);
+-				zx279133_stats_rx_dropped(eth, ndev);
++				zx279133_stats_rx_dropped(eth, err_ndev);
+ 				zx279133_rx_recycle_page(page);
+ 				goto release_desc;
+ 			}
+@@ -1231,7 +1237,7 @@ xsk_recycle:
+ 				memcpy(skb_put(skb, len), data, len);
+ 			} else {
+ 				u64_stats_inc(&stats->rx_skb_alloc_failures);
+-				zx279133_stats_rx_dropped(eth, ndev);
++				zx279133_stats_rx_dropped(eth, err_ndev);
+ 			}
+ 			if (zx279133_idm_rx_post_page(eth, page)) {
+ 				u64_stats_inc(&stats->rx_refill_post_failures);
+@@ -1250,9 +1256,9 @@ deliver_skb:
+ 			bool lan_dsa_active;
+ 
+ 			if (unlikely(!pskb_may_pull(skb, ETH_HLEN))) {
+-				zx279133_stats_rx_dropped(eth, ndev);
+-				zx279133_stats_rx_error(eth, ndev);
+-				zx279133_stats_rx_length_error(eth, ndev);
++				zx279133_stats_rx_dropped(eth, err_ndev);
++				zx279133_stats_rx_error(eth, err_ndev);
++				zx279133_stats_rx_length_error(eth, err_ndev);
+ 				dev_kfree_skb_any(skb);
+ 				goto release_desc;
+ 			}
+@@ -1282,66 +1288,30 @@ deliver_skb:
+ 			if (lan_source && !lan_dsa_active) {
+ 				if (jack_source)
+ 					atomic64_inc(&eth->rx_jack_dropped);
+-				if (eth->lan_ndev)
+-					zx279133_stats_rx_dropped(eth, eth->lan_ndev);
++				zx279133_stats_rx_dropped(eth, err_ndev);
+ 				dev_kfree_skb_any(skb);
+ 				goto release_desc;
+ 			}
+ 
+-			if (lan_dsa_active && lan_source && eth->lan_ndev) {
+-				u16 transport_vid = zx279133_idm_rx_lan_vport(word1);
++			if (lan_dsa_active && lan_source && lan_ndev) {
+ 				bool dsa_header = false;
+ 
+-				/* The tag is gone: the port comes from word 1. */
+-				if (!transport_vid)
+-					transport_vid = ZX279133_LAN_VID;
+-
+-				rx_ndev = eth->lan_ndev;
+-				if (len >= ETH_HLEN &&
+-				    ((struct ethhdr *)skb->data)->h_proto ==
+-				    htons(ETH_P_REALTEK))
+-					dsa_header = true;
+-				else if (len >= sizeof(struct vlan_ethhdr))
+-					dsa_header = zx279133_idm_rx_preserve_dsa_vlan(
+-						(struct vlan_ethhdr *)skb->data);
+-				/* Native Realtek and VLAN-based DSA headers are already
+-				 * complete. Only synthesize the legacy transport tag for
+-				 * a genuinely untagged legacy frame.
+-				 */
+-				if (!dsa_header)
+-					zx279133_idm_rx_put_vlan(skb, transport_vid);
++				rx_ndev = lan_ndev;
+ 				/*
+-				 * The tag says which of the switch's ports the
+-				 * frame came in on, and the tagger is what turns
+-				 * that into the port's netdev.
+-				 *
+-				 * The four jacks are DSA user ports: they are
+-				 * the host's way in and out of the switch, and
+-				 * a frame that is not handed to them never
+-				 * reaches the host at all.  It is handed to the
+-				 * *conduit* instead - with the transport tag
+-				 * still on it - the frame arrives at the
+-				 * network stack with a VLAN tag no VLAN
+-				 * device claims, and the stack drops it
+-				 * before the IP layer ever sees it: the
+-				 * board's own address is on the bridge, the
+-				 * bridge's ports are the jacks, and nothing
+-				 * in between ever hands the frame over.
+-				 *
+-				 * The CPU port's receive function is the
+-				 * tree's own tagger
+-				 * (net_dsa_tag_zx279133_rtl8372n.c): it reads
+-				 * the tag, sets skb->dev to the port the
+-				 * frame came in on, and takes the tag off.
+-				 *
+-				 * Only the tag this driver put there itself
+-				 * is handed to it: the tagger reads the tag
+-				 * out of the frame, and a frame that carries
+-				 * its own header in the data is not the
+-				 * shape the tagger reads.
++				 * 传输标签到不了 CPU：9132 的入口根本不加，外接 RTL8372N 时它加的那一层由 NP 的入口程序剥掉；两种情况下源口都报在描述符字 1 里（9132 的口号 1..5、RTL8372N 的传输 VID 59..62，见 zx279133_idm_rx_lan_vport()）。所以字 1 认得出源口时，传输 VID 一律按它合成、放进硬件加速标签，直调本树的标签驱动：它按硬件加速标签认出用户口、只清这层元数据，帧里的字节不动，帧里的 VLAN 标签（客户的 802.1Q、QinQ 的外层、VID 0 的优先级标签）原样交给用户口上的 8021q 与网桥，别的帧型同样原样交过去。帧里的标签不能当传输标签读，否则客户的 VID 会被当成源口。
++				 * 字 1 认不出源口时才按帧里的头判：原生 Realtek 头与仍在帧里的传输标签（zx279133_idm_rx_preserve_dsa_vlan()）交给 conduit、由 DSA 核心经标签驱动收，其余合成缺省的传输 VID。
+ 				 */
+-				if (!dsa_header)
+-					cpu_dp = eth->lan_ndev->dsa_ptr;
++				if (!vport)
++					dsa_header = (len >= ETH_HLEN &&
++						      ((struct ethhdr *)skb->data)->h_proto ==
++						      htons(ETH_P_REALTEK)) ||
++						     (len >= sizeof(struct vlan_ethhdr) &&
++						      zx279133_idm_rx_preserve_dsa_vlan(
++							(struct vlan_ethhdr *)skb->data));
++				if (!dsa_header) {
++					zx279133_idm_rx_put_vlan(skb, vport ?: ZX279133_LAN_VID);
++					cpu_dp = lan_ndev->dsa_ptr;
++				}
+ 			}
+ 			/* The terminal PPU program marks only parsed transport tuples.
+ 			 * XDP may have changed that tuple before XDP_PASS delivery.
+@@ -1359,14 +1329,14 @@ deliver_skb:
+ 				struct net_device *user_ndev;
+ 				unsigned int user_len;
+ 
+-				tagged = cpu_dp->rcv(skb, eth->lan_ndev);
++				tagged = cpu_dp->rcv(skb, lan_ndev);
+ 				if (!tagged || !tagged->dev) {
+ 					/* The tagger does not free what it
+ 					 * rejects: every one of its error
+ 					 * paths returns NULL and leaves the
+ 					 * buffer alone.
+ 					 */
+-					zx279133_stats_rx_dropped(eth, eth->lan_ndev);
++					zx279133_stats_rx_dropped(eth, lan_ndev);
+ 					dev_kfree_skb_any(tagged ? tagged : skb);
+ 					goto release_desc;
+ 				}
