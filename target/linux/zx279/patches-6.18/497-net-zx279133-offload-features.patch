@@ -1,0 +1,196 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] net: zx279133: 卸载特性按本机原厂与本机微码对齐：RXHASH 只在装得上哈希钩子的微码上宣告，删死计数，发送校验和的说明改成出处
+
+问题：probe 无条件宣告 NETIF_F_RXHASH，而 RX 哈希钩子只在他机 SR1010 的微码（CRC 0xef1d7647）上装，本机原厂微码 mcode_mtk.bin（CRC 0x0c0fde02）下 zx279133_ppu_mcode_prepare() 不装、rx_hash_active 恒假，ethtool -k 显示的 rxhash 永远不生效；统计项 rx_hw_csum_packets 没有写者；zx279133.h 里发送校验和的说明写的是他机的观测，没写写法的出处；每次准备硬件都打一行“装的是本板微码、钩子不装”。
+
+原厂取证（本机原厂 plat_132.ko、netdriver.ko、np.ko 与原厂 vmlinux，反汇编加 kmod-trace 模拟器，亲验）：
+- 原厂内核注册 netdev 时只或上 GSO、GRO（register_netdevice），plat_132 的 cpu_net_register()（.text+0x9de8）与 netdriver 建 eth0–3 都不写 features，netdev_ops 没有 features_check、fix/set_features：原厂不宣告 SG、IP/IPV6/HW_CSUM、TSO、RXCSUM、RXHASH。
+- 发包：idm_cpu_tx()（.text+0x1141c）只写字 0 地址、字 1 [14:1] 长度与 [29:24]、字 2 的常量 0x00400000 与 [21:16] 出口，同一个 TCP 帧按 CHECKSUM_NONE 与 CHECKSUM_PARTIAL 发出的描述符逐字相同（模拟器）；字 1 bit 15、字 2 [14:0] 恒 0。
+- 收包：原厂不用硬件校验结果——cpu_net_rx()（.text+0xafc4）不写 skb 的 ip_summed、不设哈希；dump_net_desc() 对字 2–5 这些微码写的 soft define 字段的命名（字 2 trap reason、字 3 L3 偏移与 ipv4/ipv6/udp/tcp 解析位）里没有校验结果位。收包源到中断线、中断线到 CPU 都是 idm_cfg_int() 写死的静态分线，原厂没有按流哈希分队列。
+
+驱动的改动：
+1. np.c：新的 zx279133_ppu_mcode_rx_hash_probe() 在注册 netdev 之前取微码（本 target 经 CONFIG_EXTRA_FIRMWARE 编进内核，request_firmware_direct() 直接命中内建缓冲；取不到按不能装算）、按 zx279133_mcode_rx_hash_fits() 判这一份能不能装 RX 哈希钩子，结果记进 eth->rx_hash_capable，不能装时打一次原因（CRC 与钩子对照的 CRC）；准备硬件时（zx279133_ppu_mcode_prepare()）只在 rx_hash_capable 成立、且判据仍成立时装，所以 rx_hash_active 为真时一定宣告过 RXHASH。原先每次准备硬件都打的那行日志去掉；微码长度 103456 提成 ZX279133_MCODE_SIZE。
+2. main.c：NETIF_F_RXHASH 只在 rx_hash_capable 成立时宣告，本机原厂微码下不宣告；LAN conduit 的特性照 eth0 抄，随之一起，DSA 口取 conduit 的 vlan_features、本来就没有 RXHASH。不宣告 RXCSUM 的理由改成原厂事实。
+3. netdev.c、zx279133.h：删统计项 rx_hw_csum_packets（结构字段、ethtool 名表、枚举与读取）。
+4. zx279133.h：zx279133_tx_hw_csum 上方的说明改成事实与出处：写法出自他机 SR1010 的 cnjn 树（4130b7a66 引入时只用在 WAN，同日 dede010cc 加 LAN conduit 后 LAN 照 eth0 也请求，两路字 6 都是 0x08000000），配 SR1010 自己的微码（CRC 0xef1d7647）；本机原厂不用；“开着时 SSH/HTTP 建不起来”是 woodnaonly 在 SK-D840N 的 LAN 上的观测（Run 345），微码是 SK-D840N 自己的原厂 mcode_133.bin（woodnaonly 树里改名 mcode_intel.bin，CRC 0xc839b946）、LAN 字 6 是 0x003e0000，与 SR1010 的微码、字 6 都不同；再写上本机实测的结论（下一段）与保持关的理由。
+
+真机（试验 wired6：组主分支 e9ea6d664c1 加本补丁，加只在试验里的调试台 tcs——让指定端口的 TCP 帧按选定写法请求硬件校验和、到时自动回 0；网络测试系统，zte-f7615mv3 的 captures/20261210-wired6/）：
+- probe 打一次“RX hash is not offered: the PPU firmware (crc32 0x0c0fde02) is not the blob the hook was written against (0xef1d7647)”，eth0、lan-cpu0、lan2、br-lan 经 ETHTOOL_GFLAGS 读到的 rxhash 都是 off。
+- 发送校验和：设备经 AF_PACKET（vnet 头 NEEDS_CSUM）从 lan2 发 12 种帧（带选项的 SYN、纯 ACK、1–1460 字节载荷、带时间戳的满 MSS、带 IP 选项、FIN），驱动看到 CHECKSUM_PARTIAL；主机抓包逐帧判。软件补的与工具算好的逐字节相同；请求硬件的五种写法（bit 15 加偏移 ×2、只 bit 15、bit 15 加偏移 ×1、只写偏移 ×2、bit 15 加 ×2 加放行短帧），在字 6 0x08000000、0x0c000000 下，TCP 校验和字段全部原样是伪首部种子、其余字节不变；字 6 0x04000000 时帧回到 CPU。RED 入口丢弃与 QMG 入队丢弃都没涨。本机这条路不做发送校验和，SR1010 的字 6 在本板也不做，两台他机的差别更可能在微码（推断）。
+- 收益：iperf3 设备发 10 s 各 3 轮，不宣告 HW_CSUM（分段时拷贝顺带算）整机忙 39.5–39.8%，宣告后由驱动软件补 41.3–42.8%，都是 936–941 Mbit/s：没有可开的硬件档，宣告只会多花 CPU。
+- TSO：原厂测速的模板复制（字 4 [31:16] 段数、字 5 MSS 与末段长、字 6 [27:26] = 3）在本机照段数出帧、序号逐段推进、TCP 校验和逐段改对，但每段载荷都是第一段的（缓冲指针不推进），IP ID 不变：不是分段能力，不宣告 TSO。
+
+类别：长远可用方案。根因归属：我方（补丁 390 原样引入的他机特性与说明）。适用范围：板型专用（本机原厂件与本机微码的取证；哈希钩子的判据按微码 CRC，换了微码按判据走）。验证：外部模块方式编译（-Werror、W=1）；真机运行期（上一段，probe 的判定与特性在试验件上读到）；独立评审一轮（没有 P1；两条 P2 是说明里他机事实不准——两台他机的微码同名不同物、cnjn 树的 LAN 也开着发送校验和——已按 cnjn 树与补丁 390 的原文改正，P3 都改了）。
+---
+diff --git a/drivers/net/ethernet/zte/zx279133-main.c b/drivers/net/ethernet/zte/zx279133-main.c
+index 04d0ceb..b6c7775 100644
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -1517,9 +1517,16 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+ 	}
+ 	ndev->hw_features |= NETIF_F_HW_TC;
+ 	ndev->features |= NETIF_F_HW_TC;
+-	/* RX checksum offload requires a reliable per-packet hardware result. */
+-	ndev->hw_features |= NETIF_F_RXHASH;
+-	ndev->features |= NETIF_F_RXHASH;
++	/*
++	 * 不宣告 NETIF_F_RXCSUM：原厂收包不用硬件校验结果（plat_132.ko 的 cpu_net_rx() 不写 ip_summed；dump_net_desc() 对收包描述符字 2–5 这些微码写的 soft define 字段的命名里没有校验结果位）。只管 2.5G 口的 XMAC0 IPC 另排。
++	 * NETIF_F_RXHASH 只在这一份微码装得上 RX 哈希钩子时宣告：本板原厂微码上钩子不装、rx_hash_active 恒假，宣告了 ethtool -k 也只是一项永远不生效的开关。
++	 * LAN conduit 的特性照 eth0 抄（zx279133_lan_netdev_setup()），随之一起。
++	 */
++	zx279133_ppu_mcode_rx_hash_probe(eth);
++	if (eth->rx_hash_capable) {
++		ndev->hw_features |= NETIF_F_RXHASH;
++		ndev->features |= NETIF_F_RXHASH;
++	}
+ 	ndev->xdp_features = NETDEV_XDP_ACT_BASIC | NETDEV_XDP_ACT_REDIRECT |
+ 			     NETDEV_XDP_ACT_NDO_XMIT |
+ 			     NETDEV_XDP_ACT_XSK_ZEROCOPY;
+diff --git a/drivers/net/ethernet/zte/zx279133-netdev.c b/drivers/net/ethernet/zte/zx279133-netdev.c
+index 4720a6c..d37b35d 100644
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -1560,7 +1560,6 @@ enum zx279133_ethtool_stat {
+ 	ZX279133_STAT_RX_PAGE_ALLOC_FAILURES,
+ 	ZX279133_STAT_RX_COPY_FALLBACKS,
+ 	ZX279133_STAT_RX_SKB_ALLOC_FAILURES,
+-	ZX279133_STAT_RX_HW_CSUM_PACKETS,
+ 	ZX279133_STAT_RX_HW_HASH_PACKETS,
+ 	ZX279133_STAT_RX_REFILL_POST_FAILURES,
+ 	ZX279133_STAT_RX_REFILL_SHORTFALLS,
+@@ -1634,7 +1633,6 @@ static const char zx279133_gstrings_stats[ZX279133_STAT_COUNT][ETH_GSTRING_LEN]
+ 	"rx_page_alloc_failures",
+ 	"rx_copy_fallbacks",
+ 	"rx_skb_alloc_failures",
+-	"rx_hw_csum_packets",
+ 	"rx_hw_hash_packets",
+ 	"rx_refill_post_failures",
+ 	"rx_refill_shortfalls",
+@@ -1828,8 +1826,6 @@ static void zx279133_get_ethtool_stats(struct net_device *ndev,
+ 				u64_stats_read(&stats->rx_copy_fallbacks);
+ 			rx_data[ZX279133_STAT_RX_SKB_ALLOC_FAILURES] =
+ 				u64_stats_read(&stats->rx_skb_alloc_failures);
+-			rx_data[ZX279133_STAT_RX_HW_CSUM_PACKETS] =
+-				u64_stats_read(&stats->rx_hw_csum_packets);
+ 			rx_data[ZX279133_STAT_RX_HW_HASH_PACKETS] =
+ 				u64_stats_read(&stats->rx_hw_hash_packets);
+ 			rx_data[ZX279133_STAT_RX_REFILL_POST_FAILURES] =
+diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
+index d3d5539..2dd68b7 100644
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -4708,6 +4708,43 @@ static int zx279133_mcode_port_flow_set(struct zx279133_eth *eth, u32 value)
+ 	return zx279133_mcode_port_entry_set(eth, port);
+ }
+ 
++/* 这一份微码是不是 RX 哈希钩子写成时对照的那一份（ZX279133_MCODE_RX_HASH_CRC 上方的说明） */
++static bool zx279133_mcode_rx_hash_fits(const struct firmware *fw, u32 crc)
++{
++	return fw->size == ZX279133_MCODE_SIZE && crc == ZX279133_MCODE_RX_HASH_CRC;
++}
++
++static u32 zx279133_mcode_crc(const struct firmware *fw)
++{
++	return crc32_le(~0U, fw->data, fw->size) ^ ~0U;
++}
++
++/*
++ * 注册 netdev 之前判这一构建的微码能不能装 RX 哈希钩子，结果记进 rx_hash_capable，决定宣不宣告 NETIF_F_RXHASH；准备硬件时只在它成立时装钩子，所以 rx_hash_active 为真时一定宣告过。
++ * 取不到微码（不是编进内核的那种构建）就按不能装算、不等用户态补件，准备硬件时 zx279133_ppu_mcode_prepare() 照常报取不到的错。
++ */
++void zx279133_ppu_mcode_rx_hash_probe(struct zx279133_eth *eth)
++{
++	const struct firmware *fw;
++	u32 crc;
++
++	eth->rx_hash_capable = false;
++	if (!rx_hash)
++		return;
++	if (request_firmware_direct(&fw, ZX279133_MCODE_FIRMWARE, eth->dev)) {
++		dev_info(eth->dev,
++			 "PPU firmware not available at probe; RX hash is not offered\n");
++		return;
++	}
++	crc = zx279133_mcode_crc(fw);
++	eth->rx_hash_capable = zx279133_mcode_rx_hash_fits(fw, crc);
++	if (!eth->rx_hash_capable)
++		dev_info(eth->dev,
++			 "RX hash is not offered: the PPU firmware (crc32 0x%08x) is not the blob the hook was written against (0x%08x)\n",
++			 crc, ZX279133_MCODE_RX_HASH_CRC);
++	release_firmware(fw);
++}
++
+ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+ {
+ 	const struct firmware *fw;
+@@ -4738,13 +4775,9 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+ 	    inst_num * 8 + 16 > fw->size)
+ 		goto err_fw;
+ 	first = ALIGN(first, 4);
+-	blob_crc = crc32_le(~0U, fw->data, fw->size) ^ ~0U;
+-	hash = rx_hash && fw->size == 103456 &&
+-	       blob_crc == ZX279133_MCODE_RX_HASH_CRC;
+-	if (rx_hash && !hash)
+-		dev_info(eth->dev,
+-			 "the board's own PPU firmware is loaded; the RX-hash hook, which belongs to another blob, is not installed\n");
+-	if (fw->size == 103456 && blob_crc != ZX279133_MCODE_BOARD_CRC)
++	blob_crc = zx279133_mcode_crc(fw);
++	hash = eth->rx_hash_capable && zx279133_mcode_rx_hash_fits(fw, blob_crc);
++	if (fw->size == ZX279133_MCODE_SIZE && blob_crc != ZX279133_MCODE_BOARD_CRC)
+ 		dev_warn(eth->dev,
+ 			 "the PPU firmware is not this board's own (crc32 0x%08x, expected 0x%08x): the PPU will not forward frames\n",
+ 			 blob_crc, ZX279133_MCODE_BOARD_CRC);
+diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
+index 2e2a369..a97a485 100644
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -150,11 +150,12 @@ extern u16 zx279133_tx_port;
+ #define ZX279133_LAN_TX_WORD6		0x003e0000
+ #define zx279133_tx_word4_bit23		0
+ /*
+- * Keep IDM TX checksum generation disabled until its wire output is verified.
+- * Run 345 booted and answered ICMP but could not establish SSH/HTTP; clearing
+- * br-lan's TX checksum feature restored both without a reboot (2026-11-09).
+- * Do not advertise HW_CSUM to eth0, the LAN conduit or its bridge descendants.
+- * CHECKSUM_PARTIAL still falls back to skb_checksum_help() in the TX path.
++ * IDM 发包的校验和请求（字 1 bit 15，字 2 [6:0] 网络层偏移 ×2、[14:8] 传输层偏移 ×2，只用于 IPv4/TCP），编译期关着；关着时 eth0、LAN conduit 与它下面的口都不宣告 NETIF_F_HW_CSUM，CHECKSUM_PARTIAL 的帧在发送路径里由 skb_checksum_help() 软件补上。
++ * 写法出自他机 SR1010 的 cnjn 树（https://github.com/cnjn/linux-mainline-zte-zxslc-sr1010，提交 4130b7a66 引入时只用在 WAN；同日的 dede010cc 加 LAN conduit、照抄 eth0 的特性，LAN 发包也请求，两路的字 6 都是 0x08000000），配 SR1010 自己的微码（CRC 0xef1d7647，RX 哈希钩子也按它写）；LAN 一路在 SR1010 上验没验证过不知道。
++ * 本机原厂不用：plat_132.ko 的 idm_cpu_tx()（.text+0x1141c）只写字 0 地址、字 1 [14:1] 长度与 [29:24]、字 2 的常量 0x00400000 与 [21:16] 出口，同一个 TCP 帧按 CHECKSUM_NONE 与 CHECKSUM_PARTIAL 发出的描述符逐字相同；原厂 netdev 也不宣告任何校验和卸载（亲验反汇编加模拟器）。
++ * 补丁 390 引入时这里记的“开着时 SSH/HTTP 建不起来、关掉 br-lan 的发送校验和即恢复”（Run 345，2026-11-09）是 woodnaonly 在 SK-D840N 的 LAN 上的观测：微码是 SK-D840N 自己的原厂 mcode_133.bin（woodnaonly 树里改名 mcode_intel.bin，CRC 0xc839b946），LAN 字 6 是 0x003e0000，与 SR1010 的微码、字 6 都不同。
++ * 本机实测（本机原厂微码，zte-f7615mv3 的 captures/20261210-wired6/）：这几位的各种写法——bit 15 加偏移 ×2、×1、不写偏移，只写偏移不置 bit 15——在 LAN 字 6 为 0x08000000、0x0c000000 时发出的帧 TCP 校验和字段都原样是伪首部种子，硬件不算；字 6 为 0x04000000 时帧回到 CPU、不上线。
++ * 所以保持关：宣告 HW_CSUM 只是把校验和从内核分段时的拷贝里挪到这里的 skb_checksum_help() 补，同一 iperf3 发送多花 2–3 个点 CPU。取舍见 docs/14-HARDWARE-CAPABILITIES.md#eth-csum-tso-offload。
+  */
+ #define zx279133_tx_hw_csum		0
+ 
+@@ -885,6 +886,7 @@ enum zx279133_fast_table {
+  * checks the CRC and says so.
+  */
+ #define ZX279133_MCODE_FIRMWARE		"zte/zx279133/mcode_mtk.bin"
++#define ZX279133_MCODE_SIZE		103456
+ #define ZX279133_MCODE_BOARD_CRC	0x0c0fde02
+ /*
+  * The CRC32 of the one blob the RX-hash hook may be installed on.
+@@ -1265,7 +1267,6 @@ struct zx279133_rx_stats {
+ 	u64_stats_t rx_page_alloc_failures;
+ 	u64_stats_t rx_copy_fallbacks;
+ 	u64_stats_t rx_skb_alloc_failures;
+-	u64_stats_t rx_hw_csum_packets;
+ 	u64_stats_t rx_hw_hash_packets;
+ 	u64_stats_t rx_refill_post_failures;
+ 	u64_stats_t rx_refill_shortfalls;
+@@ -1586,6 +1587,7 @@ struct zx279133_eth {
+ 	bool wan_phylink_started;
+ 	/* 板级 zte,pon-serdes-optical：PON SerDes 接的是光前端，XMAC1（eth0）没有以太网对端，eth0 不许打开 */
+ 	bool pon_serdes_optical;
++	bool rx_hash_capable;	/* probe 时判：这一份微码装得上 RX 哈希钩子，宣告了 NETIF_F_RXHASH */
+ 	bool rx_hash_active;
+ 	bool rx_hash_ipv6_active;
+ 	u32 rx_hash_loads;
+@@ -1708,6 +1710,7 @@ void zx279133_red_ram_write(struct zx279133_eth *eth, u32 ram_id, u32 addr,
+ void zx279133_red_ram_read(struct zx279133_eth *eth, u32 ram_id, u32 addr,
+ 			   u32 *data, unsigned int count);
+ int zx279133_np_prepare(struct zx279133_eth *eth);
++void zx279133_ppu_mcode_rx_hash_probe(struct zx279133_eth *eth);
+ void zx279133_route_set(struct zx279133_eth *eth, bool enabled);
+ int zx279133_vlan_runtime_prepare(struct zx279133_eth *eth);
+ int zx279133_wan_port_bringup(struct zx279133_eth *eth);
