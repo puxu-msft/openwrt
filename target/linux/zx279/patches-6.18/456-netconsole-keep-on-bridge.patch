@@ -1,0 +1,90 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] netconsole: 加模块参数 keep_on_bridge，开着时目标所在的设备并进网桥不停发
+
+层：公共/基础（Linux 通用的 netconsole）；上游去向：Linux 上游（对外提交要用户决定，现只留本地）。
+
+问题：netconsole 目标的设备并进主设备时一律停发：br_add_if() 在链上之前发 NETDEV_JOIN（net/bridge/br_if.c），netconsole_netdev_event() 收到就停（"network logging stopped on interface … as it is joining a master device"），之后 netpoll_setup() 也不许在从设备上重新建目标。F7615MV3 的 LAN 是 9132 交换的 DSA 用户口 lan0..lan4 并成的 br-lan；内核命令行上绑在 lan2..lan4（三个千兆面板口，主机接其中之一）的目标在 netifd 建桥时（开机约 15 s）全停，之后内核日志就到不了主机。
+
+为什么不用别的路（F7615MV3 上逐条核过，6.18.60 源码亲读）：
+1. 绑 br-lan：网桥在 netpoll 下经各口自己的 netpoll 发（br_dev_xmit() → br_flood()/br_forward() → br_netpoll_send_skb()），netconsole 的目标 MAC 缺省是广播，帧洪泛进桥里所有口，包括 AP 模式的 wlan0/wlan1；mac80211 入队在 ieee80211_txq_enqueue() 里 spin_lock_bh(&fq->lock)（net/mac80211/tx.c），关中断下与补丁 455 说明里的 ① 是同一种死锁。目标 MAC 写成主机的单播地址也挡不住：网桥 FDB 里主机那一项老化（缺省 300 s）之后，未知单播照样洪泛（br_flood() 的 BR_PKT_UNICAST，只看口的 BR_FLOOD）。
+2. 绑 conduit 上的 VLAN 子接口（手工带上口的传输 VID、不经 DSA 用户口）：dsa_conduit_prechangeupper_sanity_check()（net/dsa/user.c）只许 conduit 有 DSA 口、网桥、LAG 这几种上层，别的一律 "DSA conduit cannot join unknown upper interfaces"。
+3. 绑 conduit 本身（lan-cpu0 不入桥）：不带传输 VID 的帧只发往驱动的缺省口 eth->lan_tx_port（zx279133.h 里 lan_tx_port 的说明），到不了别的面板口，而主机接哪个口不固定。
+
+修法：加模块参数 keep_on_bridge（bool，缺省 0；内核命令行 netconsole.keep_on_bridge=1，运行期 /sys/module/netconsole/parameters/keep_on_bridge）。关着时与上游逐行相同。开着时 NETDEV_JOIN 不停，改在 NETDEV_CHANGEUPPER（链上主设备）这一刻按上层判：上层是网桥（IFF_EBRIDGE）就留着，别的主设备照停——JOIN 时还认不出将来的主设备，br_add_if() 先发 JOIN、链上之后才发 CHANGEUPPER。开着时与上游只差一处：team、VRF 这类不发 JOIN 的主设备，上游让目标接着发，这里链上时也停（规则统一成“只放过网桥”）。
+
+入桥之后为什么仍能照常从口发：
+- 目标仍是口自己的 netpoll（np->dev 是 lanN），发包走 dsa_user_xmit()：标签由 tagger 按 dp->index 打（tag_zx279133_rtl8372n.c 的 xmit 不看 dp->bridge），dsa_enqueue_skb() 的 netpoll 分支经 dsa_user_netpoll_send_skb() 交 conduit 的 netpoll，与入桥之前同一条路，不经网桥的转发与 netfilter，也不进无线口。
+- 锁：DSA 用户口是 lltx 且 IFF_NO_QUEUE（net/dsa/user.c），netpoll 在口上不拿发送队列锁；与网桥转发、本机协议栈的帧在 conduit 的发送队列锁与驱动的 tx_lock 上排队，与入桥之前相同（驱动在 netpoll 下怎样拿锁见补丁 455）。
+- NETDEV_JOIN 的订阅者：6.18.60 全树只有 drivers/net/netconsole.c 处理它（net/core/lock_debug.c 只把它列进事件表），发它的是 br_if.c、bond_main.c、net_failover.c、hyperv/netvsc_drv.c；本补丁不动发的一侧。
+- netpoll 的引用：网桥本身没开 netpoll 时不碰口的 npinfo。网桥也开了 netpoll（另有目标绑在 br-lan）时，br_netpoll_enable() 对口调 __netpoll_setup()，口上已有 npinfo 就只加引用计数；口离桥时 br_netpoll_disable() → __netpoll_free() 减回；目标删掉时 netpoll_cleanup() 减到 0 才经 ndo_netpoll_cleanup 释放 DSA 的 p->netpoll，两边各自成对。
+- 边界：入桥之后被关掉的目标（configfs 写 enabled=0）不能再在这个口上打开（netpoll_setup() 拒从设备），要等口离桥；口在桥里时不看 STP 状态，阻塞态的口照发。
+
+类别：长远可用方案（缺省不变的显式开关）。根因归属：上游 netconsole 对“设备并进主设备”一刀切，DSA 口入桥这种只发不收的用法被一并停掉；确定度：机理按源码确定。适用范围：通用（把 netconsole 目标绑在网桥口上的板子；同 target 的 F7610M 只用 eth0、不入桥，开关缺省关，行为不变）。验证：主机交叉编译（gcc 14.4，W=1、-Werror），整条内核补丁 fuzz 0 重放；真机待试验 netcon：入桥之后主机日志里仍有内核行，/dev/kmsg 写的探针串到得了主机。
+---
+diff --git a/drivers/net/netconsole.c b/drivers/net/netconsole.c
+index fec111d..e2fdf1a 100644
+--- a/drivers/net/netconsole.c
++++ b/drivers/net/netconsole.c
+@@ -61,6 +61,15 @@ static bool oops_only;
+ module_param(oops_only, bool, 0600);
+ MODULE_PARM_DESC(oops_only, "Only log oops messages");
+ 
++/*
++ * keep_on_bridge：目标所在的设备成了网桥口时不停发，仍从这个口直接发（缺省关，关着时与上游相同：设备一入主设备就停）。
++ * 用在交换机的口（DSA 用户口）并进 LAN 网桥的板子上：绑网桥本身时，netpoll 的广播会洪泛进桥里的无线口，mac80211 与无线驱动的发送路径用 _bh 锁，在 netpoll 关中断的上下文里不安全；绑口则只经这个口与它的 conduit 发，不碰网桥的转发路径。
++ * 开着时只放过网桥：口链上别的主设备（bonding、team、failover、VRF 等）时照停。netpoll_setup() 不许在已是从设备的口上新建目标，所以这只管入桥之前已经起来的目标。
++ */
++static bool keep_on_bridge;
++module_param(keep_on_bridge, bool, 0644);
++MODULE_PARM_DESC(keep_on_bridge, "Keep logging through a target's device when it becomes a bridge port");
++
+ #define NETCONSOLE_PARAM_TARGET_PREFIX "cmdline"
+ 
+ #ifndef	MODULE
+@@ -1440,6 +1449,15 @@ static int prepare_extradata(struct netconsole_target *nt)
+ }
+ #endif	/* CONFIG_NETCONSOLE_DYNAMIC */
+ 
++/*
++ * 开着 keep_on_bridge 时，口链上主设备的这一刻才判停不停：br_add_if() 先发 NETDEV_JOIN、链上之后才发 NETDEV_CHANGEUPPER，JOIN 时还看不出将来的主设备是不是网桥。
++ */
++static bool netconsole_upper_stops(const struct netdev_notifier_changeupper_info *info)
++{
++	return READ_ONCE(keep_on_bridge) && info->linking && info->master &&
++	       !netif_is_bridge_master(info->upper_dev);
++}
++
+ /* Handle network interface device notifications */
+ static int netconsole_netdev_event(struct notifier_block *this,
+ 				   unsigned long event, void *ptr)
+@@ -1449,8 +1467,13 @@ static int netconsole_netdev_event(struct notifier_block *this,
+ 	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+ 	bool stopped = false;
+ 
++	if (event == NETDEV_JOIN && READ_ONCE(keep_on_bridge))
++		goto done;
++	if (event == NETDEV_CHANGEUPPER && !netconsole_upper_stops(ptr))
++		goto done;
+ 	if (!(event == NETDEV_CHANGENAME || event == NETDEV_UNREGISTER ||
+-	      event == NETDEV_RELEASE || event == NETDEV_JOIN))
++	      event == NETDEV_RELEASE || event == NETDEV_JOIN ||
++	      event == NETDEV_CHANGEUPPER))
+ 		goto done;
+ 
+ 	mutex_lock(&target_cleanup_list_lock);
+@@ -1464,6 +1487,7 @@ static int netconsole_netdev_event(struct notifier_block *this,
+ 				break;
+ 			case NETDEV_RELEASE:
+ 			case NETDEV_JOIN:
++			case NETDEV_CHANGEUPPER:
+ 			case NETDEV_UNREGISTER:
+ 				nt->enabled = false;
+ 				list_move(&nt->list, &target_cleanup_list);
+@@ -1486,6 +1510,7 @@ static int netconsole_netdev_event(struct notifier_block *this,
+ 			msg = "released slaves";
+ 			break;
+ 		case NETDEV_JOIN:
++		case NETDEV_CHANGEUPPER:
+ 			msg = "is joining a master device";
+ 			break;
+ 		}

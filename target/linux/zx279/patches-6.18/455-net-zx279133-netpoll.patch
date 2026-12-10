@@ -1,0 +1,213 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] net: zx279133: netpoll 发包时 tx_lock 只 trylock、不动 BH 计数，NAPI 的 budget 0 不回收，没链路的 LAN 口不发
+
+问题：发送路径 zx279133_start_xmit_common() 拿 tx_lock 用 spin_lock_bh()/spin_unlock_bh()，NAPI 的 budget 0 分支（zx279133_idm_rx_poll_group()）也是。netpoll（内核 netconsole）关着本地中断调这两处：net/core/netpoll.c 的 netpoll_send_skb() 先 local_irq_save()，__netpoll_send_skb() 持着发送队列锁调 netpoll_start_xmit()；netpoll_poll_dev() 经 poll_one_napi() 以 budget 0 调 NAPI。这时有两种死锁：① spin_unlock_bh() 在关中断时照样就地跑挂起的软中断——6.18 非 RT 的 __local_bh_enable_ip()（kernel/softirq.c）只看 in_interrupt() 与 local_softirq_pending()，满足就 do_softirq()，软中断处理期间重新开中断；软中断里的 NET_TX、网桥与协议栈再往 conduit 发包，要的正是 netpoll 此刻持着的 conduit 发送队列锁，本 CPU 自锁（tools/netconsole/README「设备侧」记的无线驱动 _bh 锁是同一类）。② 阻塞地拿 tx_lock：printk 可能出自本 CPU 持着 tx_lock（软中断或进程上下文）时进来的硬中断；也可能另一个 CPU 持着 tx_lock、正在 printk 里等本 CPU 交出控制台（console_trylock_spinning()）。之前内核没开 netconsole，这两处没有 netpoll 的调用者；补丁 456 与 F7615MV3 的 netconsole 从这里开始经 lan2..lan4 与 conduit 发。
+
+修法：
+1. zx279133-netdev.c：发送路径按 netpoll_tx_running(ndev) 分两种拿锁（它就是 irqs_disabled()，DSA、网桥、VLAN 判 netpoll 用的同一个）。常规路径照旧 _bh，锁、回收与发布的次序与改之前逐行相同。netpoll 只 spin_trylock()、不动 BH 计数：拿不到回 NETDEV_TX_BUSY（这时帧还没改过，传输 VID 标签原样在），由 netpoll 重试；拿到之后一直持到描述符发布完、中间不放（放了再拿又回到上面两种情形）；环满时不在这里回收（回收要释放 XDP 帧，page_pool 的回收环在非软中断上下文里用 _bh 锁，见 page_pool_producer_lock()；出错时还打日志），留给每 10 ms 一次的回收工作。
+2. zx279133-idm.c：budget 0 只出自 netpoll，直接返回 0：不拿 tx_lock、不回收、不跑 AF_XDP 发送。两个 NAPI 都挂在 eth0 上，经 lan2..lan4 与 conduit 的 netpoll 不会走到这里；绑 eth0 的 netpoll（别的板子 eth0 接以太网时）才会。Documentation/networking/napi.rst 说 budget 0 时“应”回收发送完成的 skb、但不得碰 XDP 与 page pool；回收环里混着 XDP 帧，这里整个不做，返回 0、不调 napi_complete_done() 是合法的。
+3. tag_zx279133_rtl8372n.c（DSA 标签）：netpoll 下（netpoll_tx_running()）口没有链路就丢帧、返回 NULL。常规发包在口掉链路时由 linkwatch 换上 noop qdisc 丢掉（dev_deactivate()），netpoll 直接调 ndo_start_xmit、绕过了这一层；9132 的四个千兆口按内置 PHY 报真实链路（zx279133-switch.c 的 zx279133_switch_phylink_fixed_state()），netconsole 在没插线的口上的目标照样会发。ZX279131 的交换上，这类帧积在没链路口的出口队列里，占满共享缓冲后所有口一起停发（docs/knowledge/linux/drivers.md#switch-linkless-port-egress-pileup）；9132 在没链路时排不排空没核过，这里照常规路径的语义丢掉，不靠交换的行为；dsa_user_xmit() 在调标签之前已把帧计进口的发送计数，丢掉的另计 tx_dropped，ip -s link 里看得出。顺带改掉一处释放两次：补齐最短帧原来用 eth_skb_pad()，失败时它自己释放 skb，返回 NULL 后 dsa_user_xmit() 再释放一次；改成 __skb_put_padto(…, false)，同 tag_rtl4_a.c。
+
+netpoll 一侧：拿不到锁、环满或 BQL 停了队列时，__netpoll_send_skb() 在关中断下最多重试一个 tick（jiffies_to_usecs(1) / 50 次、每次 udelay(50)；本内核 HZ=100，约 10 ms），再不行把帧排进 npinfo->txq，由 queue_process() 稍后重发（又发不出去时 HZ/10 之后再试）；队列不空时之后来的帧直接排队、不再空转，所以每次堵塞最多空转一个 tick。conduit 上没有 NAPI（两个都挂在 eth0）也没有 ndo_poll_controller，netpoll 的重试推不动发送完成，BQL 停了队列时只能等每 10 ms 一次的回收工作；开机回放时 BQL 的上限从 0 起，会碰上一次这样的空转。这是 netpoll 对任何回 NETDEV_TX_BUSY 的驱动的既有做法；上游 netpoll 安全的驱动在发送路径用不碰 BH 的锁（spin_lock() 或 irqsave），这里再进一步只 trylock，是为了避开 ② 里本 CPU 的持锁者。
+
+层：芯片层（ZX279133 的 NPPT/IDM 驱动与 9132 的 DSA 标签）；上游去向：只留本地（驱动本身不在上游）。类别：长远可用方案。根因归属：我方（驱动的发送路径与 budget 0 没按 netpoll 关中断的调用约定写）；确定度：机理按 6.18.60 源码确定（softirq.c、netpoll.c、page_pool.c 亲读），没有真机复现。适用范围：范围内通用（经 ZX279133 的 eth0、LAN conduit 或 9132 的 DSA 口跑 netpoll 的板子）。验证：主机交叉编译（gcc 14.4，W=1、-Werror），整条内核补丁 fuzz 0 重放，试验构建 netcon 与 check-images --strict；真机待试验 netcon（zte-f7615mv3 的 build/netcon/onboard-netcon.sh）。
+---
+diff --git a/drivers/net/ethernet/zte/zx279133-idm.c b/drivers/net/ethernet/zte/zx279133-idm.c
+index 265e6eb..1d0e147 100644
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -1559,14 +1559,11 @@ static int zx279133_idm_rx_poll_group(struct zx279133_eth *eth,
+ 	int work = 0;
+ 	int scanned;
+ 
+-	if (unlikely(!budget)) {
+-		spin_lock_bh(&eth->tx_lock);
+-		zx279133_idm_tx_reclaim_locked(eth);
+-		spin_unlock_bh(&eth->tx_lock);
+-		if (!group)
+-			zx279133_xsk_tx(eth);
++	/*
++	 * budget 为 0 只出自 netpoll（netpoll_poll_dev() 经 poll_one_napi()），这时关着本地中断：在这里拿 tx_lock 会碰上 zx279133-netdev.c 的 zx279133_xmit_lock() 上方说的两种死锁，所以回收与 AF_XDP 发送都不在这里做，留给每 10 ms 一次的回收工作；netpoll 发不出去时过一个 tick 就把帧排进它自己的队列稍后再发。
++	 */
++	if (unlikely(!budget))
+ 		return 0;
+-	}
+ 
+ 	u64_stats_update_begin(&stats->syncp);
+ 	u64_stats_inc(&stats->rx_napi_polls);
+diff --git a/drivers/net/ethernet/zte/zx279133-netdev.c b/drivers/net/ethernet/zte/zx279133-netdev.c
+index d37b35d..eba1426 100644
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -10,6 +10,7 @@
+ #include <linux/ip.h>
+ #include <linux/moduleparam.h>
+ #include <linux/netdevice.h>
++#include <linux/netpoll.h>
+ #include <linux/phy.h>
+ #include <linux/phylink.h>
+ #include <linux/pm_runtime.h>
+@@ -617,6 +618,28 @@ zx279133_tx_csum_reason(struct sk_buff *skb)
+ 
+ static int zx279133_lan_strip_transport_vlan(struct sk_buff *skb, u8 *out_port);
+ 
++/*
++ * 发送路径拿 tx_lock 的两种方式。netpoll（内核 netconsole）关着本地中断调 ndo_start_xmit，netpoll_tx_running() 就是 irqs_disabled()，这时：
++ * - 不用 spin_unlock_bh()：关中断时它照样就地跑挂起的软中断（kernel/softirq.c 非 RT 的 __local_bh_enable_ip() → do_softirq()，软中断处理期间重新开中断），软中断再往 conduit 发包要的正是 netpoll 此刻持着的发送队列锁，本 CPU 死锁；
++ * - 不阻塞地等：printk 可能出自本 CPU 持着 tx_lock 时进来的硬中断，也可能另一个 CPU 持着 tx_lock、正在 printk 里等本 CPU 交出控制台。
++ * 所以 netpoll 只 trylock、不动 BH 计数，拿不到回 NETDEV_TX_BUSY（帧原样没动），由 netpoll 在一个 tick 之内重试、再不行排进它自己的队列稍后再发（net/core/netpoll.c 的 __netpoll_send_skb()、queue_process()）；拿到之后一直持到描述符发布完，中间不放（放了再拿又回到上面两种情形）。常规路径照旧用 _bh。
++ */
++static bool zx279133_xmit_lock(struct zx279133_eth *eth, bool netpoll)
++{
++	if (netpoll)
++		return spin_trylock(&eth->tx_lock);
++	spin_lock_bh(&eth->tx_lock);
++	return true;
++}
++
++static void zx279133_xmit_unlock(struct zx279133_eth *eth, bool netpoll)
++{
++	if (netpoll)
++		spin_unlock(&eth->tx_lock);
++	else
++		spin_unlock_bh(&eth->tx_lock);
++}
++
+ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
+ 					      struct net_device *hw_ndev,
+ 					      struct net_device *ndev,
+@@ -628,6 +651,7 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
+ 	struct netdev_queue *txq = netdev_get_tx_queue(ndev, queue);
+ 	struct zx279133_idm_desc *desc;
+ 	struct zx279133_tx_slot *slot;
++	bool netpoll = netpoll_tx_running(ndev);
+ 	dma_addr_t dma;
+ 	u16 producer;
+ 	u8 tx_port;
+@@ -636,13 +660,17 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
+ 	bool sw_csum = false;
+ 	enum zx279133_tx_csum_fallback csum_reason = ZX279133_TX_CSUM_OK;
+ 
+-	spin_lock_bh(&eth->tx_lock);
++	if (!zx279133_xmit_lock(eth, netpoll))
++		return NETDEV_TX_BUSY;
+ 	if (unlikely(!zx279133_tx_available_locked(eth))) {
+ 		netif_stop_subqueue(ndev, queue);
+-		spin_unlock_bh(&eth->tx_lock);
++		zx279133_xmit_unlock(eth, netpoll);
+ 		return NETDEV_TX_BUSY;
+ 	}
+-	if (unlikely(tx->pending >= ZX279133_IDM_TX_DEPTH - 1))
++	/*
++	 * netpoll 不在这里回收：回收要释放 XDP 帧（page_pool 的回收环不在软中断里时用 _bh 锁，见 page_pool_producer_lock()），出错时还要打日志；环满了由每 10 ms 一次的回收工作腾位置。
++	 */
++	if (!netpoll && unlikely(tx->pending >= ZX279133_IDM_TX_DEPTH - 1))
+ 		zx279133_idm_tx_reclaim_queue_locked(eth, queue);
+ 	if (unlikely(!zx279133_tx_available_locked(eth) ||
+ 		     tx->pending >= ZX279133_IDM_TX_DEPTH - 1)) {
+@@ -650,10 +678,11 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
+ 		txq_trans_update(ndev, txq);
+ 		if (zx279133_tx_available_locked(eth))
+ 			zx279133_idm_tx_flush_queue_locked(eth, queue);
+-		spin_unlock_bh(&eth->tx_lock);
++		zx279133_xmit_unlock(eth, netpoll);
+ 		return NETDEV_TX_BUSY;
+ 	}
+-	spin_unlock_bh(&eth->tx_lock);
++	if (!netpoll)
++		spin_unlock_bh(&eth->tx_lock);
+ 
+ 	/* A NETDEV_TX_BUSY return must leave the transport tag intact: the
+ 	 * tag names the destination jack on a retry. Only mutate after the
+@@ -683,10 +712,11 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
+ 		}
+ 	}
+ 	if (skb_put_padto(skb, ETH_ZLEN)) {
+-		spin_lock_bh(&eth->tx_lock);
++		if (!netpoll)
++			spin_lock_bh(&eth->tx_lock);
+ 		if (zx279133_tx_available_locked(eth))
+ 			zx279133_idm_tx_flush_queue_locked(eth, queue);
+-		spin_unlock_bh(&eth->tx_lock);
++		zx279133_xmit_unlock(eth, netpoll);
+ 		zx279133_stats_tx_dropped(eth, ndev);
+ 		return NETDEV_TX_OK;
+ 	}
+@@ -703,8 +733,9 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
+ 	if (dma_mapping_error(eth->dev, dma))
+ 		goto drop;
+ 
+-	spin_lock_bh(&eth->tx_lock);
+-	if (zx279133_tx_available_locked(eth) &&
++	if (!netpoll)
++		spin_lock_bh(&eth->tx_lock);
++	if (!netpoll && zx279133_tx_available_locked(eth) &&
+ 	    unlikely(tx->pending >= ZX279133_IDM_TX_DEPTH - 1))
+ 		zx279133_idm_tx_reclaim_queue_locked(eth, queue);
+ 	if (unlikely(!zx279133_tx_available_locked(eth) ||
+@@ -713,7 +744,7 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
+ 		txq_trans_update(ndev, txq);
+ 		if (zx279133_tx_available_locked(eth))
+ 			zx279133_idm_tx_flush_queue_locked(eth, queue);
+-		spin_unlock_bh(&eth->tx_lock);
++		zx279133_xmit_unlock(eth, netpoll);
+ 		dma_unmap_single(eth->dev, dma, skb->len, DMA_TO_DEVICE);
+ 		zx279133_stats_tx_dropped(eth, ndev);
+ 		dev_kfree_skb_any(skb);
+@@ -765,7 +796,7 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
+ 	}
+ 	if (__netdev_tx_sent_queue(txq, skb->len, netdev_xmit_more()))
+ 		zx279133_idm_tx_flush_queue_locked(eth, queue);
+-	spin_unlock_bh(&eth->tx_lock);
++	zx279133_xmit_unlock(eth, netpoll);
+ 
+ 	if (arm_reclaim)
+ 		mod_delayed_work(system_wq, &eth->tx_reclaim_work,
+@@ -774,10 +805,11 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
+ 	return NETDEV_TX_OK;
+ 
+ drop:
+-	spin_lock_bh(&eth->tx_lock);
++	if (!netpoll)
++		spin_lock_bh(&eth->tx_lock);
+ 	if (zx279133_tx_available_locked(eth))
+ 		zx279133_idm_tx_flush_queue_locked(eth, queue);
+-	spin_unlock_bh(&eth->tx_lock);
++	zx279133_xmit_unlock(eth, netpoll);
+ 	zx279133_stats_tx_dropped(eth, ndev);
+ 	dev_kfree_skb_any(skb);
+ 	return NETDEV_TX_OK;
+diff --git a/net/dsa/tag_zx279133_rtl8372n.c b/net/dsa/tag_zx279133_rtl8372n.c
+index b7e7bf5..4561c4b 100644
+--- a/net/dsa/tag_zx279133_rtl8372n.c
++++ b/net/dsa/tag_zx279133_rtl8372n.c
+@@ -2,6 +2,7 @@
+ /* Factory-style RTL8372N S-VLAN tag on the SR1010 external CPU port. */
+ #include <linux/etherdevice.h>
+ #include <linux/if_vlan.h>
++#include <linux/netpoll.h>
+ #include <net/dsa_zx279133_rtl8372n.h>
+ 
+ #include "tag.h"
+@@ -17,10 +18,20 @@ zx279133_rtl8372n_xmit(struct sk_buff *skb, struct net_device *netdev)
+ 		htons(ZX279133_RTL8372N_TRANSPORT_VID_BASE + dp->index),
+ 	};
+ 
++	/*
++	 * netpoll（内核 netconsole）直接调口的 ndo_start_xmit、不经 qdisc。常规发包在口没有链路时由 linkwatch 换上 noop qdisc 丢掉（dev_deactivate()），netpoll 绕过了这一层；这里照常规路径丢掉没链路的口的 netpoll 帧，不往对端不在的口的出口队列里塞（ZX279131 的交换上这类帧积在没链路口的出口队列里，占满共享缓冲后所有口一起停发，docs/knowledge 的 switch-linkless-port-egress-pileup；本机的交换未核）。netconsole 的几个目标于是只有接着线的那个口真发。
++	 * dsa_user_xmit() 在调这里之前已把帧计进口的发送计数，丢掉的另计一次 tx_dropped：没插线的口在 ip -s link 里发送数照涨，看 dropped 才分得出。
++	 */
++	if (unlikely(netpoll_tx_running(netdev) && !netif_carrier_ok(netdev))) {
++		dev_core_stats_tx_dropped_inc(netdev);
++		return NULL;
++	}
++
+ 	/* The switch removes the service tag before transmission, so pad the
+ 	 * original Ethernet frame rather than relying on conduit-side padding.
++	 * 补不上时不在这里释放：返回 NULL 之后由 dsa_user_xmit() 释放（同 tag_rtl4_a.c；eth_skb_pad() 失败时自己已释放，会释放两次）。
+ 	 */
+-	if (unlikely(eth_skb_pad(skb)))
++	if (unlikely(__skb_put_padto(skb, ETH_ZLEN, false)))
+ 		return NULL;
+ 
+ 	skb_push(skb, VLAN_HLEN);

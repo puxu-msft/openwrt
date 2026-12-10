@@ -64,10 +64,11 @@
 	chosen {
 		/*
 		 * earlycon 用中兴寄存器布局的 zteuart（补丁 220），不能用按标准 PL011 布局写的 pl011。
-		 * 这里是板载系统与测试系统共用的内核参数的唯一来源：自研 U-Boot 的板载一级（boot_ubi）原样用它、只在后面加 ubi.mtd= 与 homeiot.bootsrc；测试系统的 boot.scr 另加开发期的试验参数（boot.conf 的 CMDLINE_APPEND）。
+		 * 这里是板载系统与测试系统共用的板级内核参数的唯一来源：自研 U-Boot 的板载一级（boot_ubi）原样用它、只在后面加 ${ubi_args}（ubi.mtd=，启动请求件临时加的站点参数）与 homeiot.bootsrc；测试系统的 boot.scr 另加站点参数（按设备期望态渲染的 netconsole 目标）与开发期的试验参数（boot.conf 的 CMDLINE_APPEND）。
 		 * watchdog_thresh=4：软、硬锁死检测 4 s 起报（缺省 10 s），配合内核配置的锁死即 panic，挂死时尽快复位（docs/12 §4.1 从 CMDLINE_APPEND 挪来）。
+		 * netconsole 的两项板级参数：netconsole.keep_on_bridge=1（补丁 456）——这块板的 LAN 是 9132 的 DSA 口并成的 br-lan，绑在口上的 netconsole 目标在 netifd 建桥之后照发（不绑 br-lan，那样会洪泛进无线口，补丁 456 的说明）；netpoll.carrier_timeout=1——四个千兆口的链路随内置 PHY 的真实状态，建目标时对没插线的口每个只等 1 s（缺省 4 s），没链路的口上的帧由 DSA 标签丢掉（补丁 455）。两项只在有目标时起作用，没有目标时内核照常。目标本身（发往哪台主机、绑哪几个口）是站点配置，不写在这里：zte-f7615mv3 的 tools/usbboot/pack.py 按 device.yaml 的 network.netconsole_ports、ip、host_ip 渲染成 netconsole= 接在这串之后（boot.scr、kexec），启动请求的板载系统一级经 ubi_args 带上，运行期经 configfs 改。
 		 */
-		bootargs = "console=ttyAMA0,115200 earlycon=zteuart,mmio32,0x10d0d000 watchdog_thresh=4";
+		bootargs = "console=ttyAMA0,115200 earlycon=zteuart,mmio32,0x10d0d000 watchdog_thresh=4 netconsole.keep_on_bridge=1 netpoll.carrier_timeout=1";
 		stdout-path = "serial0:115200n8";
 	};
 
