@@ -6,3 +6,37 @@
 	compatible = "linksys,ea7500-v2", "mediatek,mt7621-soc";
 	model = "Linksys EA7500 v2";
 };
+
+/* 阶段 2（CPU 口 PAUSE 根因修法）：2026-11-26 快照实证单用户口持续发 PAUSE 会经 MT7530 port 6 满占空比反压冻结整颗 GMAC1 全队列（见 devices/openwrt/linksys-ea7500-v2/docs/02-PERFORMANCE.md §3.2）。删除 fixed-link 的 pause 属性后 phylink 解析为 tx_pause=0/rx_pause=0，同时清除 GMAC1 与 port 6 的流控位。 */
+&gmac0 {
+	fixed-link {
+		/delete-property/ pause;
+	};
+};
+
+&switch0 {
+	ports {
+		port@6 {
+			fixed-link {
+				/delete-property/ pause;
+			};
+		};
+	};
+};
+
+/* 阶段 3（按部署地注入原厂 SingleSKU 功率表）：构建时经 DTS_CPPFLAGS 传入，不把单一国家码写死在源码树里（AGENTS.md#worldwide-deployment）。 */
+#ifdef HOMEIOT_POWER_LIMITS_2G_DTSI
+&pcie0 {
+	wifi@0,0 {
+		#include HOMEIOT_POWER_LIMITS_2G_DTSI
+	};
+};
+#endif
+
+#ifdef HOMEIOT_POWER_LIMITS_5G_DTSI
+&pcie1 {
+	wifi@0,0 {
+		#include HOMEIOT_POWER_LIMITS_5G_DTSI
+	};
+};
+#endif
