@@ -1,0 +1,30 @@
+From: pbs05 <27010143+pbs05@users.noreply.github.com>
+Subject: [PATCH] system-linux: 在 ETHTOOL_GLINKSETTINGS 查询之前上报 devtype
+
+system_if_dump_info() 在接口不支持 ETHTOOL_GLINKSETTINGS 时提前返回，导致
+部分虚拟接口（隧道/不支持 link settings 的 VLAN 等）在 ubus network.device
+status 中缺失 devtype。将唯一一次 system_add_devtype() 移至早退之前，确保
+设备拓扑信息不依赖可选的 ethtool link-mode 查询。
+
+diff --git a/system-linux.c b/system-linux.c
+index 0160b30..a89aaa3 100644
+--- a/system-linux.c
++++ b/system-linux.c
+@@ -3124,6 +3124,8 @@ system_if_dump_info(struct device *dev, struct blob_buf *b)
+ 	void *c, *d;
+ 	char *s;
+ 
++	/* 虚拟接口（如无 link settings 的 VLAN/隧道口）同样具备 uevent DEVTYPE，先于 ethtool 早退上报 */
++	system_add_devtype(b, dev->ifname);
+ 	system_get_ethtool_pause(dev, &rx_pause, &tx_pause, &pause_autoneg);
+ 
+ 	memset(&ecmd, 0, sizeof(ecmd));
+@@ -3205,8 +3207,6 @@ system_if_dump_info(struct device *dev, struct blob_buf *b)
+ 	blobmsg_add_u8(b, "hw-tc-offload",
+ 		ethtool_feature_value(dev->ifname, "hw-tc-offload"));
+ 
+-	system_add_devtype(b, dev->ifname);
+-
+ 	return 0;
+ }
+ 
