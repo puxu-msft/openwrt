@@ -1,0 +1,1035 @@
+From: homeiot <homeiot@local>
+Subject: [PATCH] wifi: mt76: mt7615: 支持 5G VHT SU-eBF（单用户显式波束成形与自动 sounding 管理）
+
+对照 MT7615 SDK 5.0.4.0（cmm_txbf_mt.c / mt_txbf.h / mt_cmd.c / wifi_sys_info.c / chips/mt7615.c）
+与真机 N9 固件（20200814163649）实测，为 MT7615 接入 5GHz 802.11ac 单用户显式波束成形（SU-eBF）：
+1. 能力通告：在 mt76_register_device / ext_phy / DBDC / set_antenna 路径通告 5G VHT SU Beamformer /
+   SU Beamformee，Beamformee STS 固定 3（4 STS，同 SDK chips/mt7615.c:1744），Sounding Dimensions 随实际
+   TX 链数调整（不置 MU 位），并同步更新 sband_5g.sband 与 mac80211 kmemdup 出的 wiphy->bands[5G] 副本；
+   MCU 初始化早期失败与配置失败均统一清除能力位；修正 mt7615_mac_sta_add/remove 传入实际 VIF 所属 phy；
+2. 硬件初始化、DBDC 绑定与锁序：启动期发送精确长度 MCU_EXT_CMD(TXBF_ACTION) (0x1e)
+   BF_HW_ENABLE_STATUS_UPDATE (4 B, ebf=1, ibf=0)；仅在 mt7615_mcu_set_dbdc() 经固件确认切换 DBDC 后，
+   将单硬件 BF 引擎通过 BF_MOD_EN_CTRL (1, BIT(0), band 1) 绑定到 5 GHz band 1；mt7615_init_work 仅持
+   mt76.mutex、不拿 ext_phy_lock，锁序严格满足 ext_phy_lock > RTNL > mcu_work > mt76.mutex > thermal_lock；
+   对 0x1e 与 0x25 (STA_REC_UPDATE) 校验 8 字节 EventExtCmdResult；
+3. 关联与断连：关联 5G VHT SU-Beamformee 客户端时随 STA_REC_UPDATE 下发 36 字节旧版 STA_REC_BF（tag 4,
+   pfmu=0 由 N9 自动分配 PFMU 并写硬件 WTBL DW2 tebf_vht=1），确认成功后才入位图；关联 STA_REC_UPDATE
+   拒绝时在 mt7615_mcu_wtbl_sta_add 回滚新建固件 WTBL 并在 mt7615_mac_sta_add 释放 bss_info/PM 唤醒/本地
+   WCID；断连时先同步停/刷新 sounding，再按 SDK WifiSysPeerLinkDown() 与上游 mt7915 仅发 STA_REC_BASIC
+   (CONN_STATE_DISCONNECT) + WTBL_UPDATE（STA_REC_UPDATE 失败时仍下发 WTBL_UPDATE 清表）；
+4. 自动 sounding 状态机：0 站停发、1–4 站交由 N9 固件周期 SU_PERIODIC_SOUNDING (200 ms，零主机唤醒；发送
+   异常时置保守活跃态确保零站必发 OFF)、>4 站由 delayed_work 按 4 站轮转触发单次 SU_SOUNDING；全部路径受
+   连续 3 次重试上限约束；临界过热路径先停队列并强制关射频，再在共享重试预算内补发 SOUNDING_OFF，绝不拖延
+   紧急过热保护；协同 SER 恢复确认与设备卸载清理；
+5. debugfs：txbf_enable 与 txbf_stats 先等待 MCU 初始化，txbf_enable 按 ext_phy_lock -> mt76.mutex 序
+   校验 thermal_removing 且仅在接口停用时允许切换（运行中返回 -EBUSY，与 dbdc 门禁一致）。
+
+--- a/mt7615/mt7615.h
++++ b/mt7615/mt7615.h
+@@ -146,6 +146,7 @@
+ 	u8 n_rates;
+ 
+ 	u8 rate_probe;
++	bool ebf;
+ };
+ 
+ struct mt7615_vif {
+@@ -301,6 +302,17 @@
+ 	s8 thermal_crit_temp;
+ 	u8 thermal_state;
+ 
++	bool txbf_enable;
++	bool txbf_hw_ready;
++	bool txbf_sounding_active;
++	u8 txbf_snd_retries;
++	u16 txbf_rr_cursor;
++	DECLARE_BITMAP(txbf_sta_mask, MT7615_WTBL_SIZE);
++	struct delayed_work txbf_work;
++	atomic64_t txs_total;
++	atomic64_t txs_ebf;
++	atomic64_t txs_ibf;
++
+ 	struct work_struct rate_work;
+ 	struct list_head wrd_head;
+ 
+@@ -515,6 +527,11 @@
+ int mt7615_mcu_set_eeprom(struct mt7615_dev *dev);
+ int mt7615_mcu_get_temperature(struct mt7615_dev *dev);
+ int mt7615_mcu_set_thermal_protect(struct mt7615_dev *dev);
++int mt7615_txbf_configure_locked(struct mt7615_dev *dev, bool en);
++int mt7615_mcu_set_txbf(struct mt7615_dev *dev, bool enable);
++int mt7615_mcu_txbf_sync_sounding(struct mt7615_dev *dev);
++void mt7615_txbf_work(struct work_struct *work);
++void mt7615_set_stream_vht_txbf_caps(struct mt7615_phy *phy);
+ int mt7615_mcu_set_tx_power(struct mt7615_phy *phy);
+ void mt7615_mcu_exit(struct mt7615_dev *dev);
+ void mt7615_mcu_fill_msg(struct mt7615_dev *dev, struct sk_buff *skb,
+--- a/mt7615/mcu.h
++++ b/mt7615/mcu.h
+@@ -240,4 +240,54 @@
+ 	__DBDC_TYPE_MAX,
+ };
+ 
++enum {
++	MT7615_BF_SOUNDING_OFF = 0,
++	MT7615_BF_SOUNDING_ON = 1,
++	MT7615_BF_HW_EN_UPDATE = 20,
++	MT7615_BF_MOD_EN_CTRL = 25,
++};
++
++enum {
++	MT7615_BF_SU_SOUNDING = 0,
++	MT7615_BF_SU_PERIODIC_SOUNDING = 2,
++};
++
++#define MT7615_BF_OFDM_24M_RATE		9
++#define MT7615_BF_SND_PERIOD_MS		200
++#define MT7615_BF_SND_MAX_RETRIES	3
++
++/* MT7615 N9 V1 固件使用 36 字节旧版 STA_REC_BF（非 mt7915 的 48 字节 HE 扩展版）。 */
++struct mt7615_sta_rec_bf {
++	__le16 tag;
++	__le16 len;
++
++	__le16 pfmu;		/* 0: N9 自动分配 PFMU 槽位 */
++	u8 su_mu;		/* 0: SU, 1: MU */
++	u8 bf_cap;		/* 0: iBF, 1: eBF */
++	u8 sounding_phy;	/* 1: OFDM */
++	u8 ndpa_rate;
++	u8 ndp_rate;
++	u8 rept_poll_rate;
++	u8 tx_mode;		/* 4: VHT */
++	u8 ncol;
++	u8 nrow;
++	u8 bw;			/* 0: 20M, 1: 40M, 2: 80M, 3: 160M */
++
++	u8 mem_total;
++	u8 mem_20m;
++	struct {
++		u8 row;
++		u8 col;
++	} mem[4];
++
++	__le16 smart_ant;
++	u8 se_idx;
++	u8 auto_sounding;
++	u8 ibf_timeout;
++	u8 ibf_dbw;
++	u8 ibf_ncol;
++	u8 ibf_nrow;
++	u8 rsv[2];
++} __packed;
++
+ #endif
+--- a/mt7615/mcu.c
++++ b/mt7615/mcu.c
+@@ -161,7 +161,9 @@
+ 		ret = le32_to_cpu(*(__le32 *)skb->data);
+ 	} else if (is_mt7615(mdev) &&
+ 		   (cmd == MCU_EXT_CMD(THERMAL_PROT) ||
+-		    cmd == MCU_EXT_CMD(PM_STATE_CTRL))) {
++		    cmd == MCU_EXT_CMD(PM_STATE_CTRL) ||
++		    cmd == MCU_EXT_CMD(TXBF_ACTION) ||
++		    cmd == MCU_EXT_CMD(STA_REC_UPDATE))) {
+ 		/* 实机 N9 固件(20200814)验证：0x23 与 0x07 恒返回 status=0，
+ 		 * 而 0x46(MAC_INIT_CTRL) 在停用/重启用时返回 0xc0000001，不作 -EIO 拦截。 */
+ 		struct {
+@@ -935,6 +937,302 @@
+ 				     MCU_EXT_CMD(WTBL_UPDATE), true);
+ }
+ 
++static u8 mt7615_mcu_get_sta_nss(u16 mcs_map)
++{
++	u8 nss;
++
++	for (nss = 8; nss > 0; nss--) {
++		u8 nss_mcs = (mcs_map >> (2 * (nss - 1))) & 3;
++
++		if (nss_mcs != IEEE80211_VHT_MCS_NOT_SUPPORTED)
++			break;
++	}
++
++	return nss ? nss - 1 : 0;
++}
++
++static bool
++mt7615_is_ebf_supported(struct mt7615_phy *phy, struct ieee80211_vif *vif,
++			struct ieee80211_sta *sta)
++{
++	struct mt7615_dev *dev = phy->dev;
++	struct mt76_vif_link *mvif = (struct mt76_vif_link *)vif->drv_priv;
++	struct cfg80211_chan_def *chandef = mvif->ctx ?
++					    &mvif->ctx->def : &phy->mt76->chandef;
++	u32 local_cap = phy->mt76->sband_5g.sband.vht_cap.cap;
++
++	if (!is_mt7615(&dev->mt76) || !dev->txbf_enable || !dev->txbf_hw_ready)
++		return false;
++
++	if (vif->type != NL80211_IFTYPE_AP &&
++	    vif->type != NL80211_IFTYPE_STATION)
++		return false;
++
++	if (!chandef->chan || chandef->chan->band != NL80211_BAND_5GHZ)
++		return false;
++
++	if (hweight8(phy->mt76->chainmask) < 2)
++		return false;
++
++	if (!sta->deflink.vht_cap.vht_supported)
++		return false;
++
++	return (local_cap & IEEE80211_VHT_CAP_SU_BEAMFORMER_CAPABLE) &&
++	       (sta->deflink.vht_cap.cap & IEEE80211_VHT_CAP_SU_BEAMFORMEE_CAPABLE);
++}
++
++static bool
++mt7615_mcu_sta_bfer_tlv(struct mt7615_phy *phy, struct sk_buff *skb,
++			struct ieee80211_vif *vif, struct ieee80211_sta *sta)
++{
++	struct ieee80211_sta_vht_cap *pc = &sta->deflink.vht_cap;
++	struct ieee80211_sta_vht_cap *vc = &phy->mt76->sband_5g.sband.vht_cap;
++	struct mt7615_sta_rec_bf *bf;
++	struct tlv *tlv;
++	static const u8 matrix[4][4] = {
++		{0, 0, 0, 0},
++		{1, 1, 0, 0},	/* 2x1, 2x2 */
++		{2, 4, 4, 0},	/* 3x1, 3x2, 3x3 */
++		{3, 5, 6, 0},	/* 4x1, 4x2, 4x3 */
++	};
++	static const u8 bw_mult[4] = { 0, 1, 2, 2 };
++	u8 tx_ant, sts, snd_dim, nss_mcs, bw;
++
++	BUILD_BUG_ON(sizeof(*bf) != 36);
++
++	if (!mt7615_is_ebf_supported(phy, vif, sta))
++		return false;
++
++	tlv = mt76_connac_mcu_add_tlv(skb, STA_REC_BF, sizeof(*bf));
++	bf = (struct mt7615_sta_rec_bf *)tlv;
++
++	tx_ant = min_t(u8, hweight8(phy->mt76->chainmask) - 1, 3);
++	sts = FIELD_GET(IEEE80211_VHT_CAP_BEAMFORMEE_STS_MASK, pc->cap);
++	snd_dim = FIELD_GET(IEEE80211_VHT_CAP_SOUNDING_DIMENSIONS_MASK, vc->cap);
++	nss_mcs = mt7615_mcu_get_sta_nss(le16_to_cpu(pc->vht_mcs.rx_mcs_map));
++	bw = min_t(u8, sta->deflink.bandwidth, IEEE80211_STA_RX_BW_160);
++
++	bf->pfmu = 0;
++	bf->su_mu = 0;
++	bf->bf_cap = 1;
++	bf->sounding_phy = MT_PHY_TYPE_OFDM;
++	bf->ndpa_rate = MT7615_BF_OFDM_24M_RATE;
++	bf->ndp_rate = 0;
++	bf->rept_poll_rate = MT7615_BF_OFDM_24M_RATE;
++	bf->tx_mode = MT_PHY_TYPE_VHT;
++	bf->nrow = min_t(u8, min_t(u8, snd_dim, sts), tx_ant);
++	if (bw == IEEE80211_STA_RX_BW_160)
++		bf->nrow = min_t(u8, bf->nrow, 1);
++	bf->ncol = min_t(u8, nss_mcs, bf->nrow);
++	bf->bw = bw;
++	bf->mem_20m = matrix[tx_ant][bf->ncol];
++	bf->mem_total = bf->mem_20m * bw_mult[bw];
++	bf->ibf_timeout = 0x18;
++	bf->ibf_dbw = bw;
++	bf->ibf_ncol = bf->ncol;
++	bf->ibf_nrow = tx_ant;
++
++	return true;
++}
++
++static int
++mt7615_mcu_txbf_send_snd(struct mt7615_dev *dev, u8 action, u8 snd_mode,
++			 u8 sta_num, const u8 wlan_idx[4], u32 period_ms)
++{
++	struct {
++		u8 action;
++		u8 snd_mode;
++		u8 sta_num;
++		u8 rsv;
++		u8 wlan_idx[4];
++		__le32 snd_period;
++	} __packed req = {
++		.action = action,
++		.snd_mode = snd_mode,
++		.sta_num = sta_num,
++		.snd_period = cpu_to_le32(period_ms),
++	};
++
++	if (wlan_idx)
++		memcpy(req.wlan_idx, wlan_idx, sizeof(req.wlan_idx));
++
++	return mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(TXBF_ACTION),
++				 &req, sizeof(req), true);
++}
++
++static void mt7615_txbf_schedule_retry(struct mt7615_dev *dev)
++{
++	if (READ_ONCE(dev->thermal_removing))
++		return;
++	if (dev->txbf_snd_retries >= MT7615_BF_SND_MAX_RETRIES)
++		return;
++
++	dev->txbf_snd_retries++;
++	mod_delayed_work(system_wq, &dev->txbf_work,
++			 msecs_to_jiffies(MT7615_BF_SND_PERIOD_MS));
++}
++
++/* 开源 mt7615 不下发固件 RA（STA_REC_RA），因此 N9 的 BF_PROCESSING 不会自主触发 sounding：
++ * 0 站时停发；1–4 站交由 N9 固件周期 SU_PERIODIC_SOUNDING（零主机唤醒）；>4 站由 delayed_work
++ * 每次按 4 站轮转触发单次 SU_SOUNDING。调用方须已持有 dev->mt76.mutex；命令失败时保留真实固件状态并有界重试。
++ */
++int mt7615_mcu_txbf_sync_sounding(struct mt7615_dev *dev)
++{
++	u8 wlan_idx[4] = {};
++	unsigned long idx;
++	unsigned int n;
++	int ret = 0;
++
++	if (!is_mt7615(&dev->mt76))
++		return 0;
++
++	n = bitmap_weight(dev->txbf_sta_mask, MT7615_WTBL_SIZE);
++	if (!dev->txbf_enable || !dev->txbf_hw_ready ||
++	    READ_ONCE(dev->thermal_removing) ||
++	    READ_ONCE(dev->thermal_latched) || !n) {
++		cancel_delayed_work(&dev->txbf_work);
++		if (dev->txbf_sounding_active) {
++			ret = mt7615_mcu_txbf_send_snd(dev, MT7615_BF_SOUNDING_OFF,
++						       0, 0, NULL, 0);
++			if (!ret) {
++				dev->txbf_sounding_active = false;
++				dev->txbf_snd_retries = 0;
++			} else {
++				mt7615_txbf_schedule_retry(dev);
++			}
++		} else {
++			dev->txbf_snd_retries = 0;
++		}
++		return ret;
++	}
++
++	if (n <= 4) {
++		u8 cnt = 0;
++
++		cancel_delayed_work(&dev->txbf_work);
++		for_each_set_bit(idx, dev->txbf_sta_mask, MT7615_WTBL_SIZE) {
++			if (cnt >= 4)
++				break;
++			wlan_idx[cnt++] = idx;
++		}
++		ret = mt7615_mcu_txbf_send_snd(dev, MT7615_BF_SOUNDING_ON,
++					       MT7615_BF_SU_PERIODIC_SOUNDING,
++					       cnt, wlan_idx,
++					       MT7615_BF_SND_PERIOD_MS);
++		dev->txbf_sounding_active = true;
++		if (!ret)
++			dev->txbf_snd_retries = 0;
++		else
++			mt7615_txbf_schedule_retry(dev);
++		return ret;
++	}
++
++	if (dev->txbf_sounding_active) {
++		ret = mt7615_mcu_txbf_send_snd(dev, MT7615_BF_SOUNDING_OFF,
++					       0, 0, NULL, 0);
++		if (ret) {
++			mt7615_txbf_schedule_retry(dev);
++			return ret;
++		}
++		dev->txbf_sounding_active = false;
++	}
++
++	{
++		unsigned int start = dev->txbf_rr_cursor % MT7615_WTBL_SIZE;
++		unsigned int pos = start;
++		u8 cnt = 0;
++
++		while (cnt < 4) {
++			idx = find_next_bit(dev->txbf_sta_mask, MT7615_WTBL_SIZE, pos);
++			if (idx >= MT7615_WTBL_SIZE) {
++				if (!start)
++					break;
++				idx = find_next_bit(dev->txbf_sta_mask, start, 0);
++				if (idx >= start)
++					break;
++				start = 0;
++			}
++			wlan_idx[cnt++] = idx;
++			pos = idx + 1;
++			if (pos >= MT7615_WTBL_SIZE) {
++				pos = 0;
++				if (!start)
++					break;
++			}
++		}
++		dev->txbf_rr_cursor = pos % MT7615_WTBL_SIZE;
++		if (cnt) {
++			ret = mt7615_mcu_txbf_send_snd(dev, MT7615_BF_SOUNDING_ON,
++						       MT7615_BF_SU_SOUNDING,
++						       cnt, wlan_idx, 0);
++			if (!ret) {
++				dev->txbf_snd_retries = 0;
++				if (!READ_ONCE(dev->thermal_removing))
++					mod_delayed_work(system_wq, &dev->txbf_work,
++							 msecs_to_jiffies(MT7615_BF_SND_PERIOD_MS));
++			} else {
++				mt7615_txbf_schedule_retry(dev);
++			}
++		}
++	}
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(mt7615_mcu_txbf_sync_sounding);
++
++void mt7615_txbf_work(struct work_struct *work)
++{
++	struct mt7615_dev *dev = container_of(work, struct mt7615_dev,
++					      txbf_work.work);
++
++	if (READ_ONCE(dev->thermal_removing))
++		return;
++
++	mt7615_mutex_acquire(dev);
++	mt7615_mcu_txbf_sync_sounding(dev);
++	mt7615_mutex_release(dev);
++}
++EXPORT_SYMBOL_GPL(mt7615_txbf_work);
++
++int mt7615_mcu_set_txbf(struct mt7615_dev *dev, bool enable)
++{
++	struct {
++		u8 action;
++		u8 ebf;
++		u8 ibf;
++		u8 rsv;
++	} __packed hw_req = {
++		.action = MT7615_BF_HW_EN_UPDATE,
++		.ebf = enable ? 1 : 0,
++		.ibf = 0,
++	};
++	int ret;
++
++	if (!is_mt7615(&dev->mt76))
++		return 0;
++
++	if (!enable) {
++		dev->txbf_hw_ready = false;
++		dev->txbf_snd_retries = 0;
++		mt7615_mcu_txbf_sync_sounding(dev);
++		return mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(TXBF_ACTION),
++					 &hw_req, sizeof(hw_req), true);
++	}
++
++	ret = mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(TXBF_ACTION),
++				&hw_req, sizeof(hw_req), true);
++	if (ret) {
++		dev->txbf_hw_ready = false;
++		return ret;
++	}
++
++	dev->txbf_hw_ready = true;
++	dev->txbf_snd_retries = 0;
++	mt7615_mcu_txbf_sync_sounding(dev);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(mt7615_mcu_set_txbf);
++
+ static int
+ mt7615_mcu_wtbl_sta_add(struct mt7615_phy *phy, struct ieee80211_vif *vif,
+ 			struct ieee80211_sta *sta, bool enable)
+@@ -945,13 +1243,20 @@
+ 	struct mt7615_dev *dev = phy->dev;
+ 	struct wtbl_req_hdr *wtbl_hdr;
+ 	struct mt7615_sta *msta;
+-	bool new_entry = true;
++	bool new_entry = true, bf_added = false;
+ 	int conn_state;
+ 	int cmd, err;
+ 
+ 	msta = sta ? (struct mt7615_sta *)sta->drv_priv : &mvif->sta;
+ 	link_sta = sta ? &sta->deflink : NULL;
+ 
++	if (!enable && sta && msta->ebf) {
++		if (msta->wcid.idx < MT7615_WTBL_SIZE)
++			__clear_bit(msta->wcid.idx, dev->txbf_sta_mask);
++		dev->txbf_snd_retries = 0;
++		mt7615_mcu_txbf_sync_sounding(dev);
++	}
++
+ 	sskb = mt76_connac_mcu_alloc_sta_req(&dev->mt76, &mvif->mt76,
+ 					     &msta->wcid);
+ 	if (IS_ERR(sskb))
+@@ -966,9 +1271,11 @@
+ 	conn_state = enable ? CONN_STATE_PORT_SECURE : CONN_STATE_DISCONNECT;
+ 	mt76_connac_mcu_sta_basic_tlv(&dev->mt76, sskb, &vif->bss_conf,
+ 				      link_sta, conn_state, new_entry);
+-	if (enable && sta)
++	if (enable && sta) {
+ 		mt76_connac_mcu_sta_tlv(phy->mt76, sskb, sta, vif, 0,
+ 					MT76_STA_INFO_STATE_ASSOC);
++		bf_added = mt7615_mcu_sta_bfer_tlv(phy, sskb, vif, sta);
++	}
+ 
+ 	wtbl_hdr = mt76_connac_mcu_alloc_wtbl_req(&dev->mt76, &msta->wcid,
+ 						  WTBL_RESET_AND_SET, NULL,
+@@ -993,16 +1300,47 @@
+ 
+ 	err = mt76_mcu_skb_send_msg(&dev->mt76, skb, cmd, true);
+ 	if (err < 0) {
+-		skb = enable ? sskb : wskb;
+-		dev_kfree_skb(skb);
+-
++		if (enable) {
++			dev_kfree_skb(sskb);
++			return err;
++		}
++		if (sta)
++			msta->ebf = false;
++		/* 断连 STA_REC_UPDATE 失败时仍下发 WTBL_UPDATE 清理硬件表项 */
++		mt76_mcu_skb_send_msg(&dev->mt76, wskb,
++				      MCU_EXT_CMD(WTBL_UPDATE), true);
+ 		return err;
+ 	}
+ 
++	if (!enable && sta)
++		msta->ebf = false;
++
+ 	cmd = enable ? MCU_EXT_CMD(STA_REC_UPDATE) : MCU_EXT_CMD(WTBL_UPDATE);
+ 	skb = enable ? sskb : wskb;
+ 
+-	return mt76_mcu_skb_send_msg(&dev->mt76, skb, cmd, true);
++	err = mt76_mcu_skb_send_msg(&dev->mt76, skb, cmd, true);
++	if (err && enable && new_entry) {
++		struct sk_buff *rskb = NULL;
++
++		wtbl_hdr = mt76_connac_mcu_alloc_wtbl_req(&dev->mt76,
++							  &msta->wcid,
++							  WTBL_RESET_AND_SET,
++							  NULL, &rskb);
++		if (!IS_ERR(wtbl_hdr))
++			mt76_mcu_skb_send_msg(&dev->mt76, rskb,
++					      MCU_EXT_CMD(WTBL_UPDATE), true);
++		return err;
++	}
++	if (!err && enable && sta && bf_added) {
++		msta->ebf = true;
++		if (msta->wcid.idx < MT7615_WTBL_SIZE) {
++			__set_bit(msta->wcid.idx, dev->txbf_sta_mask);
++			dev->txbf_snd_retries = 0;
++			mt7615_mcu_txbf_sync_sounding(dev);
++		}
++	}
++
++	return err;
+ }
+ 
+ static int
+@@ -1943,7 +2281,7 @@
+ 	} req = {
+ 		.enable = !!ext_phy,
+ 	};
+-	int i;
++	int i, ret;
+ 
+ 	if (!ext_phy)
+ 		goto out;
+@@ -1981,8 +2319,40 @@
+ 	ADD_DBDC_ENTRY(DBDC_TYPE_MGMT, 1, 1);
+ 
+ out:
+-	return mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(DBDC_CTRL), &req,
+-				 sizeof(req), true);
++	ret = mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(DBDC_CTRL), &req,
++				sizeof(req), true);
++	if (ret)
++		return ret;
++
++	/* DBDC 切换经固件确认后，将 MT7615 单个硬件 BF 引擎同步绑定到 5 GHz band 1 */
++	if (ext_phy && is_mt7615(&dev->mt76) &&
++	    dev->txbf_enable && dev->txbf_hw_ready) {
++		struct {
++			u8 action;
++			u8 bf_num;
++			u8 bf_bitmap;
++			u8 bf_sel[8];
++			u8 rsv[5];
++		} __packed mod_req = {
++			.action = MT7615_BF_MOD_EN_CTRL,
++			.bf_num = 1,
++			.bf_bitmap = BIT(0),
++			.bf_sel = { 1 },
++		};
++
++		ret = mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(TXBF_ACTION),
++					&mod_req, sizeof(mod_req), true);
++		if (ret) {
++			wiphy_warn(mt76_hw(dev)->wiphy,
++				   "failed to bind DBDC BF module: %d\n", ret);
++			dev->txbf_hw_ready = false;
++			dev->txbf_enable = false;
++			mt7615_set_stream_vht_txbf_caps(&dev->phy);
++			mt7615_set_stream_vht_txbf_caps(ext_phy);
++		}
++	}
++
++	return 0;
+ }
+ 
+ int mt7615_mcu_set_fcc5_lpn(struct mt7615_dev *dev, int val)
+--- a/mt7615/init.c
++++ b/mt7615/init.c
+@@ -58,6 +58,8 @@
+ 		  "critical thermal threshold reached, enforcing radio shutdown (band_off=0x%x)\n",
+ 		  band_off);
+ 
++	cancel_delayed_work(&dev->txbf_work);
++
+ 	if (!ext_removing)
+ 		ext_phy = mt7615_ext_phy(dev);
+ 
+@@ -75,6 +77,10 @@
+ 			band_off |= BIT(0);
+ 	}
+ 
++	if (dev->txbf_sounding_active &&
++	    dev->txbf_snd_retries < MT7615_BF_SND_MAX_RETRIES)
++		mt7615_mcu_txbf_sync_sounding(dev);
++
+ 	spin_lock_bh(&dev->thermal_lock);
+ 	dev->thermal_band_touched_mask |= touched;
+ 	dev->thermal_band_off_mask |= band_off;
+@@ -485,6 +491,11 @@
+ 		if (ret)
+ 			wiphy_warn(mt76_hw(dev)->wiphy,
+ 				   "failed to configure thermal protection: %d\n", ret);
++
++		mt7615_mutex_acquire(dev);
++		if (dev->txbf_enable && !READ_ONCE(dev->thermal_removing))
++			mt7615_txbf_configure_locked(dev, true);
++		mt7615_mutex_release(dev);
+ 	}
+ }
+ EXPORT_SYMBOL_GPL(mt7615_init_work);
+@@ -585,6 +596,73 @@
+ }
+ 
+ static void
++mt7615_apply_vht_txbf_caps(u32 *cap, int sts, bool enable)
++{
++	*cap &= ~(IEEE80211_VHT_CAP_SOUNDING_DIMENSIONS_MASK |
++		  IEEE80211_VHT_CAP_BEAMFORMEE_STS_MASK |
++		  IEEE80211_VHT_CAP_SU_BEAMFORMER_CAPABLE |
++		  IEEE80211_VHT_CAP_SU_BEAMFORMEE_CAPABLE);
++
++	if (sts < 1 || !enable)
++		return;
++
++	/* 对照原厂 SDK chips/mt7615.c:1744：Beamformee STS 固定 3（4 STS），
++	 * Sounding Dimensions 随实际 TX 链数调整。
++	 */
++	*cap |= IEEE80211_VHT_CAP_SU_BEAMFORMEE_CAPABLE |
++		FIELD_PREP(IEEE80211_VHT_CAP_BEAMFORMEE_STS_MASK, 3);
++
++	if (sts < 2)
++		return;
++
++	*cap |= IEEE80211_VHT_CAP_SU_BEAMFORMER_CAPABLE |
++		FIELD_PREP(IEEE80211_VHT_CAP_SOUNDING_DIMENSIONS_MASK, sts - 1);
++}
++
++void mt7615_set_stream_vht_txbf_caps(struct mt7615_phy *phy)
++{
++	struct mt7615_dev *dev = phy->dev;
++	struct ieee80211_supported_band *wiphy_sband;
++	int sts;
++
++	if (!is_mt7615(&dev->mt76) || !phy->mt76->cap.has_5ghz)
++		return;
++
++	sts = hweight8(phy->mt76->chainmask);
++	mt7615_apply_vht_txbf_caps(&phy->mt76->sband_5g.sband.vht_cap.cap,
++				   sts, dev->txbf_enable);
++
++	/* mac80211 在 minstrel_ht 清除 SUPPORTS_VHT_EXT_NSS_BW 时会 kmemdup 一份
++	 * wiphy->bands[5G] 副本，需同步更新以保证运行期能力通告与内部视图一致。
++	 */
++	wiphy_sband = phy->mt76->hw->wiphy->bands[NL80211_BAND_5GHZ];
++	if (wiphy_sband && wiphy_sband != &phy->mt76->sband_5g.sband)
++		mt7615_apply_vht_txbf_caps(&wiphy_sband->vht_cap.cap,
++					   sts, dev->txbf_enable);
++}
++EXPORT_SYMBOL_GPL(mt7615_set_stream_vht_txbf_caps);
++
++int mt7615_txbf_configure_locked(struct mt7615_dev *dev, bool en)
++{
++	struct mt7615_phy *ext_phy = mt7615_ext_phy(dev);
++	int ret;
++
++	dev->txbf_enable = en;
++	ret = mt7615_mcu_set_txbf(dev, en);
++	if (ret && en) {
++		wiphy_warn(mt76_hw(dev)->wiphy,
++			   "failed to configure SU-eBF: %d\n", ret);
++		dev->txbf_enable = false;
++	}
++	mt7615_set_stream_vht_txbf_caps(&dev->phy);
++	if (ext_phy)
++		mt7615_set_stream_vht_txbf_caps(ext_phy);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(mt7615_txbf_configure_locked);
++
++static void
+ mt7615_cap_dbdc_enable(struct mt7615_dev *dev)
+ {
+ 	dev->mphy.sband_5g.sband.vht_cap.cap &=
+@@ -598,6 +676,7 @@
+ 	dev->mphy.hw->wiphy->available_antennas_rx = dev->mphy.chainmask;
+ 	dev->mphy.hw->wiphy->available_antennas_tx = dev->mphy.chainmask;
+ 	mt76_set_stream_caps(&dev->mphy, true);
++	mt7615_set_stream_vht_txbf_caps(&dev->phy);
+ }
+ 
+ static void
+@@ -611,6 +690,7 @@
+ 	dev->mphy.hw->wiphy->available_antennas_rx = dev->chainmask;
+ 	dev->mphy.hw->wiphy->available_antennas_tx = dev->chainmask;
+ 	mt76_set_stream_caps(&dev->mphy, true);
++	mt7615_set_stream_vht_txbf_caps(&dev->phy);
+ }
+ 
+ u32 mt7615_reg_map(struct mt7615_dev *dev, u32 addr)
+@@ -762,6 +842,7 @@
+ 
+ 	/* second phy can only handle 5 GHz */
+ 	mphy->cap.has_5ghz = true;
++	mt7615_set_stream_vht_txbf_caps(phy);
+ 
+ 	/* mt7615 second phy shares the same hw queues with the primary one */
+ 	for (i = 0; i <= MT_TXQ_PSD ; i++)
+@@ -778,6 +859,10 @@
+ 	if (ret) {
+ 		mt7615_cap_dbdc_disable(dev);
+ 		ieee80211_free_hw(mphy->hw);
++	} else {
++		mt7615_mutex_acquire(dev);
++		mt7615_set_stream_vht_txbf_caps(phy);
++		mt7615_mutex_release(dev);
+ 	}
+ 
+ out:
+@@ -846,6 +931,16 @@
+ 		dev->thermal_crit_temp = MT7615_THERMAL_CRIT_TEMP_DEF;
+ 	}
+ 	dev->thermal_state = 0;
++	dev->txbf_enable = is_mt7615(&dev->mt76);
++	dev->txbf_hw_ready = false;
++	dev->txbf_sounding_active = false;
++	dev->txbf_snd_retries = 0;
++	dev->txbf_rr_cursor = 0;
++	bitmap_zero(dev->txbf_sta_mask, MT7615_WTBL_SIZE);
++	INIT_DELAYED_WORK(&dev->txbf_work, mt7615_txbf_work);
++	atomic64_set(&dev->txs_total, 0);
++	atomic64_set(&dev->txs_ebf, 0);
++	atomic64_set(&dev->txs_ibf, 0);
+ 
+ 	INIT_DELAYED_WORK(&dev->pm.ps_work, mt7615_pm_power_save_work);
+ 	INIT_WORK(&dev->pm.wake_work, mt7615_pm_wake_work);
+--- a/mt7615/pci_init.c
++++ b/mt7615/pci_init.c
+@@ -24,8 +24,21 @@
+ 		ret = mt7615_mcu_init(dev);
+ 	}
+ 
+-	if (ret)
++	if (ret) {
++		if (is_mt7615(&dev->mt76)) {
++			struct mt7615_phy *ext_phy;
++
++			mt7615_mutex_acquire(dev);
++			dev->txbf_enable = false;
++			dev->txbf_hw_ready = false;
++			mt7615_set_stream_vht_txbf_caps(&dev->phy);
++			ext_phy = mt7615_ext_phy(dev);
++			if (ext_phy)
++				mt7615_set_stream_vht_txbf_caps(ext_phy);
++			mt7615_mutex_release(dev);
++		}
+ 		return;
++	}
+ 
+ 	mt7615_init_work(dev);
+ }
+@@ -87,6 +100,8 @@
+ 	if (ret)
+ 		return ret;
+ 
++	mt7615_set_stream_vht_txbf_caps(&dev->phy);
++
+ 	ret = mt76_register_device(&dev->mt76, true, mt76_rates,
+ 				   ARRAY_SIZE(mt76_rates));
+ 	if (ret)
+@@ -119,6 +134,7 @@
+ 	dev->thermal_removing = true;
+ 	spin_unlock_bh(&dev->thermal_lock);
+ 	cancel_delayed_work_sync(&dev->thermal_work);
++	cancel_delayed_work_sync(&dev->txbf_work);
+ 	cancel_work_sync(&dev->reset_work);
+ 
+ 	mt7615_unregister_ext_phy(dev);
+@@ -140,6 +156,7 @@
+ 
+ 	cancel_work_sync(&dev->reset_work);
+ 	cancel_delayed_work_sync(&dev->thermal_work);
++	cancel_delayed_work_sync(&dev->txbf_work);
+ 	cancel_delayed_work_sync(&dev->coredump.work);
+ 	skb_queue_purge(&dev->coredump.msg_list);
+ 
+--- a/mt7615/pci_mac.c
++++ b/mt7615/pci_mac.c
+@@ -226,6 +226,7 @@
+ 	set_bit(MT76_MCU_RESET, &dev->mphy.state);
+ 	wake_up(&dev->mt76.mcu.wait);
+ 	cancel_delayed_work_sync(&dev->mphy.mac_work);
++	cancel_delayed_work_sync(&dev->txbf_work);
+ 	timer_delete_sync(&dev->phy.roc_timer);
+ 	cancel_work_sync(&dev->phy.roc_work);
+ 	if (phy2) {
+@@ -287,9 +288,13 @@
+ 	}
+ 
+ 	mt7615_hif_int_event_trigger(dev, MT_MCU_INT_EVENT_RESET_DONE);
+-	mt7615_wait_reset_state(dev, MT_MCU_CMD_NORMAL_STATE);
+-
+-	mt7615_update_beacons(dev);
++	if (mt7615_wait_reset_state(dev, MT_MCU_CMD_NORMAL_STATE)) {
++		mt7615_update_beacons(dev);
++		dev->txbf_snd_retries = 0;
++		mt7615_mcu_txbf_sync_sounding(dev);
++	} else {
++		mt7615_update_beacons(dev);
++	}
+ 
+ 	mt7615_mutex_release(dev);
+ 
+--- a/mt7615/main.c
++++ b/mt7615/main.c
+@@ -142,6 +142,9 @@
+ 		if (ext_phy)
+ 			ieee80211_wake_queues(ext_phy->mt76->hw);
+ 		spin_unlock_bh(&dev->thermal_lock);
++
++		dev->txbf_snd_retries = 0;
++		mt7615_mcu_txbf_sync_sounding(dev);
+ 	} else {
+ 		set_bit(MT76_STATE_RUNNING, &phy->mt76->state);
+ 	}
+@@ -782,22 +785,33 @@
+ 	phy = mvif->mt76.band_idx ? mt7615_ext_phy(dev) : &dev->phy;
+ 	err = mt76_connac_pm_wake(phy->mt76, &dev->pm);
+ 	if (err)
+-		return err;
++		goto err_wcid;
+ 
+ 	if (vif->type == NL80211_IFTYPE_STATION && !sta->tdls) {
+ 		err = mt7615_mcu_add_bss_info(phy, vif, sta, true);
+ 		if (err)
+-			return err;
++			goto err_pm;
+ 	}
+ 
+ 	mt7615_mac_wtbl_update(dev, idx,
+ 			       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
+-	err = mt7615_mcu_sta_add(&dev->phy, vif, sta, true);
+-	if (err)
+-		return err;
++	err = mt7615_mcu_sta_add(phy, vif, sta, true);
++	if (err) {
++		mt7615_mac_wtbl_update(dev, idx,
++				       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
++		if (vif->type == NL80211_IFTYPE_STATION && !sta->tdls)
++			mt7615_mcu_add_bss_info(phy, vif, sta, false);
++		goto err_pm;
++	}
+ 
+ 	mt76_connac_power_save_sched(phy->mt76, &dev->pm);
+ 
++	return 0;
++
++err_pm:
++	mt76_connac_power_save_sched(phy->mt76, &dev->pm);
++err_wcid:
++	mt76_wcid_mask_clear(dev->mt76.wcid_mask, idx);
+ 	return err;
+ }
+ EXPORT_SYMBOL_GPL(mt7615_mac_sta_add);
+@@ -815,7 +829,7 @@
+ 	phy = mvif->mt76.band_idx ? mt7615_ext_phy(dev) : &dev->phy;
+ 	mt76_connac_pm_wake(phy->mt76, &dev->pm);
+ 
+-	mt7615_mcu_sta_add(&dev->phy, vif, sta, false);
++	mt7615_mcu_sta_add(phy, vif, sta, false);
+ 	mt7615_mac_wtbl_update(dev, msta->wcid.idx,
+ 			       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
+ 	if (vif->type == NL80211_IFTYPE_STATION && !sta->tdls)
+@@ -1142,6 +1156,7 @@
+ 	phy->mt76->chainmask = tx_ant;
+ 
+ 	mt76_set_stream_caps(phy->mt76, true);
++	mt7615_set_stream_vht_txbf_caps(phy);
+ 
+ 	mt7615_mutex_release(dev);
+ 
+--- a/mt7615/mac.c
++++ b/mt7615/mac.c
+@@ -1492,6 +1492,16 @@
+ 	pid = le32_get_bits(txs_data[0], MT_TXS0_PID);
+ 	wcidx = le32_get_bits(txs_data[2], MT_TXS2_WCID);
+ 
++	if (is_mt7615(&dev->mt76)) {
++		u32 txs1 = le32_to_cpu(txs_data[1]);
++
++		atomic64_inc(&dev->txs_total);
++		if (txs1 & MT_TXS1_E_TXBF)
++			atomic64_inc(&dev->txs_ebf);
++		if (txs1 & MT_TXS1_I_TXBF)
++			atomic64_inc(&dev->txs_ibf);
++	}
++
+ 	if (pid == MT_PACKET_ID_NO_ACK)
+ 		return;
+ 
+--- a/mt7615/debugfs.c
++++ b/mt7615/debugfs.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: BSD-3-Clause-Clear
+ 
+ #include "mt7615.h"
++#include "mac.h"
+ 
+ static int
+ mt7615_reg_set(void *data, u64 val)
+@@ -532,6 +533,111 @@
+ };
+ 
+ static int
++mt7615_txbf_enable_set(void *data, u64 val)
++{
++	struct mt7615_dev *dev = data;
++	struct mt7615_phy *ext_phy;
++	bool en = !!val;
++	int ret;
++
++	if (!mt7615_wait_for_mcu_init(dev))
++		return -ENODEV;
++
++	mutex_lock(&dev->ext_phy_lock);
++	mt7615_mutex_acquire(dev);
++
++	if (READ_ONCE(dev->thermal_removing)) {
++		ret = -ENODEV;
++		goto out;
++	}
++
++	ext_phy = mt7615_ext_phy(dev);
++	if (test_bit(MT76_STATE_RUNNING, &dev->mphy.state) ||
++	    (ext_phy && test_bit(MT76_STATE_RUNNING, &ext_phy->mt76->state))) {
++		ret = -EBUSY;
++		goto out;
++	}
++
++	ret = mt7615_txbf_configure_locked(dev, en);
++
++out:
++	mt7615_mutex_release(dev);
++	mutex_unlock(&dev->ext_phy_lock);
++
++	return ret;
++}
++
++static int
++mt7615_txbf_enable_get(void *data, u64 *val)
++{
++	struct mt7615_dev *dev = data;
++
++	*val = dev->txbf_enable ? 1 : 0;
++	return 0;
++}
++
++DEFINE_DEBUGFS_ATTRIBUTE(fops_txbf_enable, mt7615_txbf_enable_get,
++			 mt7615_txbf_enable_set, "%lld\n");
++
++static int
++mt7615_txbf_stats_read(struct seq_file *s, void *data)
++{
++	struct mt7615_dev *dev = dev_get_drvdata(s->private);
++	int i;
++
++	if (!mt7615_wait_for_mcu_init(dev))
++		return -ENODEV;
++
++	mt7615_mutex_acquire(dev);
++	if (READ_ONCE(dev->thermal_removing)) {
++		mt7615_mutex_release(dev);
++		return -ENODEV;
++	}
++
++	seq_printf(s, "txbf_enable: %u\n", dev->txbf_enable);
++	seq_printf(s, "txbf_hw_ready: %u\n", dev->txbf_hw_ready);
++	seq_printf(s, "txbf_sounding_active: %u\n", dev->txbf_sounding_active);
++	seq_printf(s, "txbf_sta_count: %u\n",
++		   bitmap_weight(dev->txbf_sta_mask, MT7615_WTBL_SIZE));
++	seq_printf(s, "txs_total: %lld\n", (long long)atomic64_read(&dev->txs_total));
++	seq_printf(s, "txs_ebf: %lld\n", (long long)atomic64_read(&dev->txs_ebf));
++	seq_printf(s, "txs_ibf: %lld\n", (long long)atomic64_read(&dev->txs_ibf));
++	seq_printf(s, "etbf_tx_cnt_0x2409c: 0x%08x\n", mt76_rr(dev, 0x2409c));
++
++	for (i = 1; i < MT7615_WTBL_STA; i++) {
++		struct mt76_wcid *wcid;
++		struct mt7615_sta *msta;
++		bool sta_ebf;
++		u32 addr, dw2;
++
++		rcu_read_lock();
++		wcid = mt76_wcid_ptr(dev, i);
++		if (!wcid || !wcid->sta) {
++			rcu_read_unlock();
++			continue;
++		}
++		msta = container_of(wcid, struct mt7615_sta, wcid);
++		sta_ebf = msta->ebf;
++		rcu_read_unlock();
++
++		addr = mt7615_mac_wtbl_addr(dev, i);
++		dw2 = mt76_rr(dev, addr + 2 * 4);
++		seq_printf(s, "wcid=%d ebf_req=%u dw2=0x%08x pfmu_idx=%u tebf_vht=%u tebf=%u tibf_vht=%u tibf=%u vht=%u ht=%u\n",
++			   i, sta_ebf, dw2,
++			   (dw2 >> 8) & 0xff,
++			   (dw2 >> 28) & 1,
++			   (dw2 >> 26) & 1,
++			   (dw2 >> 27) & 1,
++			   (dw2 >> 25) & 1,
++			   (dw2 >> 30) & 1,
++			   (dw2 >> 29) & 1);
++	}
++	mt7615_mutex_release(dev);
++
++	return 0;
++}
++
++static int
+ mt7663s_sched_quota_read(struct seq_file *s, void *data)
+ {
+ 	struct mt7615_dev *dev = dev_get_drvdata(s->private);
+@@ -574,6 +680,10 @@
+ 				    mt7615_radio_read);
+ 
+ 	if (is_mt7615(&dev->mt76)) {
++		debugfs_create_file("txbf_enable", 0600, dir, dev,
++				    &fops_txbf_enable);
++		debugfs_create_devm_seqfile(dev->mt76.dev, "txbf_stats", dir,
++					    mt7615_txbf_stats_read);
+ 		debugfs_create_u32("dfs_hw_pattern", 0400, dir,
+ 				   &dev->hw_pattern);
+ 		/* test pattern knobs */
