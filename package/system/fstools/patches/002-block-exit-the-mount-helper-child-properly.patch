@@ -1,0 +1,41 @@
+From c1e126061d81fe6552469bf3599a185c7dc570b3 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Mon, 28 Sep 2026 20:32:44 +0100
+Subject: [PATCH] block: exit the mount helper child properly
+
+When both execl() calls in the child fail, the child returns from
+exec_mount() and carries on running as a second copy of block, mounting
+and notifying alongside its parent.  The child also sets up its standard
+descriptors before the exec, which a vfork() child may not do: it shares
+the parent's stack until exec or _exit.
+
+Fork the child and leave it with _exit(127) on a failed exec.
+
+Fixes: f027c681e91a ("block: fall back to external mount helper")
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ block.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/block.c b/block.c
+index 52ce6bc..23a9541 100644
+--- a/block.c
++++ b/block.c
+@@ -889,7 +889,7 @@ static int exec_mount(const char *source, const char *target,
+ 	fcntl(pfds[0], F_SETFD, fcntl(pfds[0], F_GETFD) | FD_CLOEXEC);
+ 	fcntl(pfds[1], F_SETFD, fcntl(pfds[1], F_GETFD) | FD_CLOEXEC);
+ 
+-	pid = vfork();
++	pid = fork();
+ 
+ 	switch (pid) {
+ 	case -1:
+@@ -911,7 +911,7 @@ static int exec_mount(const char *source, const char *target,
+ 		else
+ 			execl(cmd, cmd, source, target, NULL);
+ 
+-		return -1;
++		_exit(127);
+ 
+ 	default:
+ 		close(pfds[1]);
