@@ -1,0 +1,933 @@
+From: homeiot <homeiot@local>
+Subject: [PATCH] wifi: mt76: mt7615: 支持主动热保护、MCU 回包校验、事务冷却恢复与无竞态卸载
+
+按 MT7615 SDK 5.0.4.0、EA7500 N9 固件实测与独立评审结论实现：
+1. mt7615_mcu_parse_response 先校验公共 RXD 长度及各命令载荷长度，对实机已验证恒返 0 的
+   MT7615 THERMAL_PROT(0x23) 与 PM_STATE_CTRL(0x07) 严格解析 8 字节 EventExtCmdResult；
+   （实机 N9 固件 20200814 对 MAC_INIT_CTRL 0x46 停用/重启用返回 0xc0000001，不作 -EIO 拦截）；
+2. 引入独立 thermal_latched 过热互锁、thermal_seq 代次、confirmed/touched 双掩码与 system_wq
+   delayed_work 有界重试：发起恢复前即撤销旧 band_off 位并标 touched，回滚失败交由 worker
+   接管重试，清锁存与唤醒全部已注册 PHY 队列在 thermal_lock 下原子提交，既有唤醒点尊重锁存；
+3. 新增 ext_phy_lock 串行化 ext_phy 注册/移除与 reset_work，拒绝卸载后重新注册并在释放 mphy 前
+   经 dev->mutex 屏障同步 mt7615_start；
+4. 卸载路径在 MCU 退出后清 INITIALIZED 与中断掩码、经 dma_cleanup 停完 NAPI 后再 synchronize_irq
+   并 tasklet_kill，最后排空 reset_work/thermal_work/coredump.work。
+
+diff --git a/mt7615/mt7615.h b/mt7615/mt7615.h
+--- a/mt7615/mt7615.h
++++ b/mt7615/mt7615.h
+@@ -14,6 +14,16 @@
+ #define MT7615_MAX_INTERFACES		16
+ #define MT7615_MAX_WMM_SETS		4
+ #define MT7663_WTBL_SIZE		32
++#define MT7615_THERMAL_HIGH_TEMP_DEF	105
++#define MT7615_THERMAL_LOW_TEMP_DEF	85
++#define MT7615_THERMAL_CRIT_TEMP_DEF	120
++#define MT7615_THERMAL_RECHECK_DEF	10
++#define MT7615_THERMAL_MAX_RETRIES	3
++#define MT7615_THERMAL_HIGH_TEMP_THD	0
++#define MT7615_THERMAL_LOW_TEMP_THD	1
++#define MT7615_THERMAL_REASON_NTX	0
++#define MT7615_THERMAL_REASON_ADM	1
++#define MT7615_THERMAL_REASON_RADIO_OFF	2
+ #define MT7615_WTBL_SIZE		128
+ #define MT7615_WTBL_RESERVED		(mt7615_wtbl_size(dev) - 1)
+ #define MT7615_WTBL_STA			(MT7615_WTBL_RESERVED - \
+@@ -274,6 +284,22 @@
+ 	bool dbdc_support;
+ 
+ 	u8 fw_ver;
++	int irq;
++
++	struct mutex ext_phy_lock;
++	spinlock_t thermal_lock;
++	struct delayed_work thermal_work;
++	u32 thermal_seq;
++	bool thermal_removing;
++	bool thermal_ext_phy_removing;
++	bool thermal_latched;
++	u8 thermal_band_off_mask;
++	u8 thermal_band_touched_mask;
++	u8 thermal_retries;
++	s8 thermal_high_temp;
++	s8 thermal_low_temp;
++	s8 thermal_crit_temp;
++	u8 thermal_state;
+ 
+ 	struct work_struct rate_work;
+ 	struct list_head wrd_head;
+@@ -488,6 +514,7 @@
+ int mt7615_mcu_set_dbdc(struct mt7615_dev *dev);
+ int mt7615_mcu_set_eeprom(struct mt7615_dev *dev);
+ int mt7615_mcu_get_temperature(struct mt7615_dev *dev);
++int mt7615_mcu_set_thermal_protect(struct mt7615_dev *dev);
+ int mt7615_mcu_set_tx_power(struct mt7615_phy *phy);
+ void mt7615_mcu_exit(struct mt7615_dev *dev);
+ void mt7615_mcu_fill_msg(struct mt7615_dev *dev, struct sk_buff *skb,
+diff --git a/mt7615/init.c b/mt7615/init.c
+--- a/mt7615/init.c
++++ b/mt7615/init.c
+@@ -15,39 +15,193 @@
+ #include "mcu.h"
+ #include "eeprom.h"
+ 
+-static ssize_t mt7615_thermal_show_temp(struct device *dev,
++static bool mt7615_thermal_disable_band(struct mt7615_dev *dev, u8 band)
++{
++	struct wiphy *wiphy = mt76_hw(dev)->wiphy;
++	int ret_pm, ret_mac;
++
++	ret_pm = mt7615_mcu_set_pm(dev, band, 1);
++	if (ret_pm)
++		wiphy_err(wiphy, "thermal radio-off band %u set_pm failed: %d\n",
++			  band, ret_pm);
++	ret_mac = mt76_connac_mcu_set_mac_enable(&dev->mt76, band, false, false);
++	if (ret_mac)
++		wiphy_err(wiphy, "thermal radio-off band %u set_mac_enable failed: %d\n",
++			  band, ret_mac);
++
++	return !ret_pm && !ret_mac;
++}
++
++static void mt7615_thermal_work(struct work_struct *work)
++{
++	struct mt7615_dev *dev = container_of(work, struct mt7615_dev,
++					      thermal_work.work);
++	struct mt7615_phy *ext_phy = NULL;
++	bool latched, removing, ext_removing, need_retry;
++	u8 band_off, touched = 0;
++
++	mt7615_mutex_acquire(dev);
++
++	spin_lock_bh(&dev->thermal_lock);
++	latched = dev->thermal_latched;
++	removing = dev->thermal_removing;
++	ext_removing = dev->thermal_ext_phy_removing;
++	band_off = dev->thermal_band_off_mask;
++	spin_unlock_bh(&dev->thermal_lock);
++
++	if (!latched || removing) {
++		mt7615_mutex_release(dev);
++		return;
++	}
++
++	wiphy_err(mt76_hw(dev)->wiphy,
++		  "critical thermal threshold reached, enforcing radio shutdown (band_off=0x%x)\n",
++		  band_off);
++
++	if (!ext_removing)
++		ext_phy = mt7615_ext_phy(dev);
++
++	if (ext_phy && !(band_off & BIT(1))) {
++		touched |= BIT(1);
++		ieee80211_stop_queues(ext_phy->mt76->hw);
++		if (mt7615_thermal_disable_band(dev, 1))
++			band_off |= BIT(1);
++	}
++
++	if (!(band_off & BIT(0))) {
++		touched |= BIT(0);
++		ieee80211_stop_queues(mt76_hw(dev));
++		if (mt7615_thermal_disable_band(dev, 0))
++			band_off |= BIT(0);
++	}
++
++	spin_lock_bh(&dev->thermal_lock);
++	dev->thermal_band_touched_mask |= touched;
++	dev->thermal_band_off_mask |= band_off;
++	need_retry = !(dev->thermal_band_off_mask & BIT(0)) ||
++		     (!dev->thermal_ext_phy_removing && mt7615_ext_phy(dev) &&
++		      !(dev->thermal_band_off_mask & BIT(1)));
++	if (need_retry && dev->thermal_latched && !dev->thermal_removing &&
++	    dev->thermal_retries < MT7615_THERMAL_MAX_RETRIES) {
++		dev->thermal_retries++;
++		mod_delayed_work(system_wq, &dev->thermal_work,
++				 msecs_to_jiffies(500));
++	}
++	spin_unlock_bh(&dev->thermal_lock);
++
++	mt7615_mutex_release(dev);
++}
++
++static ssize_t mt7615_thermal_temp_show(struct device *dev,
+ 					struct device_attribute *attr,
+ 					char *buf)
+ {
+ 	struct mt7615_dev *mdev = dev_get_drvdata(dev);
++	int i = to_sensor_dev_attr(attr)->index;
+ 	int temperature;
+ 
++	switch (i) {
++	case 0:
++		if (!mt7615_wait_for_mcu_init(mdev))
++			return 0;
++
++		mt7615_mutex_acquire(mdev);
++		temperature = mt7615_mcu_get_temperature(mdev);
++		mt7615_mutex_release(mdev);
++
++		if (temperature < 0)
++			return temperature;
++
++		/* display in millidegree celcius */
++		return sprintf(buf, "%u\n", temperature * 1000);
++	case 1:
++		return sprintf(buf, "%d\n", mdev->thermal_high_temp * 1000);
++	case 2:
++		return sprintf(buf, "%d\n", mdev->thermal_low_temp * 1000);
++	case 3:
++		return sprintf(buf, "%d\n", mdev->thermal_crit_temp * 1000);
++	case 4:
++		return sprintf(buf, "%hhu\n", READ_ONCE(mdev->thermal_state));
++	default:
++		return -EINVAL;
++	}
++}
++
++static ssize_t mt7615_thermal_temp_store(struct device *dev,
++					 struct device_attribute *attr,
++					 const char *buf, size_t count)
++{
++	struct mt7615_dev *mdev = dev_get_drvdata(dev);
++	int i = to_sensor_dev_attr(attr)->index;
++	s8 old_high, old_low, old_crit;
++	s8 new_high, new_low, new_crit;
++	long val;
++	int ret;
++
++	ret = kstrtol(buf, 10, &val);
++	if (ret < 0)
++		return ret;
++
++	val = DIV_ROUND_CLOSEST(clamp_val(val, 40 * 1000, 125 * 1000), 1000);
++
+ 	if (!mt7615_wait_for_mcu_init(mdev))
+-		return 0;
++		return -EAGAIN;
+ 
+ 	mt7615_mutex_acquire(mdev);
+-	temperature = mt7615_mcu_get_temperature(mdev);
++	old_high = mdev->thermal_high_temp;
++	old_low = mdev->thermal_low_temp;
++	old_crit = mdev->thermal_crit_temp;
++	new_high = i == 1 ? val : old_high;
++	new_low = i == 2 ? val : old_low;
++	new_crit = i == 3 ? val : old_crit;
++
++	if (new_low >= new_high || new_high >= new_crit) {
++		mt7615_mutex_release(mdev);
++		return -EINVAL;
++	}
++
++	mdev->thermal_high_temp = new_high;
++	mdev->thermal_low_temp = new_low;
++	mdev->thermal_crit_temp = new_crit;
++	ret = mt7615_mcu_set_thermal_protect(mdev);
++	if (ret) {
++		mdev->thermal_high_temp = old_high;
++		mdev->thermal_low_temp = old_low;
++		mdev->thermal_crit_temp = old_crit;
++	}
+ 	mt7615_mutex_release(mdev);
+-
+-	if (temperature < 0)
+-		return temperature;
+-
+-	/* display in millidegree celcius */
+-	return sprintf(buf, "%u\n", temperature * 1000);
+-}
+-
+-static SENSOR_DEVICE_ATTR(temp1_input, 0444, mt7615_thermal_show_temp,
+-			  NULL, 0);
++	if (ret)
++		return ret;
++
++	return count;
++}
++
++static SENSOR_DEVICE_ATTR_RO(temp1_input, mt7615_thermal_temp, 0);
++static SENSOR_DEVICE_ATTR_RW(temp1_max, mt7615_thermal_temp, 1);
++static SENSOR_DEVICE_ATTR_RW(temp1_max_hyst, mt7615_thermal_temp, 2);
++static SENSOR_DEVICE_ATTR_RW(temp1_crit, mt7615_thermal_temp, 3);
++static SENSOR_DEVICE_ATTR_RO(throttle1, mt7615_thermal_temp, 4);
+ 
+ static struct attribute *mt7615_hwmon_attrs[] = {
++	&sensor_dev_attr_temp1_input.dev_attr.attr,
++	&sensor_dev_attr_temp1_max.dev_attr.attr,
++	&sensor_dev_attr_temp1_max_hyst.dev_attr.attr,
++	&sensor_dev_attr_temp1_crit.dev_attr.attr,
++	&sensor_dev_attr_throttle1.dev_attr.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(mt7615_hwmon);
++
++static struct attribute *mt7615_hwmon_ro_attrs[] = {
+ 	&sensor_dev_attr_temp1_input.dev_attr.attr,
+ 	NULL,
+ };
+-ATTRIBUTE_GROUPS(mt7615_hwmon);
++ATTRIBUTE_GROUPS(mt7615_hwmon_ro);
+ 
+ int mt7615_thermal_init(struct mt7615_dev *dev)
+ {
+ 	struct wiphy *wiphy = mt76_hw(dev)->wiphy;
++	const struct attribute_group **groups;
+ 	struct device *hwmon;
+ 	const char *name;
+ 
+@@ -59,8 +213,10 @@
+ 	if (!name)
+ 		return -ENOMEM;
+ 
++	groups = is_mt7615(&dev->mt76) ? mt7615_hwmon_groups :
++					 mt7615_hwmon_ro_groups;
+ 	hwmon = devm_hwmon_device_register_with_groups(&wiphy->dev, name, dev,
+-						       mt7615_hwmon_groups);
++						       groups);
+ 	return PTR_ERR_OR_ZERO(hwmon);
+ }
+ EXPORT_SYMBOL_GPL(mt7615_thermal_init);
+@@ -323,6 +479,13 @@
+ 	mt7615_phy_init(dev);
+ 	mt76_connac_mcu_del_wtbl_all(&dev->mt76);
+ 	mt7615_check_offload_capability(dev);
++	if (is_mt7615(&dev->mt76)) {
++		int ret = mt7615_mcu_set_thermal_protect(dev);
++
++		if (ret)
++			wiphy_warn(mt76_hw(dev)->wiphy,
++				   "failed to configure thermal protection: %d\n", ret);
++	}
+ }
+ EXPORT_SYMBOL_GPL(mt7615_init_work);
+ 
+@@ -531,23 +694,38 @@
+ 
+ int mt7615_register_ext_phy(struct mt7615_dev *dev)
+ {
+-	struct mt7615_phy *phy = mt7615_ext_phy(dev);
++	struct mt7615_phy *phy;
+ 	struct mt76_phy *mphy;
+ 	int i, ret;
+ 
+ 	if (!is_mt7615(&dev->mt76))
+ 		return -EOPNOTSUPP;
+ 
+-	if (test_bit(MT76_STATE_RUNNING, &dev->mphy.state))
+-		return -EINVAL;
+-
+-	if (phy)
+-		return 0;
++	mutex_lock(&dev->ext_phy_lock);
++
++	if (READ_ONCE(dev->thermal_removing)) {
++		ret = -ENODEV;
++		goto out;
++	}
++
++	phy = mt7615_ext_phy(dev);
++	if (test_bit(MT76_STATE_RUNNING, &dev->mphy.state)) {
++		ret = -EINVAL;
++		goto out;
++	}
++
++	if (phy) {
++		ret = 0;
++		goto out;
++	}
+ 
+ 	mt7615_cap_dbdc_enable(dev);
+ 	mphy = mt76_alloc_phy(&dev->mt76, sizeof(*phy), &mt7615_ops, MT_BAND1);
+-	if (!mphy)
+-		return -ENOMEM;
++	if (!mphy) {
++		mt7615_cap_dbdc_disable(dev);
++		ret = -ENOMEM;
++		goto out;
++	}
+ 
+ 	phy = mphy->priv;
+ 	phy->dev = dev;
+@@ -576,8 +754,11 @@
+ 	mphy->macaddr[0] ^= BIT(7);
+ 
+ 	ret = mt76_eeprom_override(mphy);
+-	if (ret)
+-		return ret;
++	if (ret) {
++		mt7615_cap_dbdc_disable(dev);
++		ieee80211_free_hw(mphy->hw);
++		goto out;
++	}
+ 
+ 	/* second phy can only handle 5 GHz */
+ 	mphy->cap.has_5ghz = true;
+@@ -594,24 +775,50 @@
+ 
+ 	ret = mt76_register_phy(mphy, true, mt76_rates,
+ 				ARRAY_SIZE(mt76_rates));
+-	if (ret)
++	if (ret) {
++		mt7615_cap_dbdc_disable(dev);
+ 		ieee80211_free_hw(mphy->hw);
+-
++	}
++
++out:
++	mutex_unlock(&dev->ext_phy_lock);
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(mt7615_register_ext_phy);
+ 
+ void mt7615_unregister_ext_phy(struct mt7615_dev *dev)
+ {
+-	struct mt7615_phy *phy = mt7615_ext_phy(dev);
+-	struct mt76_phy *mphy = dev->mt76.phys[MT_BAND1];
+-
+-	if (!phy)
++	struct mt7615_phy *phy;
++	struct mt76_phy *mphy;
++
++	mutex_lock(&dev->ext_phy_lock);
++
++	phy = mt7615_ext_phy(dev);
++	mphy = dev->mt76.phys[MT_BAND1];
++	if (!phy) {
++		mutex_unlock(&dev->ext_phy_lock);
+ 		return;
++	}
++
++	spin_lock_bh(&dev->thermal_lock);
++	dev->thermal_ext_phy_removing = true;
++	spin_unlock_bh(&dev->thermal_lock);
++	flush_delayed_work(&dev->thermal_work);
+ 
+ 	mt7615_cap_dbdc_disable(dev);
+ 	mt76_unregister_phy(mphy);
++	/* 屏障：待所有持 dev->mutex 读取旧 ext_phy 的调用方（含 mt7615_start）退出后再释放 */
++	mt7615_mutex_acquire(dev);
++	mt7615_mutex_release(dev);
+ 	ieee80211_free_hw(mphy->hw);
++
++	spin_lock_bh(&dev->thermal_lock);
++	dev->thermal_band_off_mask &= ~BIT(1);
++	dev->thermal_band_touched_mask &= ~BIT(1);
++	dev->thermal_ext_phy_removing = false;
++	spin_unlock_bh(&dev->thermal_lock);
++
++	mutex_unlock(&dev->ext_phy_lock);
+ }
+ EXPORT_SYMBOL_GPL(mt7615_unregister_ext_phy);
+ 
+@@ -623,6 +830,22 @@
+ 	dev->phy.mt76 = &dev->mt76.phy;
+ 	dev->mt76.phy.priv = &dev->phy;
+ 	dev->mt76.tx_worker.fn = mt7615_tx_worker;
++	mutex_init(&dev->ext_phy_lock);
++	spin_lock_init(&dev->thermal_lock);
++	INIT_DELAYED_WORK(&dev->thermal_work, mt7615_thermal_work);
++	dev->thermal_seq = 0;
++	dev->thermal_removing = false;
++	dev->thermal_ext_phy_removing = false;
++	dev->thermal_latched = false;
++	dev->thermal_band_off_mask = 0;
++	dev->thermal_band_touched_mask = 0;
++	dev->thermal_retries = 0;
++	if (is_mt7615(&dev->mt76)) {
++		dev->thermal_high_temp = MT7615_THERMAL_HIGH_TEMP_DEF;
++		dev->thermal_low_temp = MT7615_THERMAL_LOW_TEMP_DEF;
++		dev->thermal_crit_temp = MT7615_THERMAL_CRIT_TEMP_DEF;
++	}
++	dev->thermal_state = 0;
+ 
+ 	INIT_DELAYED_WORK(&dev->pm.ps_work, mt7615_pm_power_save_work);
+ 	INIT_WORK(&dev->pm.wake_work, mt7615_pm_wake_work);
+diff --git a/mt7615/mcu.c b/mt7615/mcu.c
+--- a/mt7615/mcu.c
++++ b/mt7615/mcu.c
+@@ -144,6 +144,9 @@
+ 		return -ETIMEDOUT;
+ 	}
+ 
++	if (skb->len < sizeof(*rxd))
++		return -EMSGSIZE;
++
+ 	rxd = (struct mt7615_mcu_rxd *)skb->data;
+ 	if (seq != rxd->seq)
+ 		return -EAGAIN;
+@@ -152,9 +155,40 @@
+ 		skb_pull(skb, sizeof(*rxd) - 4);
+ 		ret = *skb->data;
+ 	} else if (cmd == MCU_EXT_CMD(THERMAL_CTRL)) {
++		if (skb->len < sizeof(*rxd) + sizeof(__le32))
++			return -EMSGSIZE;
+ 		skb_pull(skb, sizeof(*rxd));
+ 		ret = le32_to_cpu(*(__le32 *)skb->data);
++	} else if (is_mt7615(mdev) &&
++		   (cmd == MCU_EXT_CMD(THERMAL_PROT) ||
++		    cmd == MCU_EXT_CMD(PM_STATE_CTRL))) {
++		/* 实机 N9 固件(20200814)验证：0x23 与 0x07 恒返回 status=0，
++		 * 而 0x46(MAC_INIT_CTRL) 在停用/重启用时返回 0xc0000001，不作 -EIO 拦截。 */
++		struct {
++			u8 ext_cid;
++			u8 rsv[3];
++			__le32 status;
++		} __packed *event;
++
++		if (skb->len < sizeof(*rxd) + sizeof(*event))
++			return -EPROTO;
++
++		skb_pull(skb, sizeof(*rxd));
++		event = (void *)skb->data;
++		if (event->ext_cid != FIELD_GET(__MCU_CMD_FIELD_EXT_ID, cmd))
++			return -EPROTO;
++
++		ret = le32_to_cpu(event->status);
++		if (ret) {
++			dev_err(mdev->dev,
++				"MCU ext cmd 0x%02lx rejected: status=0x%08x\n",
++				(unsigned long)FIELD_GET(__MCU_CMD_FIELD_EXT_ID, cmd),
++				(u32)ret);
++			return -EIO;
++		}
+ 	} else if (cmd == MCU_EXT_QUERY(RF_REG_ACCESS)) {
++		if (skb->len < sizeof(*rxd) + 8 + sizeof(__le32))
++			return -EMSGSIZE;
+ 		skb_pull(skb, sizeof(*rxd));
+ 		ret = le32_to_cpu(*(__le32 *)&skb->data[8]);
+ 	} else if (cmd == MCU_UNI_CMD(DEV_INFO_UPDATE) ||
+@@ -165,12 +199,16 @@
+ 		   cmd == MCU_UNI_CMD(SUSPEND)) {
+ 		struct mt76_connac_mcu_uni_event *event;
+ 
++		if (skb->len < sizeof(*rxd) + sizeof(*event))
++			return -EMSGSIZE;
+ 		skb_pull(skb, sizeof(*rxd));
+ 		event = (struct mt76_connac_mcu_uni_event *)skb->data;
+ 		ret = le32_to_cpu(event->status);
+ 	} else if (cmd == MCU_CE_QUERY(REG_READ)) {
+ 		struct mt76_connac_mcu_reg_event *event;
+ 
++		if (skb->len < sizeof(*rxd) + sizeof(*event))
++			return -EMSGSIZE;
+ 		skb_pull(skb, sizeof(*rxd));
+ 		event = (struct mt76_connac_mcu_reg_event *)skb->data;
+ 		ret = (int)le32_to_cpu(event->val);
+@@ -422,6 +460,64 @@
+ }
+ 
+ static void
++mt7615_mcu_rx_thermal_protect(struct mt7615_dev *dev, struct sk_buff *skb)
++{
++	struct {
++		u8 hl_type;
++		s8 temp;
++		u8 reason;
++		u8 rsv;
++	} __packed *event;
++	bool schedule_off = false;
++	u8 prev, next;
++
++	if (!is_mt7615(&dev->mt76) ||
++	    skb->len < sizeof(struct mt7615_mcu_rxd) + sizeof(*event))
++		return;
++
++	event = (void *)(skb->data + sizeof(struct mt7615_mcu_rxd));
++
++	spin_lock_bh(&dev->thermal_lock);
++	if (dev->thermal_removing) {
++		spin_unlock_bh(&dev->thermal_lock);
++		return;
++	}
++
++	prev = dev->thermal_state;
++	next = prev;
++	if (event->hl_type == MT7615_THERMAL_HIGH_TEMP_THD) {
++		if (event->reason == MT7615_THERMAL_REASON_RADIO_OFF) {
++			next = 3;
++			dev->thermal_latched = true;
++			dev->thermal_seq++;
++			dev->thermal_retries = 0;
++			schedule_off = true;
++		} else if (!dev->thermal_latched) {
++			if (event->reason == MT7615_THERMAL_REASON_ADM)
++				next = 2;
++			else
++				next = 1;
++		}
++	} else if (event->hl_type == MT7615_THERMAL_LOW_TEMP_THD) {
++		if (!dev->thermal_latched)
++			next = 0;
++	}
++	dev->thermal_state = next;
++	if (schedule_off)
++		mod_delayed_work(system_wq, &dev->thermal_work, 0);
++	spin_unlock_bh(&dev->thermal_lock);
++
++	if (next != prev || schedule_off)
++		wiphy_warn(mt76_hw(dev)->wiphy,
++			   "thermal protect event: hl=%u temp=%dC reason=%u state=%u\n",
++			   event->hl_type, event->temp, event->reason, next);
++	else
++		wiphy_warn_ratelimited(mt76_hw(dev)->wiphy,
++				       "thermal protect event: hl=%u temp=%dC reason=%u state=%u\n",
++				       event->hl_type, event->temp, event->reason, next);
++}
++
++static void
+ mt7615_mcu_rx_ext_event(struct mt7615_dev *dev, struct sk_buff *skb)
+ {
+ 	struct mt7615_mcu_rxd *rxd = (struct mt7615_mcu_rxd *)skb->data;
+@@ -436,6 +532,9 @@
+ 	case MCU_EXT_EVENT_FW_LOG_2_HOST:
+ 		mt7615_mcu_rx_log_message(dev, skb);
+ 		break;
++	case MCU_EXT_EVENT_THERMAL_PROTECT:
++		mt7615_mcu_rx_thermal_protect(dev, skb);
++		break;
+ 	default:
+ 		break;
+ 	}
+@@ -527,7 +626,7 @@
+ 
+ 	if (event->is_absent)
+ 		ieee80211_stop_queues(mphy->hw);
+-	else
++	else if (!READ_ONCE(dev->thermal_latched))
+ 		ieee80211_wake_queues(mphy->hw);
+ }
+ 
+@@ -2175,6 +2274,33 @@
+ 				 &req, sizeof(req), true);
+ }
+ 
++int mt7615_mcu_set_thermal_protect(struct mt7615_dev *dev)
++{
++	struct {
++		u8 high_en;
++		s8 high_temp;
++		u8 low_en;
++		s8 low_temp;
++		__le32 recheck_timer;
++		u8 rf_off_en;
++		s8 rf_off_temp;
++		u8 type;
++		u8 rsv[5];
++	} __packed req = {
++		.high_en = 1,
++		.high_temp = dev->thermal_high_temp,
++		.low_en = 1,
++		.low_temp = dev->thermal_low_temp,
++		.recheck_timer = cpu_to_le32(MT7615_THERMAL_RECHECK_DEF),
++		.rf_off_en = 1,
++		.rf_off_temp = dev->thermal_crit_temp,
++		.type = 0,
++	};
++
++	return mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(THERMAL_PROT),
++				 &req, sizeof(req), true);
++}
++
+ int mt7615_mcu_set_test_param(struct mt7615_dev *dev, u8 param, bool test_mode,
+ 			      u32 val)
+ {
+diff --git a/mt7615/main.c b/mt7615/main.c
+--- a/mt7615/main.c
++++ b/mt7615/main.c
+@@ -28,8 +28,12 @@
+ {
+ 	struct mt7615_dev *dev = mt7615_hw_dev(hw);
+ 	struct mt7615_phy *phy = mt7615_hw_phy(hw);
++	struct mt7615_phy *ext_phy;
+ 	unsigned long timeout;
+-	bool running;
++	bool running, latched, need_b0, need_b1;
++	bool tried_b0 = false, tried_b1 = false;
++	u8 band_dirty;
++	u32 seq;
+ 	int ret;
+ 
+ 	if (!mt7615_wait_for_mcu_init(dev))
+@@ -37,28 +41,68 @@
+ 
+ 	mt7615_mutex_acquire(dev);
+ 
++	spin_lock_bh(&dev->thermal_lock);
++	latched = dev->thermal_latched;
++	seq = dev->thermal_seq;
++	band_dirty = dev->thermal_band_off_mask | dev->thermal_band_touched_mask;
++	spin_unlock_bh(&dev->thermal_lock);
++
++	if (latched) {
++		int temp = mt7615_mcu_get_temperature(dev);
++
++		if (temp < 0 || temp >= dev->thermal_low_temp) {
++			wiphy_warn(hw->wiphy,
++				   "refusing radio start under thermal latch (temp=%dC, low=%dC)\n",
++				   temp, dev->thermal_low_temp);
++			ret = -EBUSY;
++			goto out;
++		}
++	}
++
+ 	running = mt7615_dev_running(dev);
+-
+-	if (!running) {
++	ext_phy = mt7615_ext_phy(dev);
++	need_b0 = !running || (latched && (band_dirty & BIT(0)));
++	need_b1 = (phy != &dev->phy) ||
++		  (latched && ext_phy &&
++		   test_bit(MT76_STATE_RUNNING, &ext_phy->mt76->state) &&
++		   (band_dirty & BIT(1)));
++
++	if (need_b0) {
++		if (latched) {
++			spin_lock_bh(&dev->thermal_lock);
++			dev->thermal_band_off_mask &= ~BIT(0);
++			dev->thermal_band_touched_mask |= BIT(0);
++			spin_unlock_bh(&dev->thermal_lock);
++			tried_b0 = true;
++		}
++
+ 		ret = mt7615_mcu_set_pm(dev, 0, 0);
+ 		if (ret)
+-			goto out;
++			goto rollback;
+ 
+ 		ret = mt76_connac_mcu_set_mac_enable(&dev->mt76, 0, true, false);
+ 		if (ret)
+-			goto out;
++			goto rollback;
+ 
+ 		mt7615_mac_enable_nf(dev, 0);
+ 	}
+ 
+-	if (phy != &dev->phy) {
++	if (need_b1) {
++		if (latched) {
++			spin_lock_bh(&dev->thermal_lock);
++			dev->thermal_band_off_mask &= ~BIT(1);
++			dev->thermal_band_touched_mask |= BIT(1);
++			spin_unlock_bh(&dev->thermal_lock);
++			tried_b1 = true;
++		}
++
+ 		ret = mt7615_mcu_set_pm(dev, 1, 0);
+ 		if (ret)
+-			goto out;
++			goto rollback;
+ 
+ 		ret = mt76_connac_mcu_set_mac_enable(&dev->mt76, 1, true, false);
+ 		if (ret)
+-			goto out;
++			goto rollback;
+ 
+ 		mt7615_mac_enable_nf(dev, 1);
+ 	}
+@@ -66,18 +110,41 @@
+ 	if (mt7615_firmware_offload(dev)) {
+ 		ret = mt76_connac_mcu_set_channel_domain(phy->mt76);
+ 		if (ret)
+-			goto out;
++			goto rollback;
+ 
+ 		ret = mt76_connac_mcu_set_rate_txpower(phy->mt76);
+ 		if (ret)
+-			goto out;
++			goto rollback;
+ 	}
+ 
+ 	ret = mt7615_mcu_set_chan_info(phy, MCU_EXT_CMD(SET_RX_PATH));
+ 	if (ret)
+-		goto out;
+-
+-	set_bit(MT76_STATE_RUNNING, &phy->mt76->state);
++		goto rollback;
++
++	if (latched) {
++		ret = mt7615_mcu_set_thermal_protect(dev);
++		if (ret)
++			goto rollback;
++
++		spin_lock_bh(&dev->thermal_lock);
++		if (dev->thermal_removing || dev->thermal_seq != seq) {
++			spin_unlock_bh(&dev->thermal_lock);
++			ret = -EBUSY;
++			goto rollback;
++		}
++		dev->thermal_latched = false;
++		dev->thermal_band_off_mask = 0;
++		dev->thermal_band_touched_mask = 0;
++		dev->thermal_retries = 0;
++		dev->thermal_state = 0;
++		set_bit(MT76_STATE_RUNNING, &phy->mt76->state);
++		ieee80211_wake_queues(mt76_hw(dev));
++		if (ext_phy)
++			ieee80211_wake_queues(ext_phy->mt76->hw);
++		spin_unlock_bh(&dev->thermal_lock);
++	} else {
++		set_bit(MT76_STATE_RUNNING, &phy->mt76->state);
++	}
+ 
+ 	timeout = mt7615_get_macwork_timeout(dev);
+ 	ieee80211_queue_delayed_work(hw, &phy->mt76->mac_work, timeout);
+@@ -85,6 +152,42 @@
+ 	if (!running)
+ 		mt7615_mac_reset_counters(phy);
+ 
++	goto out;
++
++rollback:
++	if (latched) {
++		u8 rb_ok_mask = 0, rb_fail_mask = 0;
++
++		if (tried_b1) {
++			int r1 = mt7615_mcu_set_pm(dev, 1, 1);
++			int r2 = mt76_connac_mcu_set_mac_enable(&dev->mt76, 1, false, false);
++
++			if (!r1 && !r2)
++				rb_ok_mask |= BIT(1);
++			else
++				rb_fail_mask |= BIT(1);
++		}
++		if (tried_b0) {
++			int r1 = mt7615_mcu_set_pm(dev, 0, 1);
++			int r2 = mt76_connac_mcu_set_mac_enable(&dev->mt76, 0, false, false);
++
++			if (!r1 && !r2)
++				rb_ok_mask |= BIT(0);
++			else
++				rb_fail_mask |= BIT(0);
++		}
++		spin_lock_bh(&dev->thermal_lock);
++		dev->thermal_band_off_mask |= rb_ok_mask;
++		dev->thermal_band_off_mask &= ~rb_fail_mask;
++		if (rb_fail_mask) {
++			dev->thermal_band_touched_mask |= rb_fail_mask;
++			dev->thermal_retries = 0;
++			if (!dev->thermal_removing)
++				mod_delayed_work(system_wq, &dev->thermal_work,
++						 msecs_to_jiffies(500));
++		}
++		spin_unlock_bh(&dev->thermal_lock);
++	}
+ out:
+ 	mt7615_mutex_release(dev);
+ 
+diff --git a/mt7615/mac.c b/mt7615/mac.c
+--- a/mt7615/mac.c
++++ b/mt7615/mac.c
+@@ -2034,7 +2034,8 @@
+ 		}
+ 	}
+ 
+-	ieee80211_wake_queues(mphy->hw);
++	if (!READ_ONCE(dev->thermal_latched))
++		ieee80211_wake_queues(mphy->hw);
+ 	wake_up(&dev->pm.wait);
+ }
+ 
+diff --git a/mt7615/mmio.c b/mt7615/mmio.c
+--- a/mt7615/mmio.c
++++ b/mt7615/mmio.c
+@@ -127,7 +127,8 @@
+ 		return;
+ 
+ 	dev->reset_state = mcu_int;
+-	queue_work(dev->mt76.wq, &dev->reset_work);
++	if (!READ_ONCE(dev->thermal_removing))
++		queue_work(dev->mt76.wq, &dev->reset_work);
+ 	wake_up(&dev->reset_wait);
+ }
+ 
+@@ -204,6 +205,7 @@
+ 
+ 	dev->reg_map = map;
+ 	dev->ops = ops;
++	dev->irq = irq;
+ 	mdev->rev = (mt76_rr(dev, MT_HW_CHIPID) << 16) |
+ 		    (mt76_rr(dev, MT_HW_REV) & 0xff);
+ 	dev_dbg(mdev->dev, "ASIC revision: %04x\n", mdev->rev);
+diff --git a/mt7615/pci_mac.c b/mt7615/pci_mac.c
+--- a/mt7615/pci_mac.c
++++ b/mt7615/pci_mac.c
+@@ -206,11 +206,16 @@
+ 	int i;
+ 
+ 	dev = container_of(work, struct mt7615_dev, reset_work);
++
++	mutex_lock(&dev->ext_phy_lock);
++	if (READ_ONCE(dev->thermal_removing) ||
++	    !(READ_ONCE(dev->reset_state) & MT_MCU_CMD_STOP_PDMA)) {
++		mutex_unlock(&dev->ext_phy_lock);
++		return;
++	}
++
+ 	ext_phy = dev->mt76.phys[MT_BAND1];
+ 	phy2 = ext_phy ? ext_phy->priv : NULL;
+-
+-	if (!(READ_ONCE(dev->reset_state) & MT_MCU_CMD_STOP_PDMA))
+-		return;
+ 
+ 	ieee80211_stop_queues(mt76_hw(dev));
+ 	if (ext_phy)
+@@ -274,9 +279,11 @@
+ 	}
+ 	local_bh_enable();
+ 
+-	ieee80211_wake_queues(mt76_hw(dev));
+-	if (ext_phy)
+-		ieee80211_wake_queues(ext_phy->hw);
++	if (!READ_ONCE(dev->thermal_latched)) {
++		ieee80211_wake_queues(mt76_hw(dev));
++		if (ext_phy)
++			ieee80211_wake_queues(ext_phy->hw);
++	}
+ 
+ 	mt7615_hif_int_event_trigger(dev, MT_MCU_INT_EVENT_RESET_DONE);
+ 	mt7615_wait_reset_state(dev, MT_MCU_CMD_NORMAL_STATE);
+@@ -292,4 +299,5 @@
+ 		ieee80211_queue_delayed_work(ext_phy->hw,
+ 					     &phy2->mt76->mac_work, timeout);
+ 
+-}
++	mutex_unlock(&dev->ext_phy_lock);
++}
+diff --git a/mt7615/pci_init.c b/mt7615/pci_init.c
+--- a/mt7615/pci_init.c
++++ b/mt7615/pci_init.c
+@@ -115,14 +115,33 @@
+ 
+ 	mcu_running = mt7615_wait_for_mcu_init(dev);
+ 
++	spin_lock_bh(&dev->thermal_lock);
++	dev->thermal_removing = true;
++	spin_unlock_bh(&dev->thermal_lock);
++	cancel_delayed_work_sync(&dev->thermal_work);
++	cancel_work_sync(&dev->reset_work);
++
+ 	mt7615_unregister_ext_phy(dev);
+ 	mt76_unregister_device(&dev->mt76);
+ 	if (mcu_running)
+ 		mt7615_mcu_exit(dev);
+ 
++	clear_bit(MT76_STATE_INITIALIZED, &dev->mphy.state);
++	mt76_set_irq_mask(&dev->mt76, MT_INT_MASK_CSR, ~0U, 0);
++	mt76_wr(dev, MT_INT_MASK_CSR, 0);
++
+ 	mt7615_tx_token_put(dev);
+ 	mt7615_dma_cleanup(dev);
+-	tasklet_disable(&dev->mt76.irq_tasklet);
++
++	mt76_wr(dev, MT_INT_MASK_CSR, 0);
++	if (dev->irq > 0)
++		synchronize_irq(dev->irq);
++	tasklet_kill(&dev->mt76.irq_tasklet);
++
++	cancel_work_sync(&dev->reset_work);
++	cancel_delayed_work_sync(&dev->thermal_work);
++	cancel_delayed_work_sync(&dev->coredump.work);
++	skb_queue_purge(&dev->coredump.msg_list);
+ 
+ 	mt76_free_device(&dev->mt76);
+ }
