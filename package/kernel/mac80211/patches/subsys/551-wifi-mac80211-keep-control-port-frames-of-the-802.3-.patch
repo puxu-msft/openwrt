@@ -1,0 +1,94 @@
+From: Felix Fietkau <nbd@nbd.name>
+Date: Sat, 21 Nov 2026 22:13:36 +0100
+Subject: [PATCH] wifi: mac80211: keep control port frames of the 802.3 path local
+
+Backport of openwrt/openwrt 5b1bb7894d52 adapted to backports-6.18.67:
+accept control port frames on the 802.3 RX path only to own/PAE group
+address and never forward them within the BSS.
+
+Fixes: 80a915ec4427 ("mac80211: add rx decapsulation offload support")
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+--- a/net/mac80211/rx.c
++++ b/net/mac80211/rx.c
+@@ -2610,13 +2610,21 @@
+ 	return false;
+ }
+ 
++static bool ieee80211_is_control_port_dest(struct ieee80211_sub_if_data *sdata,
++					   const u8 *da)
++{
++	static const u8 pae_group_addr[ETH_ALEN] __aligned(2)
++		= { 0x01, 0x80, 0xC2, 0x00, 0x00, 0x03 };
++
++	return ieee80211_is_our_addr(sdata, da, NULL) ||
++	       ether_addr_equal(da, pae_group_addr);
++}
++
+ /*
+  * requires that rx->skb is a frame with ethernet header
+  */
+ static bool ieee80211_frame_allowed(struct ieee80211_rx_data *rx, __le16 fc)
+ {
+-	static const u8 pae_group_addr[ETH_ALEN] __aligned(2)
+-		= { 0x01, 0x80, 0xC2, 0x00, 0x00, 0x03 };
+ 	struct ethhdr *ehdr = (struct ethhdr *) rx->skb->data;
+ 
+ 	/*
+@@ -2625,8 +2633,7 @@
+ 	 * all other destination addresses for them.
+ 	 */
+ 	if (unlikely(ehdr->h_proto == rx->sdata->control_port_protocol))
+-		return ieee80211_is_our_addr(rx->sdata, ehdr->h_dest, NULL) ||
+-		       ether_addr_equal(ehdr->h_dest, pae_group_addr);
++		return ieee80211_is_control_port_dest(rx->sdata, ehdr->h_dest);
+ 
+ 	if (ieee80211_802_1x_port_control(rx) ||
+ 	    ieee80211_drop_unencrypted(rx, fc))
+@@ -4757,6 +4764,7 @@
+ 	struct sta_info *sta = rx->sta;
+ 	struct link_sta_info *link_sta;
+ 	struct sk_buff *skb = rx->skb;
++	struct ethhdr *ehdr = (struct ethhdr *)skb->data;
+ 	void *sa = skb->data + ETH_ALEN;
+ 	void *da = skb->data;
+ 
+@@ -4820,7 +4828,8 @@
+ 	stats->bytes += orig_len;
+ 	u64_stats_update_end(&stats->syncp);
+ 
+-	if (fast_rx->internal_forward) {
++	if (fast_rx->internal_forward &&
++	    ehdr->h_proto != fast_rx->control_port_protocol) {
+ 		struct sk_buff *xmit_skb = NULL;
+ 		if (is_multicast_ether_addr(da)) {
+ 			xmit_skb = skb_copy(skb, GFP_ATOMIC);
+@@ -5100,6 +5109,7 @@
+ 	struct ieee80211_fast_rx *fast_rx;
+ 	struct ieee80211_rx_data rx;
+ 	struct sta_info *sta;
++	struct ethhdr *ehdr;
+ 	int link_id = -1;
+ 
+ 	memset(&rx, 0, sizeof(rx));
+@@ -5111,7 +5121,7 @@
+ 	I802_DEBUG_INC(local->dot11ReceivedFragmentCount);
+ 
+ 	/* drop frame if too short for header */
+-	if (skb->len < sizeof(struct ethhdr))
++	if (!pskb_may_pull(skb, sizeof(struct ethhdr)))
+ 		goto drop;
+ 
+ 	if (!pubsta)
+@@ -5133,6 +5143,11 @@
+ 
+ 	fast_rx = rcu_dereference(rx.sta->fast_rx);
+ 	if (!fast_rx)
++		goto drop;
++
++	ehdr = (struct ethhdr *)skb->data;
++	if (ehdr->h_proto == fast_rx->control_port_protocol &&
++	    !ieee80211_is_control_port_dest(rx.sdata, ehdr->h_dest))
+ 		goto drop;
+ 
+ 	ieee80211_rx_8023(&rx, fast_rx, skb->len);
