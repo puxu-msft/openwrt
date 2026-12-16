@@ -1,0 +1,301 @@
+From: homeiot <homeiot@local>
+Subject: [PATCH] net: ethernet: mtk_eth_soc: 支持 NETSYS v1 非 DSA 根口 QDMA TBF 硬件限速卸载
+
+为 MT7621 (NETSYS v1) QDMA 非 DSA 独立网口（如 EA7500 v2 的 wan / GMAC2，固定映射 QDMA queue 1，
+同时覆盖 CPU 发送与 PPE 硬件转发流量）接入 TC_SETUP_QDISC_TBF / TC_SETUP_ROOT_QDISC 硬件限速卸载：
+1. 按原厂速率公式 rate_kbps = mantissa * 10^exponent（mantissa ∈ [1,127], exp ∈ [0,15]）
+   选择不超过请求值的最大可表示档位（man >= 130 才升指数，保证单调且不超限）；按原始字节率
+   >= 1250000 B/s（精确 10 Mbps）决定是否保留默认 MIN_RATE_EN，避免 min > max；
+2. 不改动 mtk_tx_alloc 原循环行（与 mediatek 目标 750 补丁零冲突），仅在循环后重应用活跃 TBF；
+3. 在 mtk_fix_features 中当活跃 TBF 存在时保持 NETIF_F_HW_TC 开启（同 LRO 既有做法），消除
+   hw-tc-offload 开关与硬件限速失步；mtk_hw_deinit 在 page_lock 下清 MTK_HW_INIT 阻止关钟写 MMIO；
+4. 新 handle 在 TC_TBF_REPLACE 仅暂存、在 TC_ROOT_GRAFT 原子提交（原地 change 经 dev->qdisc 判定直写），
+   换 qdisc 失败或旧 qdisc 延迟销毁均不污染硬件状态。
+
+diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.h b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -1413,6 +1413,12 @@
+ 	int				hwlro_ip_cnt;
+ 	unsigned int			syscfg0;
+ 	struct notifier_block		device_notifier;
++	bool				tbf_enabled;
++	u32				tbf_handle;
++	u64				tbf_rate_bytes_ps;
++	bool				tbf_pending_valid;
++	u32				tbf_pending_handle;
++	u64				tbf_pending_rate_bytes_ps;
+ };
+ 
+ /* the struct describing the SoC. these are declared in the soc_xyz.c files */
+@@ -1559,6 +1565,8 @@
+ int mtk_eth_offload_init(struct mtk_eth *eth, u8 id);
+ int mtk_eth_setup_tc(struct net_device *dev, enum tc_setup_type type,
+ 		     void *type_data);
++int mtk_qdma_setup_root(struct net_device *dev, void *type_data);
++int mtk_qdma_setup_tbf(struct net_device *dev, void *type_data);
+ int mtk_flow_offload_cmd(struct mtk_eth *eth, struct flow_cls_offload *cls,
+ 			 int ppe_index);
+ void mtk_flow_offload_cleanup(struct mtk_eth *eth, struct list_head *list);
+diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -29,6 +29,7 @@
+ #include <linux/jhash.h>
+ #include <linux/bitfield.h>
+ #include <net/dsa.h>
++#include <net/pkt_cls.h>
+ #include <net/dst_metadata.h>
+ #include <net/gso.h>
+ #include <net/checksum.h>
+@@ -876,6 +877,177 @@
+ 	mtk_w32(eth, val, soc->reg_map->qdma.qtx_sch + ofs);
+ }
+ 
++static u32 mtk_qdma_default_qtx_sch(struct mtk_eth *eth)
++{
++	u32 val = MTK_QTX_SCH_MIN_RATE_EN |
++		  /* minimum: 10 Mbps */
++		  FIELD_PREP(MTK_QTX_SCH_MIN_RATE_MAN, 1) |
++		  FIELD_PREP(MTK_QTX_SCH_MIN_RATE_EXP, 4) |
++		  MTK_QTX_SCH_LEAKY_BUCKET_SIZE;
++
++	if (mtk_is_netsys_v1(eth))
++		val |= MTK_QTX_SCH_LEAKY_BUCKET_EN;
++
++	return val;
++}
++
++static void mtk_qdma_apply_tbf_locked(struct mtk_eth *eth, struct mtk_mac *mac)
++{
++	const struct mtk_soc_data *soc = eth->soc;
++	u32 ofs = MTK_QTX_OFFSET * mac->id;
++	u64 man;
++	u32 exp = 0, val;
++
++	if (!test_bit(MTK_HW_INIT, &eth->state))
++		return;
++
++	if (!mac->tbf_enabled) {
++		mtk_w32(eth, mtk_qdma_default_qtx_sch(eth),
++			soc->reg_map->qdma.qtx_sch + ofs);
++		return;
++	}
++
++	/* NETSYS v1 QTX_SCH 速率公式：rate_kbps = mantissa * 10^exponent，
++	 * mantissa ∈ [1,127]；仅在 man >= 130 时升指数，避免 128..129 跌落至 120，
++	 * 严格选取不超过请求上限的最大可表示值。
++	 */
++	man = div_u64(mac->tbf_rate_bytes_ps, 125ULL);
++	while (man >= 130 && exp < 15) {
++		man = div_u64(man, 10);
++		exp++;
++	}
++	man = clamp_t(u64, man, 1, 127);
++
++	val = MTK_QTX_SCH_LEAKY_BUCKET_EN |
++	      MTK_QTX_SCH_LEAKY_BUCKET_SIZE |
++	      MTK_QTX_SCH_MAX_RATE_EN |
++	      FIELD_PREP(MTK_QTX_SCH_MAX_RATE_MAN, man) |
++	      FIELD_PREP(MTK_QTX_SCH_MAX_RATE_EXP, exp) |
++	      FIELD_PREP(MTK_QTX_SCH_MAX_RATE_WEIGHT,
++			 mac->tbf_rate_bytes_ps >= 12500000ULL ? 10 : 1);
++	if (mac->tbf_rate_bytes_ps >= 1250000ULL)
++		val |= MTK_QTX_SCH_MIN_RATE_EN |
++		       FIELD_PREP(MTK_QTX_SCH_MIN_RATE_MAN, 1) |
++		       FIELD_PREP(MTK_QTX_SCH_MIN_RATE_EXP, 4);
++	mtk_w32(eth, val, soc->reg_map->qdma.qtx_sch + ofs);
++}
++
++int mtk_qdma_setup_root(struct net_device *dev, void *type_data)
++{
++	struct tc_root_qopt_offload *qopt = type_data;
++	struct mtk_mac *mac = netdev_priv(dev);
++	struct mtk_eth *eth = mac->hw;
++
++	if (!mtk_is_netsys_v1(eth) || !MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA) ||
++	    netdev_uses_dsa(dev) || mac->id >= MTK_QDMA_NUM_QUEUES)
++		return -EOPNOTSUPP;
++
++	if (qopt->command != TC_ROOT_GRAFT || qopt->ingress)
++		return 0;
++
++	spin_lock_bh(&eth->page_lock);
++	if (mac->tbf_pending_valid && mac->tbf_pending_handle == qopt->handle) {
++		mac->tbf_enabled = true;
++		mac->tbf_handle = mac->tbf_pending_handle;
++		mac->tbf_rate_bytes_ps = mac->tbf_pending_rate_bytes_ps;
++		mac->tbf_pending_valid = false;
++		mac->tbf_pending_handle = 0;
++		mac->tbf_pending_rate_bytes_ps = 0;
++		mtk_qdma_apply_tbf_locked(eth, mac);
++	} else if (mac->tbf_enabled && mac->tbf_handle != qopt->handle) {
++		mac->tbf_enabled = false;
++		mac->tbf_handle = 0;
++		mac->tbf_rate_bytes_ps = 0;
++		mtk_qdma_apply_tbf_locked(eth, mac);
++	}
++	spin_unlock_bh(&eth->page_lock);
++	return 0;
++}
++
++int mtk_qdma_setup_tbf(struct net_device *dev, void *type_data)
++{
++	struct tc_tbf_qopt_offload *qopt = type_data;
++	struct mtk_mac *mac = netdev_priv(dev);
++	struct mtk_eth *eth = mac->hw;
++	struct Qdisc *root_q;
++	u64 rate_bytes_ps, rate_kbps;
++
++	if (!mtk_is_netsys_v1(eth) || !MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA) ||
++	    netdev_uses_dsa(dev) || mac->id >= MTK_QDMA_NUM_QUEUES ||
++	    qopt->parent != TC_H_ROOT)
++		return -EOPNOTSUPP;
++
++	switch (qopt->command) {
++	case TC_TBF_REPLACE:
++		if (!qopt->handle)
++			return -EINVAL;
++		rate_bytes_ps = qopt->replace_params.rate.rate_bytes_ps;
++		rate_kbps = div_u64(rate_bytes_ps, 125ULL);
++		if (!rate_kbps || rate_kbps > U32_MAX) {
++			spin_lock_bh(&eth->page_lock);
++			if (mac->tbf_pending_valid &&
++			    mac->tbf_pending_handle == qopt->handle) {
++				mac->tbf_pending_valid = false;
++				mac->tbf_pending_handle = 0;
++				mac->tbf_pending_rate_bytes_ps = 0;
++			}
++			if (mac->tbf_enabled && mac->tbf_handle == qopt->handle) {
++				mac->tbf_enabled = false;
++				mac->tbf_handle = 0;
++				mac->tbf_rate_bytes_ps = 0;
++				mtk_qdma_apply_tbf_locked(eth, mac);
++			}
++			spin_unlock_bh(&eth->page_lock);
++			return -EINVAL;
++		}
++
++		root_q = rtnl_dereference(dev->qdisc);
++		spin_lock_bh(&eth->page_lock);
++		if (root_q && root_q->handle == qopt->handle) {
++			mac->tbf_enabled = true;
++			mac->tbf_handle = qopt->handle;
++			mac->tbf_rate_bytes_ps = rate_bytes_ps;
++			mtk_qdma_apply_tbf_locked(eth, mac);
++		} else {
++			mac->tbf_pending_valid = true;
++			mac->tbf_pending_handle = qopt->handle;
++			mac->tbf_pending_rate_bytes_ps = rate_bytes_ps;
++		}
++		spin_unlock_bh(&eth->page_lock);
++		return 0;
++
++	case TC_TBF_DESTROY:
++		spin_lock_bh(&eth->page_lock);
++		if (mac->tbf_pending_valid &&
++		    mac->tbf_pending_handle == qopt->handle) {
++			mac->tbf_pending_valid = false;
++			mac->tbf_pending_handle = 0;
++			mac->tbf_pending_rate_bytes_ps = 0;
++		}
++		if (READ_ONCE(dev->reg_state) >= NETREG_UNREGISTERING &&
++		    mac->tbf_enabled && mac->tbf_handle == qopt->handle) {
++			mac->tbf_enabled = false;
++			mac->tbf_handle = 0;
++			mac->tbf_rate_bytes_ps = 0;
++			mtk_qdma_apply_tbf_locked(eth, mac);
++		}
++		spin_unlock_bh(&eth->page_lock);
++		return 0;
++
++	case TC_TBF_STATS: {
++		bool active;
++
++		spin_lock_bh(&eth->page_lock);
++		active = mac->tbf_enabled && mac->tbf_handle == qopt->handle;
++		spin_unlock_bh(&eth->page_lock);
++		return active ? 0 : -EOPNOTSUPP;
++	}
++
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
+ static void mtk_gdm_mac_link_up(struct mtk_mac *mac,
+ 				struct phy_device *phy,
+ 				unsigned int mode, phy_interface_t interface,
+@@ -2961,6 +3128,12 @@
+ 			mtk_w32(eth, val, soc->reg_map->qdma.qtx_sch + ofs);
+ 			ofs += MTK_QTX_OFFSET;
+ 		}
++		spin_lock_bh(&eth->page_lock);
++		for (i = 0; i < MTK_MAX_DEVS; i++) {
++			if (eth->mac[i] && eth->mac[i]->tbf_enabled)
++				mtk_qdma_apply_tbf_locked(eth, eth->mac[i]);
++		}
++		spin_unlock_bh(&eth->page_lock);
+ 		val = MTK_QDMA_TX_SCH_MAX_WFQ | (MTK_QDMA_TX_SCH_MAX_WFQ << 16);
+ 		mtk_w32(eth, val, soc->reg_map->qdma.tx_sch_rate);
+ 		if (mtk_is_netsys_v2_or_greater(eth))
+@@ -3434,16 +3607,30 @@
+ static netdev_features_t mtk_fix_features(struct net_device *dev,
+ 					  netdev_features_t features)
+ {
++	struct mtk_mac *mac = netdev_priv(dev);
++
+ 	if (!(features & NETIF_F_LRO)) {
+-		struct mtk_mac *mac = netdev_priv(dev);
+ 		int ip_cnt = mtk_hwlro_get_ip_cnt(mac);
+ 
+ 		if (ip_cnt) {
+ 			netdev_info(dev, "RX flow is programmed, LRO should keep on\n");
+ 
+ 			features |= NETIF_F_LRO;
+ 		}
+ 	}
++
++	if (!(features & NETIF_F_HW_TC)) {
++		struct mtk_eth *eth = mac->hw;
++		bool tbf_active;
++
++		spin_lock_bh(&eth->page_lock);
++		tbf_active = mac->tbf_enabled;
++		spin_unlock_bh(&eth->page_lock);
++		if (tbf_active) {
++			netdev_info(dev, "QDMA TBF is offloaded, hw-tc-offload should keep on\n");
++			features |= NETIF_F_HW_TC;
++		}
++	}
+ 
+ 	return features;
+ }
+@@ -4607,8 +4793,12 @@
+ 
+ static int mtk_hw_deinit(struct mtk_eth *eth)
+ {
+-	if (!test_and_clear_bit(MTK_HW_INIT, &eth->state))
++	spin_lock_bh(&eth->page_lock);
++	if (!test_and_clear_bit(MTK_HW_INIT, &eth->state)) {
++		spin_unlock_bh(&eth->page_lock);
+ 		return 0;
++	}
++	spin_unlock_bh(&eth->page_lock);
+ 
+ 	mtk_clk_disable(eth);
+ 
+diff --git a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+@@ -661,6 +661,10 @@
+ 	case TC_SETUP_BLOCK:
+ 	case TC_SETUP_FT:
+ 		return mtk_eth_setup_tc_block(dev, type_data);
++	case TC_SETUP_ROOT_QDISC:
++		return mtk_qdma_setup_root(dev, type_data);
++	case TC_SETUP_QDISC_TBF:
++		return mtk_qdma_setup_tbf(dev, type_data);
+ 	default:
+ 		return -EOPNOTSUPP;
+ 	}
