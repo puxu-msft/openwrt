@@ -608,6 +608,10 @@ export function generate(interface, data, config, vlans, stas, phy_features) {
 		append_vars(config, ['rsn_override_omit_rsnxe']);
 	}
 
+	if (data.config._vendor_vht_ready &&
+	    (config.vendor_vht || (data.config.vendor_vht && config.vendor_vht !== false)))
+		append('vendor_vht', 1);
+
 	/* raw options */
 	for (let raw in config.hostapd_bss_options)
 		append_raw(raw);

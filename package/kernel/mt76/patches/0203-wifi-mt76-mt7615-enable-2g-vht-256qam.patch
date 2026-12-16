@@ -1,0 +1,121 @@
+From: homeiot <homeiot@local>
+Subject: [PATCH] wifi: mt76: mt7615: 为 MT7615 启用 2.4GHz VHT (256-QAM) 能力与 MCU PHY 模式
+
+MT7615 硬件及 N9 固件原生支持 2.4GHz 256-QAM（Vendor VHT / TurboQAM），但
+mt76 主线对 sband_2g 硬编码关闭 VHT 且 connac MCU 的 2.4GHz PHY 模式未置
+VHT 位。本补丁在 mt76_phy_cap 增加 has_vht_2g 开关（仅由 MT7615 置位），
+为 2.4GHz 初始化不含 80MHz SGI 的 VHT 能力并在 connac v1/v2 PHY 模式中
+同步置位。
+
+diff --git a/mac80211.c b/mac80211.c
+index 1ca57ac..0e093f9 100644
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -293,7 +293,8 @@ static void mt76_init_stream_cap(struct mt76_phy *phy,
+ void mt76_set_stream_caps(struct mt76_phy *phy, bool vht)
+ {
+ 	if (phy->cap.has_2ghz)
+-		mt76_init_stream_cap(phy, &phy->sband_2g.sband, false);
++		mt76_init_stream_cap(phy, &phy->sband_2g.sband,
++				     vht && phy->cap.has_vht_2g);
+ 	if (phy->cap.has_5ghz)
+ 		mt76_init_stream_cap(phy, &phy->sband_5g.sband, vht);
+ 	if (phy->cap.has_6ghz)
+@@ -352,21 +353,22 @@ mt76_init_sband(struct mt76_phy *phy, struct mt76_sband *msband,
+ 	vht_cap->vht_supported = true;
+ 	vht_cap->cap |= IEEE80211_VHT_CAP_RXLDPC |
+ 			IEEE80211_VHT_CAP_RXSTBC_1 |
+-			IEEE80211_VHT_CAP_SHORT_GI_80 |
+ 			(3 << IEEE80211_VHT_CAP_MAX_A_MPDU_LENGTH_EXPONENT_SHIFT);
++	if (chan != mt76_channels_2ghz)
++		vht_cap->cap |= IEEE80211_VHT_CAP_SHORT_GI_80;
+ 
+ 	return 0;
+ }
+ 
+ static int
+ mt76_init_sband_2g(struct mt76_phy *phy, struct ieee80211_rate *rates,
+-		   int n_rates)
++		   int n_rates, bool vht)
+ {
+ 	phy->hw->wiphy->bands[NL80211_BAND_2GHZ] = &phy->sband_2g.sband;
+ 
+ 	return mt76_init_sband(phy, &phy->sband_2g, mt76_channels_2ghz,
+ 			       ARRAY_SIZE(mt76_channels_2ghz), rates,
+-			       n_rates, true, false);
++			       n_rates, true, vht);
+ }
+ 
+ static int
+@@ -557,7 +559,8 @@ int mt76_register_phy(struct mt76_phy *phy, bool vht,
+ 		return ret;
+ 
+ 	if (phy->cap.has_2ghz) {
+-		ret = mt76_init_sband_2g(phy, rates, n_rates);
++		ret = mt76_init_sband_2g(phy, rates, n_rates,
++					 vht && phy->cap.has_vht_2g);
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -757,7 +760,8 @@ int mt76_register_device(struct mt76_dev *dev, bool vht,
+ 		return ret;
+ 
+ 	if (phy->cap.has_2ghz) {
+-		ret = mt76_init_sband_2g(phy, rates, n_rates);
++		ret = mt76_init_sband_2g(phy, rates, n_rates,
++					 vht && phy->cap.has_vht_2g);
+ 		if (ret)
+ 			return ret;
+ 	}
+diff --git a/mt76.h b/mt76.h
+index 4788af1..394c7af 100644
+--- a/mt76.h
++++ b/mt76.h
+@@ -541,6 +541,7 @@ struct mt76_hw_cap {
+ 	bool has_2ghz;
+ 	bool has_5ghz;
+ 	bool has_6ghz;
++	bool has_vht_2g;
+ };
+ 
+ #define MT_DRV_TXWI_NO_FREE		BIT(0)
+diff --git a/mt7615/init.c b/mt7615/init.c
+index e437e08..0973b58 100644
+--- a/mt7615/init.c
++++ b/mt7615/init.c
+@@ -410,6 +410,11 @@ mt7615_init_wiphy(struct ieee80211_hw *hw)
+ 	else
+ 		hw->max_tx_fragments = MT_HW_TXP_MAX_BUF_NUM;
+ 
++	if (is_mt7615(&phy->dev->mt76)) {
++		phy->mt76->cap.has_vht_2g = true;
++		phy->mt76->sband_2g.sband.vht_cap.cap |=
++			IEEE80211_VHT_CAP_MAX_A_MPDU_LENGTH_EXPONENT_MASK;
++	}
+ 	phy->mt76->sband_2g.sband.ht_cap.cap |= IEEE80211_HT_CAP_LDPC_CODING;
+ 	phy->mt76->sband_5g.sband.ht_cap.cap |= IEEE80211_HT_CAP_LDPC_CODING;
+ 	phy->mt76->sband_5g.sband.vht_cap.cap |=
+diff --git a/mt76_connac_mcu.c b/mt76_connac_mcu.c
+index ca290cc..2b315e9 100644
+--- a/mt76_connac_mcu.c
++++ b/mt76_connac_mcu.c
+@@ -820,6 +820,9 @@ mt76_connac_get_phy_mode_v2(struct mt76_phy *mphy, struct ieee80211_vif *vif,
+ 		if (ht_cap->ht_supported)
+ 			mode |= PHY_TYPE_BIT_HT;
+ 
++		if (vht_cap->vht_supported)
++			mode |= PHY_TYPE_BIT_VHT;
++
+ 		if (he_cap && he_cap->has_he)
+ 			mode |= PHY_TYPE_BIT_HE;
+ 
+@@ -1353,6 +1356,9 @@ u8 mt76_connac_get_phy_mode(struct mt76_phy *phy, struct ieee80211_vif *vif,
+ 		if (ht_cap->ht_supported)
+ 			mode |= PHY_MODE_GN;
+ 
++		if (vht_cap->vht_supported)
++			mode |= PHY_MODE_AC;
++
+ 		if (he_cap && he_cap->has_he)
+ 			mode |= PHY_MODE_AX_24G;
+ 	} else if (band == NL80211_BAND_5GHZ) {

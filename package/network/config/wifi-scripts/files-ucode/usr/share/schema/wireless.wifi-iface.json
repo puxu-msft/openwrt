@@ -1230,6 +1230,10 @@
 		"wps_pushbutton": {
 			"description": "Support WPS pushbutton",
 			"type": "boolean"
+		},
+		"vendor_vht": {
+			"description": "Override 2.4 GHz Vendor VHT (256-QAM) on this BSS",
+			"type": "boolean"
 		}
 	}
 }

@@ -313,14 +313,26 @@ function device_htmode_append(config) {
 		append_vars(config, [ 'op_class' ]);
 	}
 
-	if (config.ieee80211ac && config.hw_mode == 'a') {
+	let enable_2g_vht = config.hw_mode == 'g' && config.ieee80211n && !!phy_capabilities.vht_capa;
+	let enable_vendor_vht = enable_2g_vht &&
+		(config.vendor_vht || config._any_bss_vendor_vht);
+	let enable_2g_std_vht = enable_2g_vht && config.ieee80211ac;
+	config._vendor_vht_ready = enable_vendor_vht;
+	if ((config.ieee80211ac && config.hw_mode == 'a') || enable_2g_std_vht || enable_vendor_vht) {
 		/* VHT capab */
-		if (config.vht_oper_chwidth < 2) {
+		if (config.hw_mode == 'g') {
+			config.vht_oper_chwidth = 0;
+			config.vht_oper_centr_freq_seg0_idx = 0;
+			config.short_gi_80 = 0;
+			config.short_gi_160 = 0;
+			config.vht160 = 0;
+		} else if (config.vht_oper_chwidth < 2) {
 			config.vht160 = 0;
 			config.short_gi_160 = 0;
 		}
 
-		set_default(config, 'tx_queue_data2_burst', '2.0');
+		if (config.hw_mode == 'a')
+			set_default(config, 'tx_queue_data2_burst', '2.0');
 
 		let vht_capab = phy_capabilities.vht_capa;
 		
@@ -384,10 +396,15 @@ function device_htmode_append(config) {
 		if (vht_link_adapt >= 0x8000000 && config.vht_link_adapt > 2)
 			config.vht_capab += '[VHT-LINK-ADAPT-2]';
 
-		append_vars(config, [
-			'ieee80211ac', 'vht_oper_chwidth', 'vht_oper_centr_freq_seg0_idx',
-			'vht_capab'
-		]);
+		if (config.hw_mode == 'g')
+			append_vars(config, enable_2g_std_vht
+				? [ 'ieee80211ac', 'vht_oper_chwidth', 'vht_capab' ]
+				: [ 'vht_oper_chwidth', 'vht_capab' ]);
+		else
+			append_vars(config, [
+				'ieee80211ac', 'vht_oper_chwidth', 'vht_oper_centr_freq_seg0_idx',
+				'vht_capab'
+			]);
 	}
 
 	/* 802.11ax */
@@ -581,6 +598,14 @@ export function setup(data) {
 		fs.rename(file_name, file_name + '.prev');
 
 	data.config.phy = data.phy;
+
+	/* 任一 AP BSS 显式开启 vendor_vht 时同步为设备级生成 2.4G vht_capab，不改变其它 BSS 的默认开关 */
+	for (let k, interface in data.interfaces) {
+		if (interface.config.mode == 'ap' && interface.config.vendor_vht) {
+			data.config._any_bss_vendor_vht = true;
+			break;
+		}
+	}
 
 	generate(data.config);
 

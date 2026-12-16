@@ -755,6 +755,11 @@
 			"description": "VHT TXOP PS mode",
 			"type": "boolean",
 			"default": true
+		},
+		"vendor_vht": {
+			"description": "Enable 2.4 GHz Vendor VHT (256-QAM / TurboQAM)",
+			"type": "boolean",
+			"default": false
 		}
 	}
 }
