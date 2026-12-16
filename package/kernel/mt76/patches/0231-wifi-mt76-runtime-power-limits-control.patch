@@ -1,0 +1,319 @@
+From: homeiot <homeiot@local>
+Subject: [PATCH] wifi: mt76: 支持运行期可配置 DT power-limits 开关（A/B 模式自由切换）
+
+在不重编不重刷镜像的前提下，为 mt76 提供方案 A（按运行期国家码应用 DTB power-limits SingleSKU）
+与方案 B（跳过 DTB power-limits、仅按 EEPROM 硬件校准与 wireless-regdb 限值）之间的启动期/运行期切换：
+1. mt76 核心：新增模块参数 power_limits（bool，默认 1，权限 0644）初始化每设备 power_limits_disabled，
+   mt76_find_power_limits_node() 在禁用时直接返回 NULL，对全家族 mt76 器件生效；
+2. mt7615 序列化、多 PHY 链数与法规联动：新增 mt7615_init_phy_txpower(mphy, sband) 按实际 PHY 链数计算
+   增益与限值并在 DBDC 注册/注销时同步重算主次 PHY 上限；将 mt7615_regd_notifier() 的 alpha2/region 更新
+   与功率重算纳入 mt7615_mutex_acquire 保护，并在非 offload 接口运行时通过 SET_RX_PATH 刷新 N9 SKU 表；
+3. mt7615 debugfs：对非 offload 器件暴露 power_limits（0600，按 ext_phy_lock -> mt76.mutex 序校验热锁存与
+   接口停用门禁，运行中或热锁存返 -EBUSY，停口切换立即重算全部 PHY 信道 chan->max_power，启口后由 mac80211
+   重算 power_level 并向 N9 下发一致的 49 字节 SKU 表）与 power_limits_info（0400，实时查看开关态、当前
+   alpha2/region、命中的 DT 节点名及当前信道法规/生效上限）。
+
+--- a/mt76.h
++++ b/mt76.h
+@@ -1014,6 +1014,7 @@
+ 
+ 	char alpha2[3];
+ 	enum nl80211_dfs_regions region;
++	bool power_limits_disabled;
+ 
+ 	struct mt76_scan_rnr_param rnr;
+ 
+@@ -1960,6 +1961,8 @@
+ 
+ void mt76_set_irq_mask(struct mt76_dev *dev, u32 addr, u32 clear, u32 set);
+ 
++extern bool mt76_power_limits_enabled;
++
+ struct device_node *
+ mt76_find_power_limits_node(struct mt76_dev *dev);
+ struct device_node *
+--- a/eeprom.c
++++ b/eeprom.c
+@@ -2,6 +2,7 @@
+ /*
+  * Copyright (C) 2016 Felix Fietkau <nbd@nbd.name>
+  */
++#include <linux/moduleparam.h>
+ #include <linux/of.h>
+ #include <linux/of_net.h>
+ #include <linux/mtd/mtd.h>
+@@ -226,6 +227,12 @@
+ 	return false;
+ }
+ 
++bool mt76_power_limits_enabled = true;
++EXPORT_SYMBOL_GPL(mt76_power_limits_enabled);
++module_param_named(power_limits, mt76_power_limits_enabled, bool, 0644);
++MODULE_PARM_DESC(power_limits,
++		 "Apply DT power-limits SKU tables by default (1=enable, 0=EEPROM+regdb only)");
++
+ struct device_node *
+ mt76_find_power_limits_node(struct mt76_dev *dev)
+ {
+@@ -239,6 +246,9 @@
+ 	struct device_node *cur, *fallback = NULL;
+ 	const char *region_name = NULL;
+ 
++	if (READ_ONCE(dev->power_limits_disabled))
++		return NULL;
++
+ 	if (dev->region < ARRAY_SIZE(region_names))
+ 		region_name = region_names[dev->region];
+ 
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -741,6 +741,7 @@
+ 	dev->dev = pdev;
+ 	dev->drv = drv_ops;
+ 	dev->dma_dev = pdev;
++	dev->power_limits_disabled = !mt76_power_limits_enabled;
+ 
+ 	phy = &dev->phy;
+ 	phy->dev = dev;
+--- a/mt7615/mt7615.h
++++ b/mt7615/mt7615.h
+@@ -492,6 +492,8 @@
+ void mt7615_scan_work(struct work_struct *work);
+ void mt7615_roc_work(struct work_struct *work);
+ void mt7615_roc_timer(struct timer_list *timer);
++void mt7615_init_phy_txpower(struct mt76_phy *mphy,
++			     struct ieee80211_supported_band *sband);
+ void mt7615_init_txpower(struct mt7615_dev *dev,
+ 			 struct ieee80211_supported_band *sband);
+ int mt7615_set_channel(struct mt76_phy *mphy);
+--- a/mt7615/init.c
++++ b/mt7615/init.c
+@@ -430,10 +430,11 @@
+ 	}
+ };
+ 
+-void mt7615_init_txpower(struct mt7615_dev *dev,
+-			 struct ieee80211_supported_band *sband)
++void mt7615_init_phy_txpower(struct mt76_phy *mphy,
++			     struct ieee80211_supported_band *sband)
+ {
+-	int i, n_chains = hweight8(dev->mphy.antenna_mask), target_chains;
++	struct mt7615_dev *dev = container_of(mphy->dev, struct mt7615_dev, mt76);
++	int i, n_chains = hweight8(mphy->antenna_mask), target_chains;
+ 	int delta_idx, delta = mt76_tx_power_path_delta(n_chains);
+ 	u8 *eep = (u8 *)dev->mt76.eeprom.data;
+ 	enum nl80211_band band = sband->band;
+@@ -466,7 +467,7 @@
+ 			target_power = max(target_power, eep[index]);
+ 		}
+ 
+-		target_power = mt76_get_rate_power_limits(&dev->mphy, chan,
++		target_power = mt76_get_rate_power_limits(mphy, chan,
+ 							  &limits,
+ 							  target_power);
+ 		target_power += delta;
+@@ -476,6 +477,13 @@
+ 		chan->orig_mpwr = target_power;
+ 	}
+ }
++EXPORT_SYMBOL_GPL(mt7615_init_phy_txpower);
++
++void mt7615_init_txpower(struct mt7615_dev *dev,
++			 struct ieee80211_supported_band *sband)
++{
++	mt7615_init_phy_txpower(&dev->mphy, sband);
++}
+ EXPORT_SYMBOL_GPL(mt7615_init_txpower);
+ 
+ void mt7615_init_work(struct mt7615_dev *dev)
+@@ -510,13 +518,13 @@
+ 	struct mt7615_phy *phy = mphy->priv;
+ 	struct cfg80211_chan_def *chandef = &mphy->chandef;
+ 
++	mt7615_mutex_acquire(dev);
++
+ 	memcpy(dev->mt76.alpha2, request->alpha2, sizeof(dev->mt76.alpha2));
+ 	dev->mt76.region = request->dfs_region;
+ 
+-	mt7615_init_txpower(dev, &mphy->sband_2g.sband);
+-	mt7615_init_txpower(dev, &mphy->sband_5g.sband);
+-
+-	mt7615_mutex_acquire(dev);
++	mt7615_init_phy_txpower(mphy, &mphy->sband_2g.sband);
++	mt7615_init_phy_txpower(mphy, &mphy->sband_5g.sband);
+ 
+ 	if (chandef->chan->flags & IEEE80211_CHAN_RADAR)
+ 		mt7615_dfs_init_radar_detector(phy);
+@@ -524,6 +532,10 @@
+ 	if (mt7615_firmware_offload(phy->dev)) {
+ 		mt76_connac_mcu_set_channel_domain(mphy);
+ 		mt76_connac_mcu_set_rate_txpower(mphy);
++	} else if (test_bit(MT76_STATE_RUNNING, &mphy->state) &&
++		   cfg80211_chandef_valid(chandef) &&
++		   !READ_ONCE(dev->thermal_latched)) {
++		mt7615_mcu_set_chan_info(phy, MCU_EXT_CMD(SET_RX_PATH));
+ 	}
+ 
+ 	mt7615_mutex_release(dev);
+@@ -862,6 +874,9 @@
+ 	} else {
+ 		mt7615_mutex_acquire(dev);
+ 		mt7615_set_stream_vht_txbf_caps(phy);
++		mt7615_init_phy_txpower(&dev->mphy, &dev->mphy.sband_2g.sband);
++		mt7615_init_phy_txpower(&dev->mphy, &dev->mphy.sband_5g.sband);
++		mt7615_init_phy_txpower(mphy, &mphy->sband_5g.sband);
+ 		mt7615_mutex_release(dev);
+ 	}
+ 
+@@ -894,6 +909,8 @@
+ 	mt76_unregister_phy(mphy);
+ 	/* 屏障：待所有持 dev->mutex 读取旧 ext_phy 的调用方（含 mt7615_start）退出后再释放 */
+ 	mt7615_mutex_acquire(dev);
++	mt7615_init_phy_txpower(&dev->mphy, &dev->mphy.sband_2g.sband);
++	mt7615_init_phy_txpower(&dev->mphy, &dev->mphy.sband_5g.sband);
+ 	mt7615_mutex_release(dev);
+ 	ieee80211_free_hw(mphy->hw);
+ 
+--- a/mt7615/debugfs.c
++++ b/mt7615/debugfs.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: BSD-3-Clause-Clear
+ 
++#include <linux/of.h>
+ #include "mt7615.h"
+ #include "mac.h"
+ 
+@@ -638,6 +639,121 @@
+ }
+ 
+ static int
++mt7615_power_limits_set(void *data, u64 val)
++{
++	struct mt7615_dev *dev = data;
++	struct mt7615_phy *ext_phy;
++	int ret = 0;
++
++	if (!mt7615_wait_for_mcu_init(dev))
++		return -ENODEV;
++
++	mutex_lock(&dev->ext_phy_lock);
++	mt7615_mutex_acquire(dev);
++
++	if (READ_ONCE(dev->thermal_removing)) {
++		ret = -ENODEV;
++		goto out;
++	}
++
++	ext_phy = mt7615_ext_phy(dev);
++	if (READ_ONCE(dev->thermal_latched) ||
++	    test_bit(MT76_STATE_RUNNING, &dev->mphy.state) ||
++	    (ext_phy && test_bit(MT76_STATE_RUNNING, &ext_phy->mt76->state))) {
++		ret = -EBUSY;
++		goto out;
++	}
++
++	WRITE_ONCE(dev->mt76.power_limits_disabled, !val);
++	mt7615_init_phy_txpower(&dev->mphy, &dev->mphy.sband_2g.sband);
++	mt7615_init_phy_txpower(&dev->mphy, &dev->mphy.sband_5g.sband);
++	if (ext_phy)
++		mt7615_init_phy_txpower(ext_phy->mt76,
++					&ext_phy->mt76->sband_5g.sband);
++
++out:
++	mt7615_mutex_release(dev);
++	mutex_unlock(&dev->ext_phy_lock);
++
++	return ret;
++}
++
++static int
++mt7615_power_limits_get(void *data, u64 *val)
++{
++	struct mt7615_dev *dev = data;
++
++	*val = !READ_ONCE(dev->mt76.power_limits_disabled);
++	return 0;
++}
++
++DEFINE_DEBUGFS_ATTRIBUTE(fops_power_limits, mt7615_power_limits_get,
++			 mt7615_power_limits_set, "%lld\n");
++
++static void
++mt7615_power_limits_dump_phy(struct seq_file *s, const char *label,
++			     struct mt76_phy *mphy)
++{
++	struct ieee80211_channel *chan = mphy->chandef.chan;
++
++	if (chan)
++		seq_printf(s, "%s: chan=%d max_reg_power=%d max_power=%d power_level=%d\n",
++			   label, chan->hw_value, chan->max_reg_power,
++			   chan->max_power, mphy->hw->conf.power_level);
++	else
++		seq_printf(s, "%s: chan=none\n", label);
++}
++
++static int
++mt7615_power_limits_info_read(struct seq_file *s, void *data)
++{
++	static const char *const region_names[] = {
++		[NL80211_DFS_UNSET] = "ww",
++		[NL80211_DFS_ETSI] = "etsi",
++		[NL80211_DFS_FCC] = "fcc",
++		[NL80211_DFS_JP] = "jp",
++	};
++	struct mt7615_dev *dev = dev_get_drvdata(s->private);
++	struct mt7615_phy *ext_phy;
++	struct device_node *np;
++	const char *rname = "unknown";
++
++	if (!mt7615_wait_for_mcu_init(dev))
++		return -ENODEV;
++
++	mutex_lock(&dev->ext_phy_lock);
++	mt7615_mutex_acquire(dev);
++
++	if (READ_ONCE(dev->thermal_removing)) {
++		mt7615_mutex_release(dev);
++		mutex_unlock(&dev->ext_phy_lock);
++		return -ENODEV;
++	}
++
++	if (dev->mt76.region < ARRAY_SIZE(region_names) &&
++	    region_names[dev->mt76.region])
++		rname = region_names[dev->mt76.region];
++
++	np = mt76_find_power_limits_node(&dev->mt76);
++	seq_printf(s, "enabled: %u\n", !READ_ONCE(dev->mt76.power_limits_disabled));
++	seq_printf(s, "module_default: %u\n", !!mt76_power_limits_enabled);
++	seq_printf(s, "alpha2: %s\n", dev->mt76.alpha2[0] ? dev->mt76.alpha2 : "00");
++	seq_printf(s, "region: %s\n", rname);
++	seq_printf(s, "matched_node: %s\n", np ? np->name : "none");
++	of_node_put(np);
++
++	mt7615_power_limits_dump_phy(s, "primary", &dev->mphy);
++	ext_phy = mt7615_ext_phy(dev);
++	if (ext_phy)
++		mt7615_power_limits_dump_phy(s, "ext", ext_phy->mt76);
++
++	mt7615_mutex_release(dev);
++	mutex_unlock(&dev->ext_phy_lock);
++
++	return 0;
++}
++
++static int
+ mt7663s_sched_quota_read(struct seq_file *s, void *data)
+ {
+ 	struct mt7615_dev *dev = dev_get_drvdata(s->private);
+@@ -676,6 +792,11 @@
+ 			    &fops_pm_idle_timeout);
+ 	debugfs_create_devm_seqfile(dev->mt76.dev, "runtime_pm_stats", dir,
+ 				    mt7615_pm_stats);
++	if (!mt7615_firmware_offload(dev))
++		debugfs_create_file("power_limits", 0600, dir, dev,
++				    &fops_power_limits);
++	debugfs_create_devm_seqfile(dev->mt76.dev, "power_limits_info", dir,
++				    mt7615_power_limits_info_read);
+ 	debugfs_create_devm_seqfile(dev->mt76.dev, "radio", dir,
+ 				    mt7615_radio_read);
+ 
