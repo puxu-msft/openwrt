@@ -1,0 +1,90 @@
+From: Felix Fietkau <nbd@nbd.name>
+Subject: [PATCH] wifi: mt76: check RX PN for CCMP-256/GCMP, preserve IGTK, and sync under rx_lock
+
+Backport of openwrt/mt76 3c17c4d96e58 + cdb5300c26e0 adapted to 39c960c3:
+supports CCMP-256/GCMP/GCMP-256, preserves wcid->rx_check_pn on IGTK/BIGTK,
+and serializes rx_check_pn & rx_key_pn updates under dev->rx_lock.
+
+diff --git a/mac80211.c b/mac80211.c
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -1190,32 +1190,67 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76_get_survey);
+ 
++static bool mt76_key_has_rx_pn(struct ieee80211_key_conf *key)
++{
++	switch (key->cipher) {
++	case WLAN_CIPHER_SUITE_CCMP:
++	case WLAN_CIPHER_SUITE_CCMP_256:
++	case WLAN_CIPHER_SUITE_GCMP:
++	case WLAN_CIPHER_SUITE_GCMP_256:
++		return true;
++	default:
++		return false;
++	}
++}
++
++static bool mt76_key_is_bip(struct ieee80211_key_conf *key)
++{
++	switch (key->cipher) {
++	case WLAN_CIPHER_SUITE_AES_CMAC:
++	case WLAN_CIPHER_SUITE_BIP_CMAC_256:
++	case WLAN_CIPHER_SUITE_BIP_GMAC_128:
++	case WLAN_CIPHER_SUITE_BIP_GMAC_256:
++		return true;
++	default:
++		return false;
++	}
++}
++
+ void mt76_wcid_key_setup(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ 			 struct ieee80211_key_conf *key)
+ {
+ 	struct ieee80211_key_seq seq;
++	u8 *pn;
+ 	int i;
+ 
+-	wcid->rx_check_pn = false;
+-
+-	if (!key)
+-		return;
+-
+-	if (key->cipher != WLAN_CIPHER_SUITE_CCMP)
+-		return;
+-
+-	wcid->rx_check_pn = true;
++	spin_lock_bh(&dev->rx_lock);
++
++	/* an IGTK or BIGTK shares the wcid of the GTK */
++	if (key && mt76_key_is_bip(key))
++		goto out;
++
++	wcid->rx_check_pn = key && mt76_key_has_rx_pn(key);
++	if (!wcid->rx_check_pn)
++		goto out;
++
++	if (key->cipher == WLAN_CIPHER_SUITE_GCMP ||
++	    key->cipher == WLAN_CIPHER_SUITE_GCMP_256)
++		pn = seq.gcmp.pn;
++	else
++		pn = seq.ccmp.pn;
+ 
+ 	/* data frame */
+ 	for (i = 0; i < IEEE80211_NUM_TIDS; i++) {
+ 		ieee80211_get_key_rx_seq(key, i, &seq);
+-		memcpy(wcid->rx_key_pn[i], seq.ccmp.pn, sizeof(seq.ccmp.pn));
++		memcpy(wcid->rx_key_pn[i], pn, sizeof(wcid->rx_key_pn[i]));
+ 	}
+ 
+ 	/* robust management frame */
+ 	ieee80211_get_key_rx_seq(key, -1, &seq);
+-	memcpy(wcid->rx_key_pn[i], seq.ccmp.pn, sizeof(seq.ccmp.pn));
+-
++	memcpy(wcid->rx_key_pn[i], pn, sizeof(wcid->rx_key_pn[i]));
++
++out:
++	spin_unlock_bh(&dev->rx_lock);
+ }
+ EXPORT_SYMBOL(mt76_wcid_key_setup);
+ 

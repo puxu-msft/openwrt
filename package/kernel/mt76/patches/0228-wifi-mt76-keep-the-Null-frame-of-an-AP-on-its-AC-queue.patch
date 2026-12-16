@@ -1,0 +1,38 @@
+From: Felix Fietkau <nbd@nbd.name>
+Subject: [PATCH] wifi: mt76: keep the Null frame of an AP on its AC queue
+
+Backport of openwrt/mt76 8096810dc5a1 adapted to 39c960c3 + 0155:
+keeps AP Nullfunc frames on AC queues for power-save buffering.
+
+diff --git a/tx.c b/tx.c
+--- a/tx.c
++++ b/tx.c
+@@ -610,6 +610,19 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76_txq_schedule);
+ 
++static bool
++mt76_tx_ps_bufferable(struct sk_buff *skb)
++{
++	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
++	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++	struct ieee80211_vif *vif = info->control.vif;
++
++	if (ieee80211_is_any_nullfunc(hdr->frame_control))
++		return vif && vif->type == NL80211_IFTYPE_AP;
++
++	return ieee80211_is_bufferable_mmpdu(skb);
++}
++
+ static int
+ mt76_txq_schedule_pending_wcid(struct mt76_phy *phy, struct mt76_wcid *wcid,
+ 			       struct sk_buff_head *head)
+@@ -629,7 +642,7 @@
+ 		if ((dev->drv->drv_flags & MT_DRV_HW_MGMT_TXQ) &&
+ 		    !(info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) &&
+ 		    !ieee80211_is_data_present(hdr->frame_control) &&
+-		    (!ieee80211_is_bufferable_mmpdu(skb) ||
++		    (!mt76_tx_ps_bufferable(skb) ||
+ 		     ieee80211_is_deauth(hdr->frame_control) ||
+ 		     ieee80211_is_disassoc(hdr->frame_control) ||
+ 		     head == &wcid->tx_offchannel))
