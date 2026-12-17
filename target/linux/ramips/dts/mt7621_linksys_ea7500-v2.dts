@@ -24,11 +24,19 @@
 	};
 };
 
-/* 用户决策 ea7500-optimal-defaults-20261217 Q4-C：在保留完整只读原厂 NAND 归档的前提下，回收原厂 alt_kernel/alt_rootfs/sysdiag/syscfg（86 MiB）并入主槽 OpenWrt 大 UBI（122 MiB = 0x580000..0x7f80000，末 4 块 0x7f80000..0x8000000 仍归 mtk_bmt BBT），同时将 bmt-remap-range 收窄至仅 kernel 分区，令整段 122 MiB UBI 由 UBI 原生坏块机制管理。 */
+/* 用户决策 ea7500-optimal-defaults-20261217 Q4-C + 零红线二级主线 U-Boot 落地：
+ * 1. mtd5（0x180000，4 MiB）改作只读 u-boot2 承载自维护主线 U-Boot v2026.10（804 KiB，支持 U 盘 FAT/ext4/exFAT + 5 s TFTP + UBI），保留原厂 mtd0 不触红线，同时阻止 sysupgrade 覆写二级引导并触发 OpenWrt nand_upgrade_tar 自动将内核写入 ubi0:kernel 卷；
+ * 2. 回收原厂 alt_kernel/alt_rootfs/sysdiag/syscfg（86 MiB）并入 122 MiB 大 UBI（0x580000..0x7f80000，末 4 块 0x7f80000..0x8000000 仍归 mtk_bmt BBT），bmt-remap-range 保留 u-boot2 段兼容原厂一级 U-Boot 读法。 */
 &nand {
 	mediatek,bmt-remap-range = <0x180000 0x580000>;
 
 	partitions {
+		partition@180000 {
+			label = "u-boot2";
+			reg = <0x180000 0x400000>;
+			read-only;
+		};
+
 		partition@580000 {
 			label = "ubi";
 			reg = <0x580000 0x7a00000>;
