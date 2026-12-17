@@ -8,11 +8,13 @@
 board_config_update
 
 case "$(board_name)" in
+	linksys,ea7500-v2)
+		ucidef_set_compat_version "3.0"
+		;;
 	ubnt,edgerouter-x|\
 	ubnt,edgerouter-x-sfp|\
 	iptime,ax2002m|\
-	iptime,ax2004m|\
-	linksys,ea7500-v2)
+	iptime,ax2004m)
 		ucidef_set_compat_version "2.0"
 		;;
 	tplink,er605-v2)

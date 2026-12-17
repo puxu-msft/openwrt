@@ -119,7 +119,6 @@ platform_do_upgrade() {
 	linksys,ea6350-v4|\
 	linksys,ea7300-v1|\
 	linksys,ea7300-v2|\
-	linksys,ea7500-v2|\
 	linksys,ea8100-v1|\
 	linksys,ea8100-v2|\
 	mts,wg430223|\
@@ -159,6 +158,11 @@ platform_do_upgrade() {
 	z-router,zr-2660|\
 	zyxel,nwa50ax|\
 	zyxel,nwa55axe)
+		nand_do_upgrade "$1"
+		;;
+	linksys,ea7500-v2)
+		# mtd5 承载只读二级主线 U-Boot（u-boot2），强制将内核写入 ubi0:kernel 卷，绝不碰 mtd5
+		CI_SKIP_KERNEL_MTD=1
 		nand_do_upgrade "$1"
 		;;
 	buffalo,wsr-2533dhpl2|\
