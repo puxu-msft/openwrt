@@ -1,0 +1,248 @@
+From: homeiot <homeiot@local>
+Subject: [PATCH] wifi: mt76: mt7615: 将 VHT SU-eBF 扩展至 2.4GHz Vendor VHT 并补齐 DBDC 退出与锁序闭环
+
+将 0230 引入的 MT7615 VHT 单用户显式波束成形（SU-eBF）扩展至 2.4 GHz Vendor VHT：
+1. 在 mt7615_set_stream_vht_txbf_caps() 中同步更新 sband_2g.sband 与 wiphy->bands[2G]
+   副本；DBDC 存在 ext_phy 时单硬件 BF 引擎归 5 GHz band 1，主 phy 2.4 GHz 清除通告；
+   单频 2.4 GHz 芯片（如 EA7500 v2 phy0）与非 DBDC 模式完整启用 2.4 GHz SU-eBF；
+2. 补齐 DBDC 退出路径（mt7615_unregister_ext_phy）：
+   - 在 mt7615_dbdc_set(0) 拒绝接口运行中卸载（-EBUSY，与 txbf_enable / power_limits 一致）；
+   - 将 mt7615_cap_dbdc_{enable,disable}() 能力位修改纳入 dev->mt76.mutex 消除与 mcu_work 竞态；
+   - 在 mt76_unregister_phy(mphy) 置空 phys[MT_BAND1] 之后刷新主 phy 能力并主动下发
+     mt7615_mcu_set_dbdc(dev)，立刻将固件 BF 引擎回绑至 band 0；
+   - BF_MOD_EN_CTRL 失败路径补齐 mt7615_mcu_txbf_sync_sounding(dev) 停止活跃 sounding；
+3. 在 mt7615_is_ebf_supported() 与 mt7615_mcu_sta_bfer_tlv() 支持 NL80211_BAND_2GHZ
+   （2.4 GHz 带宽上限收敛至 40 MHz）。
+
+--- a/mt7615/init.c
++++ b/mt7615/init.c
+@@ -633,21 +633,34 @@
+ 	struct mt7615_dev *dev = phy->dev;
+ 	struct ieee80211_supported_band *wiphy_sband;
+ 	int sts;
+ 
+-	if (!is_mt7615(&dev->mt76) || !phy->mt76->cap.has_5ghz)
++	if (!is_mt7615(&dev->mt76))
+ 		return;
+ 
+ 	sts = hweight8(phy->mt76->chainmask);
+-	mt7615_apply_vht_txbf_caps(&phy->mt76->sband_5g.sband.vht_cap.cap,
+-				   sts, dev->txbf_enable);
+ 
+-	/* mac80211 在 minstrel_ht 清除 SUPPORTS_VHT_EXT_NSS_BW 时会 kmemdup 一份
+-	 * wiphy->bands[5G] 副本，需同步更新以保证运行期能力通告与内部视图一致。
+-	 */
+-	wiphy_sband = phy->mt76->hw->wiphy->bands[NL80211_BAND_5GHZ];
+-	if (wiphy_sband && wiphy_sband != &phy->mt76->sband_5g.sband)
+-		mt7615_apply_vht_txbf_caps(&wiphy_sband->vht_cap.cap,
++	if (phy->mt76->cap.has_5ghz) {
++		mt7615_apply_vht_txbf_caps(&phy->mt76->sband_5g.sband.vht_cap.cap,
+ 					   sts, dev->txbf_enable);
++
++		/* 若 mac80211 kmemdup 了 wiphy->bands[band] 副本，需同步更新以保证视图一致 */
++		wiphy_sband = phy->mt76->hw->wiphy->bands[NL80211_BAND_5GHZ];
++		if (wiphy_sband && wiphy_sband != &phy->mt76->sband_5g.sband)
++			mt7615_apply_vht_txbf_caps(&wiphy_sband->vht_cap.cap,
++						   sts, dev->txbf_enable);
++	}
++
++	if (phy->mt76->cap.has_2ghz && phy->mt76->cap.has_vht_2g) {
++		/* DBDC 模式下单硬件 BF 引擎绑定至 5 GHz band 1，主 phy 2.4 GHz 关闭通告 */
++		bool en_2g = dev->txbf_enable && !mt7615_ext_phy(dev);
++
++		mt7615_apply_vht_txbf_caps(&phy->mt76->sband_2g.sband.vht_cap.cap,
++					   sts, en_2g);
++		wiphy_sband = phy->mt76->hw->wiphy->bands[NL80211_BAND_2GHZ];
++		if (wiphy_sband && wiphy_sband != &phy->mt76->sband_2g.sband)
++			mt7615_apply_vht_txbf_caps(&wiphy_sband->vht_cap.cap,
++						   sts, en_2g);
++	}
+ }
+ EXPORT_SYMBOL_GPL(mt7615_set_stream_vht_txbf_caps);
+ 
+@@ -681,6 +696,7 @@
+ static void
+ mt7615_cap_dbdc_enable(struct mt7615_dev *dev)
+ {
++	mt7615_mutex_acquire(dev);
+ 	dev->mphy.sband_5g.sband.vht_cap.cap &=
+ 			~(IEEE80211_VHT_CAP_SHORT_GI_160 |
+ 			  IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_160_80PLUS80MHZ);
+@@ -693,11 +709,13 @@
+ 	dev->mphy.hw->wiphy->available_antennas_tx = dev->mphy.chainmask;
+ 	mt76_set_stream_caps(&dev->mphy, true);
+ 	mt7615_set_stream_vht_txbf_caps(&dev->phy);
++	mt7615_mutex_release(dev);
+ }
+ 
+ static void
+ mt7615_cap_dbdc_disable(struct mt7615_dev *dev)
+ {
++	mt7615_mutex_acquire(dev);
+ 	dev->mphy.sband_5g.sband.vht_cap.cap |=
+ 			IEEE80211_VHT_CAP_SHORT_GI_160 |
+ 			IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_160_80PLUS80MHZ;
+@@ -707,6 +725,7 @@
+ 	dev->mphy.hw->wiphy->available_antennas_tx = dev->chainmask;
+ 	mt76_set_stream_caps(&dev->mphy, true);
+ 	mt7615_set_stream_vht_txbf_caps(&dev->phy);
++	mt7615_mutex_release(dev);
+ }
+ 
+ u32 mt7615_reg_map(struct mt7615_dev *dev, u32 addr)
+@@ -876,6 +895,7 @@
+ 		ieee80211_free_hw(mphy->hw);
+ 	} else {
+ 		mt7615_mutex_acquire(dev);
++		mt7615_set_stream_vht_txbf_caps(&dev->phy);
+ 		mt7615_set_stream_vht_txbf_caps(phy);
+ 		mt7615_init_phy_txpower(&dev->mphy, &dev->mphy.sband_2g.sband);
+ 		mt7615_init_phy_txpower(&dev->mphy, &dev->mphy.sband_5g.sband);
+@@ -915,8 +935,14 @@
+ 	mt76_unregister_phy(mphy);
+ 	/* 屏障：待所有持 dev->mutex 读取旧 ext_phy 的调用方（含 mt7615_start）退出后再释放 */
+ 	mt7615_mutex_acquire(dev);
++	mt7615_set_stream_vht_txbf_caps(&dev->phy);
+ 	mt7615_init_phy_txpower(&dev->mphy, &dev->mphy.sband_2g.sband);
+ 	mt7615_init_phy_txpower(&dev->mphy, &dev->mphy.sband_5g.sband);
++	if (is_mt7615(&dev->mt76) &&
++	    test_bit(MT76_STATE_MCU_RUNNING, &dev->mphy.state) &&
++	    !READ_ONCE(dev->thermal_removing) &&
++	    !READ_ONCE(dev->thermal_latched))
++		mt7615_mcu_set_dbdc(dev);
+ 	mt7615_mutex_release(dev);
+ 	ieee80211_free_hw(mphy->hw);
+ 
+--- a/mt7615/debugfs.c
++++ b/mt7615/debugfs.c
+@@ -194,14 +194,26 @@
+ mt7615_dbdc_set(void *data, u64 val)
+ {
+ 	struct mt7615_dev *dev = data;
++	struct mt7615_phy *ext_phy;
+ 
+ 	if (!mt7615_wait_for_mcu_init(dev))
+-		return 0;
++		return -ENODEV;
+ 
++	if (!val) {
++		mutex_lock(&dev->ext_phy_lock);
++		ext_phy = mt7615_ext_phy(dev);
++		if (test_bit(MT76_STATE_RUNNING, &dev->mphy.state) ||
++		    (ext_phy && test_bit(MT76_STATE_RUNNING, &ext_phy->mt76->state))) {
++			mutex_unlock(&dev->ext_phy_lock);
++			return -EBUSY;
++		}
++		mutex_unlock(&dev->ext_phy_lock);
++		mt7615_unregister_ext_phy(dev);
++		return 0;
++	}
++
+ 	if (val)
+-		mt7615_register_ext_phy(dev);
+-	else
+-		mt7615_unregister_ext_phy(dev);
++		return mt7615_register_ext_phy(dev);
+ 
+ 	return 0;
+ }
+--- a/mt7615/mcu.c
++++ b/mt7615/mcu.c
+@@ -959,7 +959,7 @@
+ 	struct mt76_vif_link *mvif = (struct mt76_vif_link *)vif->drv_priv;
+ 	struct cfg80211_chan_def *chandef = mvif->ctx ?
+ 					    &mvif->ctx->def : &phy->mt76->chandef;
+-	u32 local_cap = phy->mt76->sband_5g.sband.vht_cap.cap;
++	u32 local_cap;
+ 
+ 	if (!is_mt7615(&dev->mt76) || !dev->txbf_enable || !dev->txbf_hw_ready)
+ 		return false;
+@@ -968,9 +968,19 @@
+ 	    vif->type != NL80211_IFTYPE_STATION)
+ 		return false;
+ 
+-	if (!chandef->chan || chandef->chan->band != NL80211_BAND_5GHZ)
++	if (!chandef->chan)
+ 		return false;
+ 
++	if (chandef->chan->band == NL80211_BAND_5GHZ) {
++		local_cap = phy->mt76->sband_5g.sband.vht_cap.cap;
++	} else if (chandef->chan->band == NL80211_BAND_2GHZ &&
++		   phy->mt76->cap.has_vht_2g &&
++		   !(phy == &dev->phy && mt7615_ext_phy(dev))) {
++		local_cap = phy->mt76->sband_2g.sband.vht_cap.cap;
++	} else {
++		return false;
++	}
++
+ 	if (hweight8(phy->mt76->chainmask) < 2)
+ 		return false;
+ 
+@@ -986,8 +995,12 @@
+ mt7615_mcu_sta_bfer_tlv(struct mt7615_phy *phy, struct sk_buff *skb,
+ 			struct ieee80211_vif *vif, struct ieee80211_sta *sta)
+ {
++	struct mt76_vif_link *mvif = (struct mt76_vif_link *)vif->drv_priv;
++	struct cfg80211_chan_def *chandef = mvif->ctx ?
++					    &mvif->ctx->def : &phy->mt76->chandef;
+ 	struct ieee80211_sta_vht_cap *pc = &sta->deflink.vht_cap;
+-	struct ieee80211_sta_vht_cap *vc = &phy->mt76->sband_5g.sband.vht_cap;
++	struct ieee80211_sta_vht_cap *vc;
++	enum nl80211_band band;
+ 	struct mt7615_sta_rec_bf *bf;
+ 	struct tlv *tlv;
+ 	static const u8 matrix[4][4] = {
+@@ -1003,6 +1016,10 @@
+ 	if (!mt7615_is_ebf_supported(phy, vif, sta))
+ 		return false;
+ 
++	band = chandef->chan->band;
++	vc = (band == NL80211_BAND_2GHZ) ? &phy->mt76->sband_2g.sband.vht_cap :
++					   &phy->mt76->sband_5g.sband.vht_cap;
++
+ 	tlv = mt76_connac_mcu_add_tlv(skb, STA_REC_BF, sizeof(*bf));
+ 	bf = (struct mt7615_sta_rec_bf *)tlv;
+ 
+@@ -1010,7 +1027,9 @@
+ 	sts = FIELD_GET(IEEE80211_VHT_CAP_BEAMFORMEE_STS_MASK, pc->cap);
+ 	snd_dim = FIELD_GET(IEEE80211_VHT_CAP_SOUNDING_DIMENSIONS_MASK, vc->cap);
+ 	nss_mcs = mt7615_mcu_get_sta_nss(le16_to_cpu(pc->vht_mcs.rx_mcs_map));
+-	bw = min_t(u8, sta->deflink.bandwidth, IEEE80211_STA_RX_BW_160);
++	bw = min_t(u8, sta->deflink.bandwidth,
++		   band == NL80211_BAND_2GHZ ? IEEE80211_STA_RX_BW_40 :
++					       IEEE80211_STA_RX_BW_160);
+ 
+ 	bf->pfmu = 0;
+ 	bf->su_mu = 0;
+@@ -2324,8 +2343,8 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	/* DBDC 切换经固件确认后，将 MT7615 单个硬件 BF 引擎同步绑定到 5 GHz band 1 */
+-	if (ext_phy && is_mt7615(&dev->mt76) &&
++	/* DBDC 切换经固件确认后，将 MT7615 单个硬件 BF 引擎绑定至 5 GHz band 1（退出时回绑 band 0） */
++	if (is_mt7615(&dev->mt76) &&
+ 	    dev->txbf_enable && dev->txbf_hw_ready) {
+ 		struct {
+ 			u8 action;
+@@ -2337,7 +2356,7 @@
+ 			.action = MT7615_BF_MOD_EN_CTRL,
+ 			.bf_num = 1,
+ 			.bf_bitmap = BIT(0),
+-			.bf_sel = { 1 },
++			.bf_sel = { ext_phy ? 1 : 0 },
+ 		};
+ 
+ 		ret = mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(TXBF_ACTION),
+@@ -2347,8 +2366,10 @@
+ 				   "failed to bind DBDC BF module: %d\n", ret);
+ 			dev->txbf_hw_ready = false;
+ 			dev->txbf_enable = false;
++			mt7615_mcu_txbf_sync_sounding(dev);
+ 			mt7615_set_stream_vht_txbf_caps(&dev->phy);
+-			mt7615_set_stream_vht_txbf_caps(ext_phy);
++			if (ext_phy)
++				mt7615_set_stream_vht_txbf_caps(ext_phy);
+ 		}
+ 	}
+ 
