@@ -24,6 +24,23 @@
 	};
 };
 
+/* 用户决策 ea7500-optimal-defaults-20261217 Q4-C：在保留完整只读原厂 NAND 归档的前提下，回收原厂 alt_kernel/alt_rootfs/sysdiag/syscfg（86 MiB）并入主槽 OpenWrt 大 UBI（122 MiB = 0x580000..0x7f80000，末 4 块 0x7f80000..0x8000000 仍归 mtk_bmt BBT），同时将 bmt-remap-range 收窄至仅 kernel 分区，令整段 122 MiB UBI 由 UBI 原生坏块机制管理。 */
+&nand {
+	mediatek,bmt-remap-range = <0x180000 0x580000>;
+
+	partitions {
+		partition@580000 {
+			label = "ubi";
+			reg = <0x580000 0x7a00000>;
+		};
+
+		/delete-node/ partition@2980000;
+		/delete-node/ partition@2d80000;
+		/delete-node/ partition@5180000;
+		/delete-node/ partition@5280000;
+	};
+};
+
 /* 阶段 3（按部署地注入原厂 SingleSKU 功率表）：构建时经 DTS_CPPFLAGS 传入，不把单一国家码写死在源码树里（AGENTS.md#worldwide-deployment）。 */
 #ifdef HOMEIOT_POWER_LIMITS_2G_DTSI
 &pcie0 {

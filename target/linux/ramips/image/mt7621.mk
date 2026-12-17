@@ -2130,6 +2130,8 @@ define Device/linksys_ea7500-v2
   DEVICE_MODEL := EA7500
   DEVICE_VARIANT := v2
   LINKSYS_HWNAME := EA7500v2
+  DEVICE_COMPAT_VERSION := 2.0
+  DEVICE_COMPAT_MESSAGE := EA7500 v2 已回收原厂 86 MiB 分区并入 122 MiB 大 UBI（0x580000..0x7f80000），从旧 36 MiB 布局升级前须先擦净 mtd7..10 或经 factory/initramfs 迁移
 endef
 TARGET_DEVICES += linksys_ea7500-v2
 
