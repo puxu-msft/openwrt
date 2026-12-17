@@ -1,0 +1,514 @@
+From: homeiot <homeiot@local>
+Subject: [PATCH] net: ethernet: mtk_eth_soc: netsys v1 PPE 到无线接口（HIT_BIND_FORCE_CPU）硬件转发
+
+在无 WED 硬件的 MT7621（netsys v1）上，借鉴原厂 hw_nat PpeHitBindForceToCpuHandler
+机制，打通 WAN -> Wi-Fi 的 PPE 硬件 NAT 卸载路径：
+1. mtk_flow_set_output_device() 接受非桥接、无 VLAN/PPPoE 封装的无线出口
+   （dev->dev.type->name == "wlan"），将 FOE 条目写为 PSE_ADMA_PORT (0) 且保持
+   MTK_FOE_IB2_PSE_QOS = 0（绕过 QDMA 直送 PDMA RX），在 ext_dev_lock 内校验
+   NETREG_REGISTERED 并 dev_hold() 登记至 ext_devs[]，同时记录 ext_if 与 ifindex 代际；
+2. mtk_poll_rx() 对 MTK_PPE_CPU_REASON_HIT_BIND_FORCE_CPU (0x16) 将 mac 置 0
+   （避免 SPORT=4 被提前丢弃），并在 eth_type_trans() 前通过 RCU O(1) 取出目标
+   无线口，将 PPE 硅片已完成 L2/L3/L4 NAT、校验和改写与 DSA/VLAN 剥离的帧直接
+   dev_queue_xmit() 交无线驱动发送（目标口无效时安全丢弃，不回落 WAN）；
+3. 经对称 netdevice_notifier 在 NETDEV_UNREGISTER 时清理 ext_devs[] 与 ext_ifindex[]、
+   失效对应硬件 FOE 槽位、synchronize_net() 后成对 dev_put()（mtk_ppe_deinit 同样清理）；
+   仅在 set_state=true 真实失效硬件槽位时清零 foe_ext_if[]，避免误伤槽位复用他流；
+   热路径统计采用无锁 percpu u64_stats_sync，于 debugfs ppe0/ext_stats 暴露命中与丢包计数。
+
+diff -ruN a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c	2026-12-18 03:17:44.375132570 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c	2026-12-18 03:17:28.785755941 +0800
+@@ -2632,7 +2632,12 @@
+ 			}
+ 		} else if (!MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628) &&
+ 			   !(trxd.rxd4 & RX_DMA_SPECIAL_TAG)) {
+-			mac = RX_DMA_GET_SPORT(trxd.rxd4) - 1;
++			if (unlikely(mtk_is_netsys_v1(eth) &&
++				     FIELD_GET(MTK_RXD4_PPE_CPU_REASON, trxd.rxd4) ==
++				     MTK_PPE_CPU_REASON_HIT_BIND_FORCE_CPU))
++				mac = 0;
++			else
++				mac = RX_DMA_GET_SPORT(trxd.rxd4) - 1;
+ 		}
+ 
+ 		if (unlikely(mac < 0 || mac >= MTK_MAX_DEVS ||
+@@ -2745,6 +2750,13 @@
+ 			rxdcsum = &trxd.rxd4;
+ 		}
+ 
++		if (unlikely(mtk_is_netsys_v1(eth) &&
++			     reason == MTK_PPE_CPU_REASON_HIT_BIND_FORCE_CPU &&
++			     eth->ppe[ppe_idx] && hash < MTK_PPE_ENTRIES)) {
++			mtk_ppe_ext_xmit(eth->ppe[ppe_idx], skb, hash);
++			goto skip_rx;
++		}
++
+ 		if (*rxdcsum & eth->soc->rx.dma_l4_valid)
+ 			skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 		else
+diff -ruN a/drivers/net/ethernet/mediatek/mtk_ppe.c b/drivers/net/ethernet/mediatek/mtk_ppe.c
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.c	2026-12-18 03:17:44.376259460 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.c	2026-12-18 03:17:28.786933860 +0800
+@@ -535,6 +535,7 @@
+ 	hwe->ib1 |= FIELD_PREP(MTK_FOE_IB1_STATE, MTK_FOE_STATE_INVALID);
+ 	dma_wmb();
+ 	mtk_ppe_cache_clear(ppe);
++	WRITE_ONCE(ppe->foe_ext_if[hash], 0);
+ }
+ 
+ /* Invalidate every slot of @entry's bucket bound with @entry's tuple that no
+@@ -591,6 +592,7 @@
+ 		hwe->ib1 |= FIELD_PREP(MTK_FOE_IB1_STATE, MTK_FOE_STATE_INVALID);
+ 		dma_wmb();
+ 		mtk_ppe_cache_clear(ppe);
++		WRITE_ONCE(ppe->foe_ext_if[entry->hash], 0);
+ 	}
+ 	entry->hash = 0xffff;
+ 
+@@ -707,7 +709,7 @@
+ 
+ static void
+ __mtk_foe_entry_commit(struct mtk_ppe *ppe, struct mtk_foe_entry *entry,
+-		       u16 hash)
++		       u16 hash, u8 ext_if)
+ {
+ 	struct mtk_foe_accounting *acct;
+ 	struct mtk_eth *eth = ppe->eth;
+@@ -725,6 +727,7 @@
+ 					 timestamp);
+ 	}
+ 
++	WRITE_ONCE(ppe->foe_ext_if[hash], ext_if);
+ 	hwe = mtk_foe_get_entry(ppe, hash);
+ 	memcpy(&hwe->data, &entry->data, eth->soc->foe_entry_size - sizeof(hwe->ib1));
+ 	wmb();
+@@ -834,7 +837,7 @@
+ 
+ 	*mtk_foe_entry_ib2(ppe->eth, &flow_info->data) = entry->data.bridge.ib2;
+ 
+-	__mtk_foe_entry_commit(ppe, &flow_info->data, hash);
++	__mtk_foe_entry_commit(ppe, &flow_info->data, hash, 0);
+ }
+ 
+ void __mtk_ppe_check_skb(struct mtk_ppe *ppe, struct sk_buff *skb, u16 hash)
+@@ -867,6 +870,15 @@
+ 			continue;
+ 		}
+ 
++		if (entry->ext_if &&
++		    READ_ONCE(ppe->ext_ifindex[entry->ext_if]) != entry->ext_ifindex) {
++			if (entry->hash == hash)
++				entry->hash = 0xffff;
++			entry->ext_if = 0;
++			hlist_del_init(&entry->list);
++			continue;
++		}
++
+ 		/* rebound at another slot: the one it leaves would otherwise
+ 		 * stay bound with nothing recording it
+ 		 */
+@@ -875,7 +887,7 @@
+ 			mtk_foe_entry_unbind_stale(ppe, entry, entry->hash);
+ 
+ 		entry->hash = hash;
+-		__mtk_foe_entry_commit(ppe, &entry->data, hash);
++		__mtk_foe_entry_commit(ppe, &entry->data, hash, entry->ext_if);
+ 		found = true;
+ 	}
+ 
+@@ -946,6 +958,136 @@
+ 	return mtk_ppe_wait_busy(ppe);
+ }
+ 
++int mtk_ppe_ext_dev_get(struct mtk_ppe *ppe, struct net_device *dev)
++{
++	int i, free_idx = -1;
++
++	if (!ppe || !dev)
++		return -EINVAL;
++
++	spin_lock_bh(&ppe->ext_dev_lock);
++	if (READ_ONCE(dev->reg_state) != NETREG_REGISTERED) {
++		spin_unlock_bh(&ppe->ext_dev_lock);
++		return -ENODEV;
++	}
++	for (i = 1; i < MTK_PPE_EXT_DEV_MAX; i++) {
++		struct net_device *cur;
++
++		cur = rcu_dereference_protected(ppe->ext_devs[i],
++						lockdep_is_held(&ppe->ext_dev_lock));
++		if (cur == dev) {
++			spin_unlock_bh(&ppe->ext_dev_lock);
++			return i;
++		}
++		if (!cur && free_idx < 0)
++			free_idx = i;
++	}
++
++	if (free_idx < 0) {
++		spin_unlock_bh(&ppe->ext_dev_lock);
++		return -ENOSPC;
++	}
++
++	dev_hold(dev);
++	WRITE_ONCE(ppe->ext_ifindex[free_idx], dev->ifindex);
++	rcu_assign_pointer(ppe->ext_devs[free_idx], dev);
++	spin_unlock_bh(&ppe->ext_dev_lock);
++	return free_idx;
++}
++
++bool mtk_ppe_ext_xmit(struct mtk_ppe *ppe, struct sk_buff *skb, u16 hash)
++{
++	struct mtk_ppe_ext_stats *stats = this_cpu_ptr(ppe->ext_stats);
++	struct net_device *odev;
++	u8 ext_if;
++
++	ext_if = READ_ONCE(ppe->foe_ext_if[hash]);
++	if (unlikely(!ext_if || ext_if >= MTK_PPE_EXT_DEV_MAX ||
++		     skb->len < ETH_HLEN)) {
++		u64_stats_update_begin(&stats->syncp);
++		stats->drop_pkts++;
++		u64_stats_update_end(&stats->syncp);
++		kfree_skb(skb);
++		return true;
++	}
++
++	rcu_read_lock();
++	odev = rcu_dereference(ppe->ext_devs[ext_if]);
++	if (unlikely(!odev || !netif_running(odev))) {
++		rcu_read_unlock();
++		u64_stats_update_begin(&stats->syncp);
++		stats->drop_pkts++;
++		u64_stats_update_end(&stats->syncp);
++		kfree_skb(skb);
++		return true;
++	}
++
++	skb->dev = odev;
++	skb_reset_mac_header(skb);
++	skb->protocol = eth_hdr(skb)->h_proto;
++	skb_set_network_header(skb, ETH_HLEN);
++	skb_reset_mac_len(skb);
++	skb->ip_summed = CHECKSUM_NONE;
++	u64_stats_update_begin(&stats->syncp);
++	stats->xmit_pkts++;
++	u64_stats_update_end(&stats->syncp);
++	dev_queue_xmit(skb);
++	rcu_read_unlock();
++	return true;
++}
++
++static int mtk_ppe_ext_dev_event(struct notifier_block *nb,
++				 unsigned long event, void *ptr)
++{
++	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
++	struct mtk_ppe *ppe = container_of(nb, struct mtk_ppe, ext_dev_nb);
++	int i, idx = -1;
++	bool cleared = false;
++
++	if (event != NETDEV_UNREGISTER)
++		return NOTIFY_DONE;
++
++	spin_lock_bh(&ppe->ext_dev_lock);
++	for (i = 1; i < MTK_PPE_EXT_DEV_MAX; i++) {
++		struct net_device *cur;
++
++		cur = rcu_dereference_protected(ppe->ext_devs[i],
++						lockdep_is_held(&ppe->ext_dev_lock));
++		if (cur == dev) {
++			RCU_INIT_POINTER(ppe->ext_devs[i], NULL);
++			WRITE_ONCE(ppe->ext_ifindex[i], 0);
++			idx = i;
++			break;
++		}
++	}
++	spin_unlock_bh(&ppe->ext_dev_lock);
++
++	if (idx < 0)
++		return NOTIFY_DONE;
++
++	spin_lock_bh(&ppe_lock);
++	for (i = 0; i < MTK_PPE_ENTRIES; i++) {
++		if (ppe->foe_ext_if[i] == idx) {
++			struct mtk_foe_entry *hwe = mtk_foe_get_entry(ppe, i);
++
++			hwe->ib1 &= ~MTK_FOE_IB1_STATE;
++			hwe->ib1 |= FIELD_PREP(MTK_FOE_IB1_STATE,
++					       MTK_FOE_STATE_INVALID);
++			WRITE_ONCE(ppe->foe_ext_if[i], 0);
++			cleared = true;
++		}
++	}
++	if (cleared) {
++		dma_wmb();
++		mtk_ppe_cache_clear(ppe);
++	}
++	spin_unlock_bh(&ppe_lock);
++
++	synchronize_net();
++	dev_put(dev);
++	return NOTIFY_DONE;
++}
++
+ struct mtk_ppe *mtk_ppe_init(struct mtk_eth *eth, void __iomem *base, int index)
+ {
+ 	bool accounting = eth->soc->has_accounting;
+@@ -1005,6 +1147,22 @@
+ 		ppe->acct_table = acct;
+ 	}
+ 
++	spin_lock_init(&ppe->ext_dev_lock);
++	ppe->ext_stats = alloc_percpu(struct mtk_ppe_ext_stats);
++	if (!ppe->ext_stats)
++		goto err_free_l2_flows;
++	{
++		int cpu;
++
++		for_each_possible_cpu(cpu)
++			u64_stats_init(&per_cpu_ptr(ppe->ext_stats, cpu)->syncp);
++	}
++	if (mtk_is_netsys_v1(eth) && !IS_ENABLED(CONFIG_NET_MEDIATEK_SOC_WED)) {
++		ppe->ext_dev_nb.notifier_call = mtk_ppe_ext_dev_event;
++		if (!register_netdevice_notifier(&ppe->ext_dev_nb))
++			ppe->ext_dev_nb_registered = true;
++	}
++
+ 	mtk_ppe_debugfs_init(ppe, index);
+ 
+ 	return ppe;
+@@ -1016,12 +1174,38 @@
+ 
+ void mtk_ppe_deinit(struct mtk_eth *eth)
+ {
+-	int i;
++	int i, j;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(eth->ppe); i++) {
+-		if (!eth->ppe[i])
+-			return;
+-		rhashtable_destroy(&eth->ppe[i]->l2_flows);
++		struct net_device *devs[MTK_PPE_EXT_DEV_MAX] = {};
++		struct mtk_ppe *ppe = eth->ppe[i];
++		bool need_sync = false;
++
++		if (!ppe)
++			continue;
++		if (ppe->ext_dev_nb_registered) {
++			unregister_netdevice_notifier(&ppe->ext_dev_nb);
++			ppe->ext_dev_nb_registered = false;
++		}
++		spin_lock_bh(&ppe->ext_dev_lock);
++		for (j = 1; j < MTK_PPE_EXT_DEV_MAX; j++) {
++			devs[j] = rcu_dereference_protected(ppe->ext_devs[j],
++							    lockdep_is_held(&ppe->ext_dev_lock));
++			if (devs[j]) {
++				RCU_INIT_POINTER(ppe->ext_devs[j], NULL);
++				WRITE_ONCE(ppe->ext_ifindex[j], 0);
++				need_sync = true;
++			}
++		}
++		spin_unlock_bh(&ppe->ext_dev_lock);
++		if (need_sync) {
++			synchronize_net();
++			for (j = 1; j < MTK_PPE_EXT_DEV_MAX; j++)
++				if (devs[j])
++					dev_put(devs[j]);
++		}
++		free_percpu(ppe->ext_stats);
++		rhashtable_destroy(&ppe->l2_flows);
+ 	}
+ }
+ 
+@@ -1032,6 +1216,7 @@
+ 
+ 	memset(ppe->foe_table, 0,
+ 	       MTK_PPE_ENTRIES * ppe->eth->soc->foe_entry_size);
++	memset(ppe->foe_ext_if, 0, sizeof(ppe->foe_ext_if));
+ 
+ 	if (!IS_ENABLED(CONFIG_SOC_MT7621))
+ 		return;
+@@ -1191,6 +1376,7 @@
+ 		hwe->ib1 = FIELD_PREP(MTK_FOE_IB1_STATE,
+ 				      MTK_FOE_STATE_INVALID);
+ 	}
++	memset(ppe->foe_ext_if, 0, sizeof(ppe->foe_ext_if));
+ 
+ 	mtk_ppe_cache_enable(ppe, false);
+ 
+diff -ruN a/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c b/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c	2026-12-18 03:17:44.377205849 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c	2026-12-18 03:17:28.787960848 +0800
+@@ -181,6 +181,43 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(mtk_ppe_debugfs_foe_bind);
+ 
++static int
++mtk_ppe_debugfs_ext_stats_show(struct seq_file *m, void *private)
++{
++	struct mtk_ppe *ppe = m->private;
++	u64 xmit_pkts = 0, drop_pkts = 0;
++	int i, cpu;
++
++	for_each_possible_cpu(cpu) {
++		const struct mtk_ppe_ext_stats *stats =
++			per_cpu_ptr(ppe->ext_stats, cpu);
++		u64 xmit, drop;
++		unsigned int start;
++
++		do {
++			start = u64_stats_fetch_begin(&stats->syncp);
++			xmit = stats->xmit_pkts;
++			drop = stats->drop_pkts;
++		} while (u64_stats_fetch_retry(&stats->syncp, start));
++
++		xmit_pkts += xmit;
++		drop_pkts += drop;
++	}
++
++	seq_printf(m, "ext_xmit_pkts: %llu\n", xmit_pkts);
++	seq_printf(m, "ext_drop_pkts: %llu\n", drop_pkts);
++	rcu_read_lock();
++	for (i = 1; i < MTK_PPE_EXT_DEV_MAX; i++) {
++		struct net_device *dev = rcu_dereference(ppe->ext_devs[i]);
++
++		if (dev)
++			seq_printf(m, "ext_if[%d]: %s\n", i, dev->name);
++	}
++	rcu_read_unlock();
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(mtk_ppe_debugfs_ext_stats);
++
+ int mtk_ppe_debugfs_init(struct mtk_ppe *ppe, int index)
+ {
+ 	struct dentry *root;
+@@ -190,6 +227,7 @@
+ 	root = debugfs_create_dir(ppe->dirname, NULL);
+ 	debugfs_create_file("entries", S_IRUGO, root, ppe, &mtk_ppe_debugfs_foe_all_fops);
+ 	debugfs_create_file("bind", S_IRUGO, root, ppe, &mtk_ppe_debugfs_foe_bind_fops);
++	debugfs_create_file("ext_stats", S_IRUGO, root, ppe, &mtk_ppe_debugfs_ext_stats_fops);
+ 
+ 	return 0;
+ }
+diff -ruN a/drivers/net/ethernet/mediatek/mtk_ppe.h b/drivers/net/ethernet/mediatek/mtk_ppe.h
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.h	2026-12-18 03:17:44.378449021 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.h	2026-12-18 03:17:28.788961804 +0800
+@@ -7,6 +7,7 @@
+ #include <linux/kernel.h>
+ #include <linux/bitfield.h>
+ #include <linux/rhashtable.h>
++#include <linux/u64_stats_sync.h>
+ 
+ #define MTK_PPE_ENTRIES_SHIFT		4
+ #define MTK_PPE_ENTRIES			(1024 << MTK_PPE_ENTRIES_SHIFT)
+@@ -300,6 +301,8 @@
+ 	u8 type;
+ 	s8 wed_index;
+ 	u8 ppe_index;
++	u8 ext_if;
++	int ext_ifindex;
+ 	u16 hash;
+ 	struct mtk_foe_entry data;
+ 	struct rhash_head node;
+@@ -322,6 +325,13 @@
+ 	u64	packets;
+ };
+ 
++#define MTK_PPE_EXT_DEV_MAX		32
++struct mtk_ppe_ext_stats {
++	u64 xmit_pkts;
++	u64 drop_pkts;
++	struct u64_stats_sync syncp;
++};
++
+ struct mtk_ppe {
+ 	struct mtk_eth *eth;
+ 	struct device *dev;
+@@ -342,8 +352,19 @@
+ 	struct rhashtable l2_flows;
+ 
+ 	void *acct_table;
++
++	u8 foe_ext_if[MTK_PPE_ENTRIES];
++	struct net_device __rcu *ext_devs[MTK_PPE_EXT_DEV_MAX];
++	int ext_ifindex[MTK_PPE_EXT_DEV_MAX];
++	spinlock_t ext_dev_lock;
++	struct notifier_block ext_dev_nb;
++	bool ext_dev_nb_registered;
++	struct mtk_ppe_ext_stats __percpu *ext_stats;
+ };
+ 
++int mtk_ppe_ext_dev_get(struct mtk_ppe *ppe, struct net_device *dev);
++bool mtk_ppe_ext_xmit(struct mtk_ppe *ppe, struct sk_buff *skb, u16 hash);
++
+ struct mtk_ppe *mtk_ppe_init(struct mtk_eth *eth, void __iomem *base, int index);
+ 
+ void mtk_ppe_deinit(struct mtk_eth *eth);
+diff -ruN a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c	2026-12-18 03:17:44.380186779 +0800
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c	2026-12-18 03:17:28.789939044 +0800
+@@ -188,9 +188,10 @@
+ }
+ 
+ static int
+-mtk_flow_set_output_device(struct mtk_eth *eth, struct mtk_foe_entry *foe,
+-			   struct net_device *dev, const u8 *dest_mac,
+-			   int *wed_index)
++mtk_flow_set_output_device(struct mtk_eth *eth, struct mtk_ppe *ppe,
++			   struct mtk_foe_entry *foe, struct net_device *dev,
++			   const u8 *dest_mac, int offload_type,
++			   bool has_l2_encap, int *wed_index, u8 *ext_if)
+ {
+ 	struct mtk_wdma_info info = {};
+ 	int pse_port, dsa_port, queue;
+@@ -227,7 +228,18 @@
+ 		pse_port = PSE_GDM2_PORT;
+ 	else if (dev == eth->netdev[2])
+ 		pse_port = PSE_GDM3_PORT;
+-	else
++	else if (mtk_is_netsys_v1(eth) && !IS_ENABLED(CONFIG_NET_MEDIATEK_SOC_WED) &&
++		 ppe && offload_type != MTK_PPE_PKT_TYPE_BRIDGE &&
++		 !has_l2_encap && dev->dev.type && dev->dev.type->name &&
++		 !strcmp(dev->dev.type->name, "wlan")) {
++		int id = mtk_ppe_ext_dev_get(ppe, dev);
++
++		if (id < 0)
++			return id;
++		*ext_if = id;
++		pse_port = PSE_ADMA_PORT; /* FQOS=0 -> PDMA RX HIT_BIND_FORCE_CPU */
++		goto out;
++	} else
+ 		return -EOPNOTSUPP;
+ 
+ 	if (dsa_port >= 0) {
+@@ -275,6 +287,7 @@
+ 	struct mtk_flow_entry *entry;
+ 	int offload_type = 0;
+ 	int wed_index = -1;
++	u8 ext_if = 0;
+ 	u16 addr_type = 0;
+ 	u8 l4proto = 0;
+ 	int err = 0;
+@@ -480,8 +493,10 @@
+ 	if (data.pppoe.num == 1)
+ 		mtk_foe_entry_set_pppoe(eth, &foe, data.pppoe.sid);
+ 
+-	err = mtk_flow_set_output_device(eth, &foe, odev, data.eth.h_dest,
+-					 &wed_index);
++	err = mtk_flow_set_output_device(eth, eth->ppe[ppe_index], &foe, odev,
++					 data.eth.h_dest, offload_type,
++					 data.vlan.num || data.pppoe.num,
++					 &wed_index, &ext_if);
+ 	if (err)
+ 		return err;
+ 
+@@ -496,6 +511,8 @@
+ 	memcpy(&entry->data, &foe, sizeof(entry->data));
+ 	entry->wed_index = wed_index;
+ 	entry->ppe_index = ppe_index;
++	entry->ext_if = ext_if;
++	entry->ext_ifindex = ext_if ? odev->ifindex : 0;
+ 
+ 	err = mtk_foe_entry_commit(eth->ppe[entry->ppe_index], entry);
+ 	if (err < 0)
