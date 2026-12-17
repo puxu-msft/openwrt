@@ -129,7 +129,7 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
 +		mac->tbf_pending_handle = 0;
 +		mac->tbf_pending_rate_bytes_ps = 0;
 +		mtk_qdma_apply_tbf_locked(eth, mac);
-+	} else if (mac->tbf_enabled && mac->tbf_handle != qopt->handle) {
++	} else if (mac->tbf_enabled) {
 +		mac->tbf_enabled = false;
 +		mac->tbf_handle = 0;
 +		mac->tbf_rate_bytes_ps = 0;

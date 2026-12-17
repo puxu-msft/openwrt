@@ -1,0 +1,338 @@
+From: homeiot <homeiot@local>
+Subject: [PATCH] net: dsa: mt7530: 移植 TBF 硬件端口出口限速卸载并加固根 qdisc 生命周期与特性同步
+
+基于上游 Linux 6.13 提交 2e570cd187e3（"net: dsa: mt7530: Add TBF qdisc offload support"），
+为 MT7530 / MT7531 / MT7621 DSA 用户口（如 EA7500 v2 的 lan1..lan4）接入硬件端口出口令牌桶
+限速（ERLCR_P 0x1040 + 0x100*port、GERLCR 0x10e0），同时覆盖交换机纯二层转发、PPE 硬件转发
+与 CPU/Wi-Fi 经口发出的全部出口流量，并补齐以下生命周期与边界保护：
+1. 仅对 DSA 用户口与 TC_H_ROOT 根 qdisc 生效；按精确 rate_kbps = div_u64(rate_bytes_ps, 125)
+   与 32 kbps 步进 cir = rate_kbps >> 5 编码，校验 cir ∈ [1, 65535]（32 kbps..2,097,151 kbps）；
+   原地 change 传入越界速率时因 sch_tbf 忽略返回值，保留既有有效硬件限速而非 fail-open 清零；
+2. 联合处理 TC_SETUP_QDISC_TBF 与 TC_SETUP_ROOT_QDISC（TC_ROOT_GRAFT）：新 handle 暂存至
+   TC_ROOT_GRAFT 原子提交，非待提交 TBF 的任何 TC_ROOT_GRAFT（含同 handle 替换为其他 qdisc）
+   一律清理硬件限速；
+3. 注册 netdevice_notifier 监听 NETDEV_FEAT_CHANGE：用户执行 ethtool -K lanX hw-tc-offload off
+   时即时清零 ERLCR_P 与端口状态，避免出现无法经 tc qdisc del 清除的僵尸硬件限速；
+4. 在 mt7530_setup() 与 mt7531_setup_common() 端口初始化循环显式清零 ERLCR_P 与 tbf_* 状态。
+
+--- a/drivers/net/dsa/mt7530.h
++++ b/drivers/net/dsa/mt7530.h
+@@ -248,6 +248,19 @@
+ #define  AGE_UNIT_MAX			0xfff
+ #define  AGE_UNIT(x)			(AGE_UNIT_MASK & (x))
+ 
++/* Registers for egress rate limit control */
++#define MT753X_ERLCR_P(x)		(0x1040 + ((x) * 0x100))
++#define  ERLCR_CIR_MASK			GENMASK(31, 16)
++#define  ERLCR_EN_MASK			BIT(15)
++#define  ERLCR_EXP_MASK			GENMASK(11, 8)
++#define  ERLCR_TBF_MODE_MASK		BIT(7)
++#define  ERLCR_MANT_MASK		GENMASK(6, 0)
++
++#define MT753X_GERLCR			0x10e0
++#define  EGR_BC_MASK			GENMASK(7, 0)
++#define  EGR_BC_CRC			0x4	/* crc */
++#define  EGR_BC_CRC_IPG_PREAMBLE	0x18	/* crc + ipg + preamble */
++
+ /* Register for port STP state control */
+ #define MT7530_SSP_P(x)			(0x2000 + ((x) * 0x100))
+ #define  FID_PST(fid, state)		(((state) & 0x3) << ((fid) * 2))
+@@ -735,6 +747,12 @@
+ 	u32 pm;
+ 	u16 pvid;
+ 	struct phylink_pcs *sgmii_pcs;
++	bool tbf_enabled;
++	u32 tbf_handle;
++	u64 tbf_rate_bytes_ps;
++	bool tbf_pending_valid;
++	u32 tbf_pending_handle;
++	u64 tbf_pending_rate_bytes_ps;
+ };
+ 
+ /* Port 5 mode definitions of the MT7530 switch */
+@@ -842,6 +860,7 @@
+ 	int (*create_sgmii)(struct mt7530_priv *priv);
+ 	u8 active_cpu_ports;
+ 	struct mdio_device *mdiodev;
++	struct notifier_block netdev_notifier;
+ };
+ 
+ struct mt7530_hw_vlan_entry {
+--- a/drivers/net/dsa/mt7530.c
++++ b/drivers/net/dsa/mt7530.c
+@@ -20,6 +20,8 @@
+ #include <linux/gpio/consumer.h>
+ #include <linux/gpio/driver.h>
+ #include <net/dsa.h>
++#include <net/pkt_cls.h>
++#include <net/sch_generic.h>
+ 
+ #include "mt7530.h"
+ 
+@@ -2492,6 +2494,14 @@
+ 		/* Enable consistent egress tag */
+ 		mt7530_rmw(priv, MT7530_PVC_P(i), PVC_EG_TAG_MASK,
+ 			   PVC_EG_TAG(MT7530_VLAN_EG_CONSISTENT));
++
++		mt7530_write(priv, MT753X_ERLCR_P(i), 0);
++		priv->ports[i].tbf_enabled = false;
++		priv->ports[i].tbf_handle = 0;
++		priv->ports[i].tbf_rate_bytes_ps = 0;
++		priv->ports[i].tbf_pending_valid = false;
++		priv->ports[i].tbf_pending_handle = 0;
++		priv->ports[i].tbf_pending_rate_bytes_ps = 0;
+ 	}
+ 
+ 	/* Allow mirroring frames received on the local port (monitor port). */
+@@ -2615,6 +2625,14 @@
+ 		/* Enable consistent egress tag */
+ 		mt7530_rmw(priv, MT7530_PVC_P(i), PVC_EG_TAG_MASK,
+ 			   PVC_EG_TAG(MT7530_VLAN_EG_CONSISTENT));
++
++		mt7530_write(priv, MT753X_ERLCR_P(i), 0);
++		priv->ports[i].tbf_enabled = false;
++		priv->ports[i].tbf_handle = 0;
++		priv->ports[i].tbf_rate_bytes_ps = 0;
++		priv->ports[i].tbf_pending_valid = false;
++		priv->ports[i].tbf_pending_handle = 0;
++		priv->ports[i].tbf_pending_rate_bytes_ps = 0;
+ 	}
+ 
+ 	/* Allow mirroring frames received on the local port (monitor port). */
+@@ -3184,6 +3202,197 @@
+ 	mt7530_rmw(priv, MT753X_MFC, MT7530_CPU_EN | MT7530_CPU_PORT_MASK, val);
+ }
+ 
++static void mt753x_apply_tbf(struct mt7530_priv *priv, int port)
++{
++	struct mt7530_port *p = &priv->ports[port];
++	u64 rate_kbps, cir;
++	u32 val, tick;
++
++	if (!p->tbf_enabled) {
++		mt7530_write(priv, MT753X_ERLCR_P(port), 0);
++		return;
++	}
++
++	rate_kbps = div_u64(p->tbf_rate_bytes_ps, 125ULL);
++	cir = rate_kbps >> 5;
++	if (!cir || cir > FIELD_MAX(ERLCR_CIR_MASK)) {
++		mt7530_write(priv, MT753X_ERLCR_P(port), 0);
++		return;
++	}
++
++	mt7530_rmw(priv, MT753X_GERLCR, EGR_BC_MASK,
++		   EGR_BC_CRC_IPG_PREAMBLE);
++
++	/* 大于 10 Mbps 时 tick=1/32 ms（exp=2），否则 tick=1 ms（exp=7） */
++	tick = rate_kbps > 10000 ? 2 : 7;
++	val = FIELD_PREP(ERLCR_CIR_MASK, cir) |
++	      ERLCR_EN_MASK |
++	      FIELD_PREP(ERLCR_EXP_MASK, tick) |
++	      ERLCR_TBF_MODE_MASK |
++	      FIELD_PREP(ERLCR_MANT_MASK, 0xf);
++	mt7530_write(priv, MT753X_ERLCR_P(port), val);
++}
++
++static void mt753x_clear_port_tbf(struct mt7530_priv *priv, int port)
++{
++	struct mt7530_port *p = &priv->ports[port];
++
++	p->tbf_pending_valid = false;
++	p->tbf_pending_handle = 0;
++	p->tbf_pending_rate_bytes_ps = 0;
++	if (p->tbf_enabled) {
++		p->tbf_enabled = false;
++		p->tbf_handle = 0;
++		p->tbf_rate_bytes_ps = 0;
++		mt753x_apply_tbf(priv, port);
++	}
++}
++
++static int mt753x_netdev_event(struct notifier_block *nb, unsigned long event,
++			       void *ptr)
++{
++	struct mt7530_priv *priv = container_of(nb, struct mt7530_priv,
++						netdev_notifier);
++	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
++	int port;
++
++	if (event != NETDEV_FEAT_CHANGE || !priv->ds ||
++	    (dev->features & NETIF_F_HW_TC))
++		return NOTIFY_DONE;
++
++	for (port = 0; port < priv->ds->num_ports; port++) {
++		struct dsa_port *dp;
++
++		if (!dsa_is_user_port(priv->ds, port))
++			continue;
++		dp = dsa_to_port(priv->ds, port);
++		if (dp && dp->user == dev) {
++			mt753x_clear_port_tbf(priv, port);
++			break;
++		}
++	}
++
++	return NOTIFY_DONE;
++}
++
++static int mt753x_tc_setup_root_qdisc(struct dsa_switch *ds, int port,
++				      struct tc_root_qopt_offload *qopt)
++{
++	struct mt7530_priv *priv = ds->priv;
++	struct mt7530_port *p;
++
++	if (!dsa_is_user_port(ds, port))
++		return -EOPNOTSUPP;
++
++	if (qopt->command != TC_ROOT_GRAFT || qopt->ingress)
++		return 0;
++
++	p = &priv->ports[port];
++	if (p->tbf_pending_valid && p->tbf_pending_handle == qopt->handle) {
++		p->tbf_enabled = true;
++		p->tbf_handle = p->tbf_pending_handle;
++		p->tbf_rate_bytes_ps = p->tbf_pending_rate_bytes_ps;
++		p->tbf_pending_valid = false;
++		p->tbf_pending_handle = 0;
++		p->tbf_pending_rate_bytes_ps = 0;
++		mt753x_apply_tbf(priv, port);
++	} else if (p->tbf_enabled) {
++		/* 任何非待提交 TBF 的根替换（含同 handle 换为 pfifo/fq_codel）均清除硬件限速 */
++		mt753x_clear_port_tbf(priv, port);
++	}
++
++	return 0;
++}
++
++static int mt753x_tc_setup_qdisc_tbf(struct dsa_switch *ds, int port,
++				     struct tc_tbf_qopt_offload *qopt)
++{
++	struct mt7530_priv *priv = ds->priv;
++	struct mt7530_port *p;
++	struct dsa_port *dp;
++	struct net_device *dev;
++	struct Qdisc *root_q;
++	u64 rate_bytes_ps, rate_kbps, cir;
++
++	if (!dsa_is_user_port(ds, port) || qopt->parent != TC_H_ROOT)
++		return -EOPNOTSUPP;
++
++	p = &priv->ports[port];
++	dp = dsa_to_port(ds, port);
++	dev = dp->user;
++
++	switch (qopt->command) {
++	case TC_TBF_REPLACE:
++		if (!qopt->handle)
++			return -EINVAL;
++		rate_bytes_ps = qopt->replace_params.rate.rate_bytes_ps;
++		rate_kbps = div_u64(rate_bytes_ps, 125ULL);
++		cir = rate_kbps >> 5;
++		if (!cir || cir > FIELD_MAX(ERLCR_CIR_MASK)) {
++			if (p->tbf_pending_valid &&
++			    p->tbf_pending_handle == qopt->handle) {
++				p->tbf_pending_valid = false;
++				p->tbf_pending_handle = 0;
++				p->tbf_pending_rate_bytes_ps = 0;
++			}
++			if (dev)
++				netdev_warn_once(dev,
++						 "mt7530 hw TBF rate %llu kbps out of range [32, 2097151]\n",
++						 rate_kbps);
++			return -EINVAL;
++		}
++
++		root_q = dev ? rtnl_dereference(dev->qdisc) : NULL;
++		if (root_q && root_q->handle == qopt->handle) {
++			p->tbf_enabled = true;
++			p->tbf_handle = qopt->handle;
++			p->tbf_rate_bytes_ps = rate_bytes_ps;
++			mt753x_apply_tbf(priv, port);
++		} else {
++			p->tbf_pending_valid = true;
++			p->tbf_pending_handle = qopt->handle;
++			p->tbf_pending_rate_bytes_ps = rate_bytes_ps;
++		}
++		return 0;
++
++	case TC_TBF_DESTROY:
++		if (p->tbf_pending_valid &&
++		    p->tbf_pending_handle == qopt->handle) {
++			p->tbf_pending_valid = false;
++			p->tbf_pending_handle = 0;
++			p->tbf_pending_rate_bytes_ps = 0;
++		}
++		if (dev && READ_ONCE(dev->reg_state) >= NETREG_UNREGISTERING &&
++		    p->tbf_enabled && p->tbf_handle == qopt->handle) {
++			p->tbf_enabled = false;
++			p->tbf_handle = 0;
++			p->tbf_rate_bytes_ps = 0;
++			mt753x_apply_tbf(priv, port);
++		}
++		return 0;
++
++	case TC_TBF_STATS:
++		return (p->tbf_enabled && p->tbf_handle == qopt->handle) ?
++		       0 : -EOPNOTSUPP;
++
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static int mt753x_setup_tc(struct dsa_switch *ds, int port,
++			   enum tc_setup_type type, void *type_data)
++{
++	switch (type) {
++	case TC_SETUP_QDISC_TBF:
++		return mt753x_tc_setup_qdisc_tbf(ds, port, type_data);
++	case TC_SETUP_ROOT_QDISC:
++		return mt753x_tc_setup_root_qdisc(ds, port, type_data);
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
+ static int mt7988_setup(struct dsa_switch *ds)
+ {
+ 	struct mt7530_priv *priv = ds->priv;
+@@ -3230,6 +3405,7 @@
+ 	.get_mac_eee		= mt753x_get_mac_eee,
+ 	.set_mac_eee		= mt753x_set_mac_eee,
+ 	.conduit_state_change	= mt753x_conduit_state_change,
++	.port_setup_tc		= mt753x_setup_tc,
+ };
+ EXPORT_SYMBOL_GPL(mt7530_switch_ops);
+ 
+@@ -3312,6 +3488,7 @@
+ mt7530_probe_common(struct mt7530_priv *priv)
+ {
+ 	struct device *dev = priv->dev;
++	int ret;
+ 
+ 	priv->ds = devm_kzalloc(dev, sizeof(*priv->ds), GFP_KERNEL);
+ 	if (!priv->ds)
+@@ -3337,6 +3514,13 @@
+ 	mutex_init(&priv->reg_mutex);
+ 	dev_set_drvdata(dev, priv);
+ 
++	priv->netdev_notifier.notifier_call = mt753x_netdev_event;
++	ret = register_netdevice_notifier(&priv->netdev_notifier);
++	if (ret) {
++		mutex_destroy(&priv->reg_mutex);
++		return ret;
++	}
++
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(mt7530_probe_common);
+@@ -3344,6 +3528,8 @@
+ void
+ mt7530_remove_common(struct mt7530_priv *priv)
+ {
++	unregister_netdevice_notifier(&priv->netdev_notifier);
++
+ 	if (priv->irq)
+ 		mt7530_free_irq(priv);
+ 
