@@ -1,0 +1,22 @@
+From: homeiot <homeiot@local>
+Subject: [PATCH] wifi: mt76: mt7615: 不再对 MT7663 误通告 VHT160/80+80 能力
+
+mt7615_cap_dbdc_disable() 原先无条件给所有由 mt7615 驱动接管的芯片置
+IEEE80211_VHT_CAP_SHORT_GI_160 与 IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_160_80PLUS80MHZ。
+但 MT7663E（2x2，如 GS2107 phy1）硅片最高仅支持 80 MHz：实机 mon160 正负对照
+证实其切到 160 MHz 后完全收不到空口信标（80 MHz 2 s 收 100 包 vs 160 MHz 0 包），
+导致作为 STA 关联 160 MHz AP 时在 Auth 前即被 mac80211 切至 160 MHz 而致聋。
+现仅对 is_mt7615() 置位 160 MHz 能力，不影响 MT7615N 且彻底消除 MT7663 误通告。
+
+--- a/mt7615/init.c
++++ b/mt7615/init.c
+@@ -712,7 +712,8 @@
+ mt7615_cap_dbdc_disable(struct mt7615_dev *dev)
+ {
+ 	mt7615_mutex_acquire(dev);
+-	dev->mphy.sband_5g.sband.vht_cap.cap |=
++	if (is_mt7615(&dev->mt76))
++		dev->mphy.sband_5g.sband.vht_cap.cap |=
+ 			IEEE80211_VHT_CAP_SHORT_GI_160 |
+ 			IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_160_80PLUS80MHZ;
+ 	dev->mphy.antenna_mask = dev->chainmask;
