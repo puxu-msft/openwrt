@@ -48,7 +48,7 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  #include <net/dst_metadata.h>
  #include <net/gso.h>
  #include <net/checksum.h>
-@@ -876,6 +877,177 @@
+@@ -876,6 +877,178 @@
  	mtk_w32(eth, val, soc->reg_map->qdma.qtx_sch + ofs);
  }
  
@@ -178,7 +178,8 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
 +
 +		root_q = rtnl_dereference(dev->qdisc);
 +		spin_lock_bh(&eth->page_lock);
-+		if (root_q && root_q->handle == qopt->handle) {
++		if (root_q && root_q->handle == qopt->handle &&
++		    !strcmp(root_q->ops->id, "tbf")) {
 +			mac->tbf_enabled = true;
 +			mac->tbf_handle = qopt->handle;
 +			mac->tbf_rate_bytes_ps = rate_bytes_ps;
