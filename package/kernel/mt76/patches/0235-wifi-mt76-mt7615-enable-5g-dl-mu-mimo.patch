@@ -1,0 +1,1130 @@
+From: HomeIoT <homeiot@local>
+Subject: [PATCH] wifi: mt76: mt7615: enable 5G DL MU-MIMO (802.11ac Wave 2)
+
+在 MT7615 5 GHz 射频上实现完整的 802.11ac Wave 2 下行 MU-MIMO：
+- 当 5 GHz 射频开启 txbf_enable 与 mu_enable 且发送链 >= 2 时，通告 VHT
+  MU-Beamformer / MU-Beamformee 能力，并仅对 AP 模式下支持 MU-Beamformee
+  的 5 GHz 客户端置 su_mu=1 与 ndp_rate=7（严格隔离 AP+STA 场景与非 MT7615 芯片）；
+- 开源 mt7615 运行于 V1 主机 minstrel_ht 模式（无 CR4 固件 RA 全卸载，N9 MURA
+  不会自主建组），因此在 5 GHz 同一 phy 上关联 2–4 个 MU-Beamformee 客户端时，
+  由主机按该 phy 实际 chainmask 空间流预算通过 EXT_CMD_ID_MU_MIMO (0x40) 下发
+  MU_PROFILE / MU_CLUSTER / MU_GROUP 表项（覆盖 2/3/4 用户组合、逐条检查 MCU 返回值、
+  失败完整回滚并经 txbf_work 重试），随后向活跃组成员发送标准 IEEE 802.11ac
+  VHT Group ID Management Action 帧（Category 21, Action 1，建组时及首条任意 TID
+  TX BA 建立时各发一次，切回 SU 或移出前 4 站时发清零 GID 帧）并切入 N9 周期
+  MU_PERIODIC_SOUNDING；2.4G / 纯 SU 站点保持即时同步零延迟；
+- 暴露 mu_enable debugfs 开关（仅停口可切换，原子回滚，默认对 MT7615 开启）
+  及 txbf_stats 硬件 WF_MU / WF_MIB 观测项，并在 set_antenna 变链时重同步。
+
+---
+--- a/mt7615/mt7615.h
++++ b/mt7615/mt7615.h
+@@ -147,6 +147,12 @@
+ 
+ 	u8 rate_probe;
+ 	bool ebf;
++	bool mu;
++	bool mu_grouped;
++	bool mu_gid_ba_sent;
++	u8 mu_nss;
++	u8 mu_membership[WLAN_MEMBERSHIP_LEN];
++	u8 mu_position[WLAN_USER_POSITION_LEN];
+ };
+ 
+ struct mt7615_vif {
+@@ -305,9 +311,14 @@
+ 	bool txbf_enable;
+ 	bool txbf_hw_ready;
+ 	bool txbf_sounding_active;
++	bool mu_enable;
++	bool mu_groups_active;
++	u8 mu_group_cnt;
++	u8 mu_profile_cnt;
+ 	u8 txbf_snd_retries;
+ 	u16 txbf_rr_cursor;
+ 	DECLARE_BITMAP(txbf_sta_mask, MT7615_WTBL_SIZE);
++	DECLARE_BITMAP(mu_sta_mask, MT7615_WTBL_SIZE);
+ 	struct delayed_work txbf_work;
+ 	atomic64_t txs_total;
+ 	atomic64_t txs_ebf;
+@@ -530,7 +541,9 @@
+ int mt7615_mcu_get_temperature(struct mt7615_dev *dev);
+ int mt7615_mcu_set_thermal_protect(struct mt7615_dev *dev);
+ int mt7615_txbf_configure_locked(struct mt7615_dev *dev, bool en);
++int mt7615_mu_configure_locked(struct mt7615_dev *dev, bool en);
+ int mt7615_mcu_set_txbf(struct mt7615_dev *dev, bool enable);
++int mt7615_mcu_set_mu_enable(struct mt7615_dev *dev, bool enable);
+ int mt7615_mcu_txbf_sync_sounding(struct mt7615_dev *dev);
+ void mt7615_txbf_work(struct work_struct *work);
+ void mt7615_set_stream_vht_txbf_caps(struct mt7615_phy *phy);
+--- a/mt7615/mcu.h
++++ b/mt7615/mcu.h
+@@ -250,8 +250,23 @@
+ enum {
+ 	MT7615_BF_SU_SOUNDING = 0,
+ 	MT7615_BF_SU_PERIODIC_SOUNDING = 2,
++	MT7615_BF_MU_PERIODIC_SOUNDING = 3,
+ };
+ 
++#define MT7615_MCU_EXT_CMD_MU_MIMO \
++	(MCU_CMD(EXT_CID) | FIELD_PREP(__MCU_CMD_FIELD_EXT_ID, 0x40))
++
++enum {
++	MT7615_MU_SET_ENABLE = 0,
++	MT7615_MU_SET_MUPROFILE_ENTRY = 2,
++	MT7615_MU_SET_GROUP_TBL_ENTRY = 4,
++	MT7615_MU_SET_CLUSTER_TBL_ENTRY = 6,
++	MT7615_MU_SET_TRIGGER_SND = 36,
++};
++
++#define MT7615_MU_MAX_USERS		4
++#define MT7615_MU_MAX_GROUPS		11
++
+ #define MT7615_BF_OFDM_24M_RATE		9
+ #define MT7615_BF_SND_PERIOD_MS		200
+ #define MT7615_BF_SND_MAX_RETRIES	3
+--- a/mt7615/init.c
++++ b/mt7615/init.c
+@@ -610,12 +610,14 @@
+ }
+ 
+ static void
+-mt7615_apply_vht_txbf_caps(u32 *cap, int sts, bool enable)
++mt7615_apply_vht_txbf_caps(u32 *cap, int sts, bool enable, bool mu_en)
+ {
+ 	*cap &= ~(IEEE80211_VHT_CAP_SOUNDING_DIMENSIONS_MASK |
+ 		  IEEE80211_VHT_CAP_BEAMFORMEE_STS_MASK |
+ 		  IEEE80211_VHT_CAP_SU_BEAMFORMER_CAPABLE |
+-		  IEEE80211_VHT_CAP_SU_BEAMFORMEE_CAPABLE);
++		  IEEE80211_VHT_CAP_SU_BEAMFORMEE_CAPABLE |
++		  IEEE80211_VHT_CAP_MU_BEAMFORMER_CAPABLE |
++		  IEEE80211_VHT_CAP_MU_BEAMFORMEE_CAPABLE);
+ 
+ 	if (sts < 1 || !enable)
+ 		return;
+@@ -625,12 +627,16 @@
+ 	 */
+ 	*cap |= IEEE80211_VHT_CAP_SU_BEAMFORMEE_CAPABLE |
+ 		FIELD_PREP(IEEE80211_VHT_CAP_BEAMFORMEE_STS_MASK, 3);
++	if (mu_en)
++		*cap |= IEEE80211_VHT_CAP_MU_BEAMFORMEE_CAPABLE;
+ 
+ 	if (sts < 2)
+ 		return;
+ 
+ 	*cap |= IEEE80211_VHT_CAP_SU_BEAMFORMER_CAPABLE |
+ 		FIELD_PREP(IEEE80211_VHT_CAP_SOUNDING_DIMENSIONS_MASK, sts - 1);
++	if (mu_en)
++		*cap |= IEEE80211_VHT_CAP_MU_BEAMFORMER_CAPABLE;
+ }
+ 
+ void mt7615_set_stream_vht_txbf_caps(struct mt7615_phy *phy)
+@@ -645,14 +651,16 @@
+ 	sts = hweight8(phy->mt76->chainmask);
+ 
+ 	if (phy->mt76->cap.has_5ghz) {
++		bool mu_5g = dev->txbf_enable && dev->mu_enable;
++
+ 		mt7615_apply_vht_txbf_caps(&phy->mt76->sband_5g.sband.vht_cap.cap,
+-					   sts, dev->txbf_enable);
++					   sts, dev->txbf_enable, mu_5g);
+ 
+ 		/* 若 mac80211 kmemdup 了 wiphy->bands[band] 副本，需同步更新以保证视图一致 */
+ 		wiphy_sband = phy->mt76->hw->wiphy->bands[NL80211_BAND_5GHZ];
+ 		if (wiphy_sband && wiphy_sband != &phy->mt76->sband_5g.sband)
+ 			mt7615_apply_vht_txbf_caps(&wiphy_sband->vht_cap.cap,
+-						   sts, dev->txbf_enable);
++						   sts, dev->txbf_enable, mu_5g);
+ 	}
+ 
+ 	if (phy->mt76->cap.has_2ghz && phy->mt76->cap.has_vht_2g) {
+@@ -660,11 +668,11 @@
+ 		bool en_2g = dev->txbf_enable && !mt7615_ext_phy(dev);
+ 
+ 		mt7615_apply_vht_txbf_caps(&phy->mt76->sband_2g.sband.vht_cap.cap,
+-					   sts, en_2g);
++					   sts, en_2g, false);
+ 		wiphy_sband = phy->mt76->hw->wiphy->bands[NL80211_BAND_2GHZ];
+ 		if (wiphy_sband && wiphy_sband != &phy->mt76->sband_2g.sband)
+ 			mt7615_apply_vht_txbf_caps(&wiphy_sband->vht_cap.cap,
+-						   sts, en_2g);
++						   sts, en_2g, false);
+ 	}
+ }
+ EXPORT_SYMBOL_GPL(mt7615_set_stream_vht_txbf_caps);
+@@ -689,6 +697,40 @@
+ }
+ EXPORT_SYMBOL_GPL(mt7615_txbf_configure_locked);
+ 
++int mt7615_mu_configure_locked(struct mt7615_dev *dev, bool en)
++{
++	struct mt7615_phy *ext_phy = mt7615_ext_phy(dev);
++	bool prev = dev->mu_enable;
++	int ret = 0;
++
++	if (!is_mt7615(&dev->mt76))
++		return -EOPNOTSUPP;
++
++	if (dev->txbf_hw_ready && !READ_ONCE(dev->thermal_latched)) {
++		ret = mt7615_mcu_set_mu_enable(dev, dev->txbf_enable && en);
++		if (ret)
++			return ret;
++	}
++
++	dev->mu_enable = en;
++	if (dev->txbf_hw_ready) {
++		ret = mt7615_mcu_txbf_sync_sounding(dev);
++		if (ret) {
++			dev->mu_enable = prev;
++			if (!READ_ONCE(dev->thermal_latched))
++				mt7615_mcu_set_mu_enable(dev,
++							 dev->txbf_enable && prev);
++			return ret;
++		}
++	}
++	mt7615_set_stream_vht_txbf_caps(&dev->phy);
++	if (ext_phy)
++		mt7615_set_stream_vht_txbf_caps(ext_phy);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(mt7615_mu_configure_locked);
++
+ static void
+ mt7615_cap_dbdc_enable(struct mt7615_dev *dev)
+ {
+@@ -978,9 +1020,11 @@
+ 	dev->txbf_enable = is_mt7615(&dev->mt76);
+ 	dev->txbf_hw_ready = false;
+ 	dev->txbf_sounding_active = false;
++	dev->mu_enable = is_mt7615(&dev->mt76);
+ 	dev->txbf_snd_retries = 0;
+ 	dev->txbf_rr_cursor = 0;
+ 	bitmap_zero(dev->txbf_sta_mask, MT7615_WTBL_SIZE);
++	bitmap_zero(dev->mu_sta_mask, MT7615_WTBL_SIZE);
+ 	INIT_DELAYED_WORK(&dev->txbf_work, mt7615_txbf_work);
+ 	atomic64_set(&dev->txs_total, 0);
+ 	atomic64_set(&dev->txs_ebf, 0);
+--- a/mt7615/main.c
++++ b/mt7615/main.c
+@@ -1157,6 +1157,8 @@
+ 
+ 	mt76_set_stream_caps(phy->mt76, true);
+ 	mt7615_set_stream_vht_txbf_caps(phy);
++	if (is_mt7615(&dev->mt76) && dev->txbf_hw_ready)
++		mt7615_mcu_txbf_sync_sounding(dev);
+ 
+ 	mt7615_mutex_release(dev);
+ 
+--- a/mt7615/mcu.c
++++ b/mt7615/mcu.c
+@@ -866,6 +866,11 @@
+ 				     MCU_EXT_CMD(BSS_INFO_UPDATE), true);
+ }
+ 
++static void
++mt7615_mu_send_gid_action(struct mt7615_dev *dev, u16 wcid_idx,
++			  const u8 membership[WLAN_MEMBERSHIP_LEN],
++			  const u8 position[WLAN_USER_POSITION_LEN]);
++
+ static int
+ mt7615_mcu_wtbl_tx_ba(struct mt7615_dev *dev,
+ 		      struct ieee80211_ampdu_params *params,
+@@ -897,8 +902,18 @@
+ 
+ 	mt76_connac_mcu_sta_ba_tlv(skb, params, enable, true);
+ 
+-	return mt76_mcu_skb_send_msg(&dev->mt76, skb,
+-				     MCU_EXT_CMD(STA_REC_UPDATE), true);
++	err = mt76_mcu_skb_send_msg(&dev->mt76, skb,
++				    MCU_EXT_CMD(STA_REC_UPDATE), true);
++	/* 在首条 TX BA 建立（必然位于 4-way 握手完成后，不限 TID）时向活跃组成员补发一次 VHT GID Action 帧 */
++	if (!err && enable && is_mt7615(&dev->mt76) &&
++	    dev->mu_groups_active && msta->mu_grouped && !msta->mu_gid_ba_sent) {
++		msta->mu_gid_ba_sent = true;
++		mt7615_mu_send_gid_action(dev, msta->wcid.idx,
++					  msta->mu_membership,
++					  msta->mu_position);
++	}
++
++	return err;
+ }
+ 
+ static int
+@@ -993,7 +1008,8 @@
+ 
+ static bool
+ mt7615_mcu_sta_bfer_tlv(struct mt7615_phy *phy, struct sk_buff *skb,
+-			struct ieee80211_vif *vif, struct ieee80211_sta *sta)
++			struct ieee80211_vif *vif, struct ieee80211_sta *sta,
++			bool *is_mu)
+ {
+ 	struct mt76_vif_link *mvif = (struct mt76_vif_link *)vif->drv_priv;
+ 	struct cfg80211_chan_def *chandef = mvif->ctx ?
+@@ -1011,8 +1027,10 @@
+ 	};
+ 	static const u8 bw_mult[4] = { 0, 1, 2, 2 };
+ 	u8 tx_ant, sts, snd_dim, nss_mcs, bw;
++	bool mu_cap = false;
+ 
+ 	BUILD_BUG_ON(sizeof(*bf) != 36);
++	*is_mu = false;
+ 
+ 	if (!mt7615_is_ebf_supported(phy, vif, sta))
+ 		return false;
+@@ -1020,6 +1038,11 @@
+ 	band = chandef->chan->band;
+ 	vc = (band == NL80211_BAND_2GHZ) ? &phy->mt76->sband_2g.sband.vht_cap :
+ 					   &phy->mt76->sband_5g.sband.vht_cap;
++	if (vif->type == NL80211_IFTYPE_AP &&
++	    band == NL80211_BAND_5GHZ && phy->dev->mu_enable &&
++	    (vc->cap & IEEE80211_VHT_CAP_MU_BEAMFORMER_CAPABLE) &&
++	    (pc->cap & IEEE80211_VHT_CAP_MU_BEAMFORMEE_CAPABLE))
++		mu_cap = true;
+ 
+ 	tlv = mt76_connac_mcu_add_tlv(skb, STA_REC_BF, sizeof(*bf));
+ 	bf = (struct mt7615_sta_rec_bf *)tlv;
+@@ -1033,11 +1056,11 @@
+ 					       IEEE80211_STA_RX_BW_160);
+ 
+ 	bf->pfmu = 0;
+-	bf->su_mu = 0;
++	bf->su_mu = mu_cap ? 1 : 0;
+ 	bf->bf_cap = 1;
+ 	bf->sounding_phy = MT_PHY_TYPE_OFDM;
+ 	bf->ndpa_rate = MT7615_BF_OFDM_24M_RATE;
+-	bf->ndp_rate = 0;
++	bf->ndp_rate = mu_cap ? 7 : 0;
+ 	bf->rept_poll_rate = MT7615_BF_OFDM_24M_RATE;
+ 	bf->tx_mode = MT_PHY_TYPE_VHT;
+ 	bf->nrow = min_t(u8, min_t(u8, snd_dim, sts), tx_ant);
+@@ -1052,9 +1075,491 @@
+ 	bf->ibf_ncol = bf->ncol;
+ 	bf->ibf_nrow = tx_ant;
+ 
++	*is_mu = mu_cap;
+ 	return true;
+ }
+ 
++int mt7615_mcu_set_mu_enable(struct mt7615_dev *dev, bool enable)
++{
++	struct {
++		__le32 cmd;
++		u8 enable;
++	} __packed req = {
++		.cmd = cpu_to_le32(MT7615_MU_SET_ENABLE),
++		.enable = enable ? 1 : 0,
++	};
++
++	if (!is_mt7615(&dev->mt76))
++		return 0;
++
++	return mt76_mcu_send_msg(&dev->mt76, MT7615_MCU_EXT_CMD_MU_MIMO,
++				 &req, sizeof(req), false);
++}
++EXPORT_SYMBOL_GPL(mt7615_mcu_set_mu_enable);
++
++static int
++mt7615_mcu_mu_set_profile(struct mt7615_dev *dev, u8 idx, bool valid,
++			  u8 wcid, u8 ba_mask)
++{
++	struct {
++		__le32 cmd;
++		u8 index;
++		u8 valid;
++		u8 ba_mask;
++		u8 wlan_idx;
++	} __packed req = {
++		.cmd = cpu_to_le32(MT7615_MU_SET_MUPROFILE_ENTRY),
++		.index = idx,
++		.valid = valid ? 1 : 0,
++		.ba_mask = ba_mask & 0xf,
++		.wlan_idx = wcid,
++	};
++
++	return mt76_mcu_send_msg(&dev->mt76, MT7615_MCU_EXT_CMD_MU_MIMO,
++				 &req, sizeof(req), false);
++}
++
++static int
++mt7615_mcu_mu_set_cluster(struct mt7615_dev *dev, u8 idx,
++			  const u8 membership[WLAN_MEMBERSHIP_LEN],
++			  const u8 position[WLAN_USER_POSITION_LEN])
++{
++	struct {
++		__le32 cmd;
++		u8 index;
++		u8 rsv[3];
++		__le32 member[2];
++		__le32 pos[4];
++	} __packed req = {
++		.cmd = cpu_to_le32(MT7615_MU_SET_CLUSTER_TBL_ENTRY),
++		.index = idx,
++	};
++	int i;
++
++	for (i = 0; i < 2; i++)
++		req.member[i] = cpu_to_le32(get_unaligned_le32(membership + i * 4));
++	for (i = 0; i < 4; i++)
++		req.pos[i] = cpu_to_le32(get_unaligned_le32(position + i * 4));
++
++	return mt76_mcu_send_msg(&dev->mt76, MT7615_MCU_EXT_CMD_MU_MIMO,
++				 &req, sizeof(req), false);
++}
++
++static int
++mt7615_mcu_mu_set_group(struct mt7615_dev *dev, u32 idx, u8 num_user, u8 bw,
++			u8 ns_mask, const u8 pfid[4], bool used, bool disable,
++			u8 init_mcs)
++{
++	struct {
++		__le32 cmd;
++		__le32 index;
++		u8 flags;
++		u8 pfid[4];
++		u8 sgi;
++		u8 used;
++		u8 disable;
++		u8 init_mcs[2];
++		u8 dmcs[2];
++	} __packed req = {
++		.cmd = cpu_to_le32(MT7615_MU_SET_GROUP_TBL_ENTRY),
++		.index = cpu_to_le32(idx),
++		.flags = (num_user & 3) | ((bw & 3) << 2) | ((ns_mask & 0xf) << 4),
++		.sgi = 1,
++		.used = used ? 1 : 0,
++		.disable = disable ? 1 : 0,
++		.init_mcs = {
++			(init_mcs & 0xf) | ((init_mcs & 0xf) << 4),
++			(init_mcs & 0xf) | ((init_mcs & 0xf) << 4),
++		},
++	};
++
++	if (pfid)
++		memcpy(req.pfid, pfid, sizeof(req.pfid));
++
++	return mt76_mcu_send_msg(&dev->mt76, MT7615_MCU_EXT_CMD_MU_MIMO,
++				 &req, sizeof(req), false);
++}
++
++static int
++mt7615_mcu_mu_trigger_snd(struct mt7615_dev *dev)
++{
++	struct {
++		__le32 cmd;
++		__le16 rsv;
++	} __packed req = {
++		.cmd = cpu_to_le32(MT7615_MU_SET_TRIGGER_SND),
++	};
++
++	return mt76_mcu_send_msg(&dev->mt76, MT7615_MCU_EXT_CMD_MU_MIMO,
++				 &req, sizeof(req), false);
++}
++
++static void
++mt7615_mu_send_gid_action(struct mt7615_dev *dev, u16 wcid_idx,
++			  const u8 membership[WLAN_MEMBERSHIP_LEN],
++			  const u8 position[WLAN_USER_POSITION_LEN])
++{
++	struct ieee80211_mgmt *mgmt;
++	struct ieee80211_tx_info *info;
++	struct ieee80211_sta *sta, *tx_sta = NULL;
++	struct ieee80211_vif *vif;
++	struct mt7615_sta *msta;
++	struct mt76_wcid *wcid;
++	struct mt76_phy *mphy;
++	struct sk_buff *skb;
++	enum nl80211_band band;
++	int len;
++
++	len = offsetof(struct ieee80211_mgmt, u.action.u.vht_group_notif) +
++	      sizeof(mgmt->u.action.u.vht_group_notif);
++	skb = dev_alloc_skb(len + 64);
++	if (!skb)
++		return;
++	skb_reserve(skb, 32);
++
++	rcu_read_lock();
++	wcid = mt76_wcid_ptr(dev, wcid_idx);
++	if (!wcid || !wcid->sta || wcid->phy_idx >= __MT_MAX_BAND)
++		goto out_free;
++
++	mphy = dev->mt76.phys[wcid->phy_idx];
++	if (!mphy || !mphy->chandef.chan)
++		goto out_free;
++
++	msta = container_of(wcid, struct mt7615_sta, wcid);
++	if (!msta->vif)
++		goto out_free;
++
++	sta = container_of((void *)msta, struct ieee80211_sta, drv_priv);
++	vif = container_of((void *)msta->vif, struct ieee80211_vif, drv_priv);
++	if (vif->type != NL80211_IFTYPE_AP)
++		goto out_free;
++
++	band = mphy->chandef.chan->band;
++	mgmt = skb_put_zero(skb, len);
++	mgmt->frame_control = cpu_to_le16(IEEE80211_FTYPE_MGMT |
++					  IEEE80211_STYPE_ACTION);
++	ether_addr_copy(mgmt->da, sta->addr);
++	ether_addr_copy(mgmt->sa, vif->addr);
++	ether_addr_copy(mgmt->bssid, vif->bss_conf.bssid);
++	mgmt->u.action.category = WLAN_CATEGORY_VHT;
++	mgmt->u.action.u.vht_group_notif.action_code =
++		WLAN_VHT_ACTION_GROUPID_MGMT;
++	memcpy(mgmt->u.action.u.vht_group_notif.membership,
++	       membership, WLAN_MEMBERSHIP_LEN);
++	memcpy(mgmt->u.action.u.vht_group_notif.position,
++	       position, WLAN_USER_POSITION_LEN);
++
++	skb->priority = 7;
++	skb_set_queue_mapping(skb, IEEE80211_AC_VO);
++
++	/* ieee80211_tx_prepare_skb 返回 false 时已消费或释放 skb（如 PS 队列缓冲），调用方不得再次释放 */
++	if (!ieee80211_tx_prepare_skb(mphy->hw, vif, skb, band, &tx_sta)) {
++		rcu_read_unlock();
++		return;
++	}
++
++	info = IEEE80211_SKB_CB(skb);
++	info->flags |= IEEE80211_TX_CTL_NO_CCK_RATE;
++	info->control.flags |= IEEE80211_TX_CTRL_DONT_USE_RATE_MASK;
++
++	mt76_tx(mphy, tx_sta, wcid, skb);
++	rcu_read_unlock();
++	return;
++
++out_free:
++	rcu_read_unlock();
++	dev_kfree_skb_any(skb);
++}
++
++static int mt7615_mcu_mu_clear_tables(struct mt7615_dev *dev,
++				      bool send_clear_gid)
++{
++	static const u8 zero_mem[WLAN_MEMBERSHIP_LEN] = {};
++	static const u8 zero_pos[WLAN_USER_POSITION_LEN] = {};
++	u8 clear_wcids[MT7615_MU_MAX_USERS] = {};
++	u8 clear_cnt = 0;
++	unsigned long idx;
++	int i, ret = 0, err;
++
++	if (dev->mu_groups_active) {
++		rcu_read_lock();
++		for_each_set_bit(idx, dev->mu_sta_mask, MT7615_WTBL_SIZE) {
++			struct mt76_wcid *wcid = mt76_wcid_ptr(dev, idx);
++			struct mt7615_sta *msta;
++
++			if (!wcid || !wcid->sta)
++				continue;
++			msta = container_of(wcid, struct mt7615_sta, wcid);
++			if (!msta->mu_grouped)
++				continue;
++			msta->mu_grouped = false;
++			msta->mu_gid_ba_sent = false;
++			memset(msta->mu_membership, 0, WLAN_MEMBERSHIP_LEN);
++			memset(msta->mu_position, 0, WLAN_USER_POSITION_LEN);
++			if (send_clear_gid && clear_cnt < MT7615_MU_MAX_USERS)
++				clear_wcids[clear_cnt++] = idx;
++		}
++		rcu_read_unlock();
++
++		for (i = 0; i < clear_cnt; i++)
++			mt7615_mu_send_gid_action(dev, clear_wcids[i],
++						  zero_mem, zero_pos);
++	}
++
++	if (!dev->mu_groups_active && !dev->mu_group_cnt && !dev->mu_profile_cnt)
++		return 0;
++
++	for (i = 0; i < dev->mu_group_cnt; i++) {
++		err = mt7615_mcu_mu_set_group(dev, i, 0, 0, 0, NULL,
++					      false, true, 0);
++		if (err && !ret)
++			ret = err;
++	}
++	for (i = 0; i < dev->mu_profile_cnt; i++) {
++		err = mt7615_mcu_mu_set_cluster(dev, i, zero_mem, zero_pos);
++		if (err && !ret)
++			ret = err;
++		err = mt7615_mcu_mu_set_profile(dev, i, false, 0, 0);
++		if (err && !ret)
++			ret = err;
++	}
++
++	dev->mu_groups_active = false;
++	if (!ret || !dev->txbf_hw_ready) {
++		dev->mu_group_cnt = 0;
++		dev->mu_profile_cnt = 0;
++	}
++
++	return ret;
++}
++
++static int
++mt7615_mu_add_group(struct mt7615_dev *dev, u8 *grp_idx,
++		    const u8 *members, u8 n_u, const u8 *nss_arr,
++		    const u8 *bw_arr, u8 tx_streams,
++		    u8 mem[][WLAN_MEMBERSHIP_LEN],
++		    u8 pos[][WLAN_USER_POSITION_LEN])
++{
++	u8 pfid[4] = {};
++	u8 ns_mask = 0, bw = IEEE80211_STA_RX_BW_80;
++	u8 streams = n_u, gid, u, g = *grp_idx;
++	int ret;
++
++	if (g >= MT7615_MU_MAX_GROUPS)
++		return 0;
++
++	/* IEEE 802.11-2016 §9.4.1.45：GID 0/63 保留作 SU，MU 有效编号为 1..62，对应位图 bit 1..62 */
++	gid = g + 1;
++	for (u = 0; u < n_u; u++) {
++		u8 k = members[u];
++
++		pfid[u] = k;
++		bw = min_t(u8, bw, bw_arr[k]);
++		if (nss_arr[k] >= 2 && streams + 1 <= tx_streams) {
++			ns_mask |= BIT(u);
++			streams++;
++		}
++		mem[k][gid / 8] |= BIT(gid % 8);
++		pos[k][gid / 4] |= (u & 3) << (2 * (gid % 4));
++	}
++
++	ret = mt7615_mcu_mu_set_group(dev, g, n_u - 1, bw, ns_mask, pfid,
++				      true, false, 7);
++	if (ret)
++		return ret;
++
++	*grp_idx = g + 1;
++	return 0;
++}
++
++/* 开源 mt7615 运行在 V1 主机 minstrel_ht 模式下，N9 内部 MURA 不会自主建组；
++ * 当 5 GHz 同一 phy 上存在 2–4 个 AP 关联的 MU-Beamformee 站点时，由主机下发 WF_MU
++ * Profile/Cluster/Group 表项、发送标准 VHT Group ID Management Action 帧，并切入周期
++ * MU_PERIODIC_SOUNDING；返回值 >0 表示 MU 组就绪，0 表示回落 SU，<0 表示 MCU 下发失败。
++ */
++static int mt7615_mcu_mu_sync_groups(struct mt7615_dev *dev,
++				     u8 wlan_idx[MT7615_MU_MAX_USERS],
++				     u8 *sta_cnt)
++{
++	static const u8 zero_mem[WLAN_MEMBERSHIP_LEN] = {};
++	static const u8 zero_pos[WLAN_USER_POSITION_LEN] = {};
++	u8 nss_arr[MT7615_MU_MAX_USERS] = {};
++	u8 bw_arr[MT7615_MU_MAX_USERS] = {};
++	u8 mem[MT7615_MU_MAX_USERS][WLAN_MEMBERSHIP_LEN] = {};
++	u8 pos[MT7615_MU_MAX_USERS][WLAN_USER_POSITION_LEN] = {};
++	u8 evict_wcids[MT7615_MU_MAX_USERS] = {};
++	u8 evict_cnt = 0, cnt = 0, grp_cnt = 0, tx_streams = 0;
++	u8 old_profile_cnt = dev->mu_profile_cnt;
++	u8 old_group_cnt = dev->mu_group_cnt;
++	int target_phy_idx = -1;
++	unsigned long idx;
++	int i, j, l, ret;
++
++	*sta_cnt = 0;
++	if (!dev->mu_enable)
++		return mt7615_mcu_mu_clear_tables(dev, true);
++
++	rcu_read_lock();
++	for_each_set_bit(idx, dev->mu_sta_mask, MT7615_WTBL_SIZE) {
++		struct mt76_wcid *wcid = mt76_wcid_ptr(dev, idx);
++		struct mt7615_sta *msta;
++		struct ieee80211_sta *sta;
++		struct mt76_phy *mphy;
++
++		if (!wcid || !wcid->sta || wcid->phy_idx >= __MT_MAX_BAND)
++			continue;
++		msta = container_of(wcid, struct mt7615_sta, wcid);
++		if (!msta->mu)
++			continue;
++
++		mphy = dev->mt76.phys[wcid->phy_idx];
++		if (!mphy)
++			continue;
++		if (target_phy_idx < 0) {
++			target_phy_idx = wcid->phy_idx;
++			tx_streams = hweight8(mphy->chainmask);
++		} else if (wcid->phy_idx != target_phy_idx) {
++			continue;
++		}
++
++		if (cnt < MT7615_MU_MAX_USERS) {
++			sta = container_of((void *)msta, struct ieee80211_sta,
++					   drv_priv);
++			wlan_idx[cnt] = idx;
++			nss_arr[cnt] = clamp_t(u8, msta->mu_nss, 1, 2);
++			bw_arr[cnt] = min_t(u8, sta->deflink.bandwidth,
++					    IEEE80211_STA_RX_BW_80);
++			cnt++;
++		} else if (msta->mu_grouped &&
++			   evict_cnt < MT7615_MU_MAX_USERS) {
++			evict_wcids[evict_cnt++] = idx;
++		}
++	}
++	rcu_read_unlock();
++
++	if (cnt < 2 || tx_streams < 2)
++		return mt7615_mcu_mu_clear_tables(dev, true);
++
++	ret = mt7615_mcu_set_mu_enable(dev, true);
++	if (ret)
++		goto err_clear;
++
++	for (i = 0; i < cnt; i++) {
++		ret = mt7615_mcu_mu_set_profile(dev, i, true, wlan_idx[i], 0xf);
++		if (ret)
++			goto err_clear;
++	}
++	for (i = cnt; i < old_profile_cnt; i++) {
++		ret = mt7615_mcu_mu_set_cluster(dev, i, zero_mem, zero_pos);
++		if (ret)
++			goto err_clear;
++		ret = mt7615_mcu_mu_set_profile(dev, i, false, 0, 0);
++		if (ret)
++			goto err_clear;
++	}
++
++	/* 所有 2 用户组合（GID 1..6） */
++	for (i = 0; i < cnt; i++) {
++		for (j = i + 1; j < cnt; j++) {
++			u8 m[2] = { i, j };
++
++			ret = mt7615_mu_add_group(dev, &grp_cnt, m, 2, nss_arr,
++						  bw_arr, tx_streams, mem, pos);
++			if (ret)
++				goto err_clear;
++		}
++	}
++	/* 3 用户组合（GID 7..10） */
++	if (cnt >= 3 && tx_streams >= 3) {
++		for (i = 0; i < cnt; i++) {
++			for (j = i + 1; j < cnt; j++) {
++				for (l = j + 1; l < cnt; l++) {
++					u8 m[3] = { i, j, l };
++
++					ret = mt7615_mu_add_group(dev, &grp_cnt,
++								  m, 3, nss_arr,
++								  bw_arr,
++								  tx_streams,
++								  mem, pos);
++					if (ret)
++						goto err_clear;
++				}
++			}
++		}
++	}
++	/* 4 用户组合（GID 11） */
++	if (cnt == 4 && tx_streams >= 4) {
++		u8 m[4] = { 0, 1, 2, 3 };
++
++		ret = mt7615_mu_add_group(dev, &grp_cnt, m, 4, nss_arr,
++					  bw_arr, tx_streams, mem, pos);
++		if (ret)
++			goto err_clear;
++	}
++
++	for (i = grp_cnt; i < old_group_cnt; i++) {
++		ret = mt7615_mcu_mu_set_group(dev, i, 0, 0, 0, NULL,
++					      false, true, 0);
++		if (ret)
++			goto err_clear;
++	}
++
++	for (i = 0; i < cnt; i++) {
++		ret = mt7615_mcu_mu_set_cluster(dev, i, mem[i], pos[i]);
++		if (ret)
++			goto err_clear;
++	}
++
++	/* 全部硬件表项下发成功后再提交软件状态并向成员站发送 GID Action 帧 */
++	dev->mu_profile_cnt = cnt;
++	dev->mu_group_cnt = grp_cnt;
++	dev->mu_groups_active = true;
++
++	rcu_read_lock();
++	for_each_set_bit(idx, dev->mu_sta_mask, MT7615_WTBL_SIZE) {
++		struct mt76_wcid *wcid = mt76_wcid_ptr(dev, idx);
++		struct mt7615_sta *msta;
++
++		if (!wcid || !wcid->sta)
++			continue;
++		msta = container_of(wcid, struct mt7615_sta, wcid);
++		msta->mu_grouped = false;
++		msta->mu_gid_ba_sent = false;
++	}
++	for (i = 0; i < cnt; i++) {
++		struct mt76_wcid *wcid = mt76_wcid_ptr(dev, wlan_idx[i]);
++
++		if (wcid && wcid->sta) {
++			struct mt7615_sta *msta =
++				container_of(wcid, struct mt7615_sta, wcid);
++
++			memcpy(msta->mu_membership, mem[i],
++			       WLAN_MEMBERSHIP_LEN);
++			memcpy(msta->mu_position, pos[i],
++			       WLAN_USER_POSITION_LEN);
++			msta->mu_grouped = true;
++			msta->mu_gid_ba_sent = false;
++		}
++	}
++	rcu_read_unlock();
++
++	for (i = 0; i < evict_cnt; i++)
++		mt7615_mu_send_gid_action(dev, evict_wcids[i],
++					  zero_mem, zero_pos);
++	for (i = 0; i < cnt; i++)
++		mt7615_mu_send_gid_action(dev, wlan_idx[i], mem[i], pos[i]);
++
++	*sta_cnt = cnt;
++	return 1;
++
++err_clear:
++	dev->mu_profile_cnt = max_t(u8, old_profile_cnt, cnt);
++	dev->mu_group_cnt = max_t(u8, old_group_cnt, grp_cnt);
++	mt7615_mcu_mu_clear_tables(dev, true);
++	return ret;
++}
++
+ static int
+ mt7615_mcu_txbf_send_snd(struct mt7615_dev *dev, u8 action, u8 snd_mode,
+ 			 u8 sta_num, const u8 wlan_idx[4], u32 period_ms)
+@@ -1092,9 +1597,9 @@
+ 			 msecs_to_jiffies(MT7615_BF_SND_PERIOD_MS));
+ }
+ 
+-/* 开源 mt7615 不下发固件 RA（STA_REC_RA），因此 N9 的 BF_PROCESSING 不会自主触发 sounding：
+- * 0 站时停发；1–4 站交由 N9 固件周期 SU_PERIODIC_SOUNDING（零主机唤醒）；>4 站由 delayed_work
+- * 每次按 4 站轮转触发单次 SU_SOUNDING。调用方须已持有 dev->mt76.mutex；命令失败时保留真实固件状态并有界重试。
++/* 开源 mt7615 不下发固件 RA，因此按站点数由主机统一调度 sounding：
++ * 0 站时停发并清 MU 表；1–4 站时若有 >=2 个 5 GHz MU-Beamformee 则建组并切入 N9 周期
++ * MU_PERIODIC_SOUNDING，否则走 SU_PERIODIC_SOUNDING（零主机唤醒）；>4 站按 4 站轮转 SU_SOUNDING。
+  */
+ int mt7615_mcu_txbf_sync_sounding(struct mt7615_dev *dev)
+ {
+@@ -1111,6 +1616,9 @@
+ 	    READ_ONCE(dev->thermal_removing) ||
+ 	    READ_ONCE(dev->thermal_latched) || !n) {
+ 		cancel_delayed_work(&dev->txbf_work);
++		mt7615_mcu_mu_clear_tables(dev, dev->txbf_hw_ready &&
++					   !READ_ONCE(dev->thermal_removing) &&
++					   !READ_ONCE(dev->thermal_latched));
+ 		if (dev->txbf_sounding_active) {
+ 			ret = mt7615_mcu_txbf_send_snd(dev, MT7615_BF_SOUNDING_OFF,
+ 						       0, 0, NULL, 0);
+@@ -1128,8 +1636,41 @@
+ 
+ 	if (n <= 4) {
+ 		u8 cnt = 0;
++		int mu_ret;
+ 
+ 		cancel_delayed_work(&dev->txbf_work);
++		mu_ret = mt7615_mcu_mu_sync_groups(dev, wlan_idx, &cnt);
++		if (mu_ret < 0) {
++			mt7615_txbf_schedule_retry(dev);
++			return mu_ret;
++		}
++		if (dev->txbf_sounding_active) {
++			ret = mt7615_mcu_txbf_send_snd(dev, MT7615_BF_SOUNDING_OFF,
++						       0, 0, NULL, 0);
++			if (ret) {
++				mt7615_txbf_schedule_retry(dev);
++				return ret;
++			}
++			dev->txbf_sounding_active = false;
++		}
++		if (mu_ret > 0) {
++			ret = mt7615_mcu_txbf_send_snd(dev, MT7615_BF_SOUNDING_ON,
++						       MT7615_BF_MU_PERIODIC_SOUNDING,
++						       cnt, wlan_idx,
++						       MT7615_BF_SND_PERIOD_MS);
++			if (!ret) {
++				dev->txbf_sounding_active = true;
++				ret = mt7615_mcu_mu_trigger_snd(dev);
++				if (!ret)
++					dev->txbf_snd_retries = 0;
++				else
++					mt7615_txbf_schedule_retry(dev);
++			} else {
++				mt7615_txbf_schedule_retry(dev);
++			}
++			return ret;
++		}
++
+ 		for_each_set_bit(idx, dev->txbf_sta_mask, MT7615_WTBL_SIZE) {
+ 			if (cnt >= 4)
+ 				break;
+@@ -1139,14 +1680,16 @@
+ 					       MT7615_BF_SU_PERIODIC_SOUNDING,
+ 					       cnt, wlan_idx,
+ 					       MT7615_BF_SND_PERIOD_MS);
+-		dev->txbf_sounding_active = true;
+-		if (!ret)
++		if (!ret) {
++			dev->txbf_sounding_active = true;
+ 			dev->txbf_snd_retries = 0;
+-		else
++		} else {
+ 			mt7615_txbf_schedule_retry(dev);
++		}
+ 		return ret;
+ 	}
+ 
++	mt7615_mcu_mu_clear_tables(dev, true);
+ 	if (dev->txbf_sounding_active) {
+ 		ret = mt7615_mcu_txbf_send_snd(dev, MT7615_BF_SOUNDING_OFF,
+ 					       0, 0, NULL, 0);
+@@ -1235,6 +1778,7 @@
+ 		dev->txbf_hw_ready = false;
+ 		dev->txbf_snd_retries = 0;
+ 		mt7615_mcu_txbf_sync_sounding(dev);
++		mt7615_mcu_set_mu_enable(dev, false);
+ 		return mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(TXBF_ACTION),
+ 					 &hw_req, sizeof(hw_req), true);
+ 	}
+@@ -1246,6 +1790,8 @@
+ 		return ret;
+ 	}
+ 
++	mt7615_mcu_set_mu_enable(dev, dev->mu_enable);
++
+ 	dev->txbf_hw_ready = true;
+ 	dev->txbf_snd_retries = 0;
+ 	mt7615_mcu_txbf_sync_sounding(dev);
+@@ -1263,16 +1809,20 @@
+ 	struct mt7615_dev *dev = phy->dev;
+ 	struct wtbl_req_hdr *wtbl_hdr;
+ 	struct mt7615_sta *msta;
+-	bool new_entry = true, bf_added = false;
++	bool new_entry = true, bf_added = false, is_mu = false;
+ 	int conn_state;
+ 	int cmd, err;
+ 
+ 	msta = sta ? (struct mt7615_sta *)sta->drv_priv : &mvif->sta;
+ 	link_sta = sta ? &sta->deflink : NULL;
+ 
+-	if (!enable && sta && msta->ebf) {
+-		if (msta->wcid.idx < MT7615_WTBL_SIZE)
++	if (!enable && sta && (msta->ebf || msta->mu)) {
++		if (msta->wcid.idx < MT7615_WTBL_SIZE) {
+ 			__clear_bit(msta->wcid.idx, dev->txbf_sta_mask);
++			__clear_bit(msta->wcid.idx, dev->mu_sta_mask);
++		}
++		msta->mu_grouped = false;
++		msta->mu_gid_ba_sent = false;
+ 		dev->txbf_snd_retries = 0;
+ 		mt7615_mcu_txbf_sync_sounding(dev);
+ 	}
+@@ -1294,7 +1844,7 @@
+ 	if (enable && sta) {
+ 		mt76_connac_mcu_sta_tlv(phy->mt76, sskb, sta, vif, 0,
+ 					MT76_STA_INFO_STATE_ASSOC);
+-		bf_added = mt7615_mcu_sta_bfer_tlv(phy, sskb, vif, sta);
++		bf_added = mt7615_mcu_sta_bfer_tlv(phy, sskb, vif, sta, &is_mu);
+ 	}
+ 
+ 	wtbl_hdr = mt76_connac_mcu_alloc_wtbl_req(&dev->mt76, &msta->wcid,
+@@ -1324,16 +1874,30 @@
+ 			dev_kfree_skb(sskb);
+ 			return err;
+ 		}
+-		if (sta)
++		if (sta) {
+ 			msta->ebf = false;
++			msta->mu = false;
++			msta->mu_grouped = false;
++			msta->mu_gid_ba_sent = false;
++			msta->mu_nss = 0;
++			memset(msta->mu_membership, 0, sizeof(msta->mu_membership));
++			memset(msta->mu_position, 0, sizeof(msta->mu_position));
++		}
+ 		/* 断连 STA_REC_UPDATE 失败时仍下发 WTBL_UPDATE 清理硬件表项 */
+ 		mt76_mcu_skb_send_msg(&dev->mt76, wskb,
+ 				      MCU_EXT_CMD(WTBL_UPDATE), true);
+ 		return err;
+ 	}
+ 
+-	if (!enable && sta)
++	if (!enable && sta) {
+ 		msta->ebf = false;
++		msta->mu = false;
++		msta->mu_grouped = false;
++		msta->mu_gid_ba_sent = false;
++		msta->mu_nss = 0;
++		memset(msta->mu_membership, 0, sizeof(msta->mu_membership));
++		memset(msta->mu_position, 0, sizeof(msta->mu_position));
++	}
+ 
+ 	cmd = enable ? MCU_EXT_CMD(STA_REC_UPDATE) : MCU_EXT_CMD(WTBL_UPDATE);
+ 	skb = enable ? sskb : wskb;
+@@ -1353,10 +1917,27 @@
+ 	}
+ 	if (!err && enable && sta && bf_added) {
+ 		msta->ebf = true;
++		msta->mu = is_mu;
++		msta->mu_grouped = false;
++		msta->mu_gid_ba_sent = false;
++		if (is_mu) {
++			u16 map = le16_to_cpu(sta->deflink.vht_cap.vht_mcs.rx_mcs_map);
++
++			msta->mu_nss = mt7615_mcu_get_sta_nss(map) + 1;
++		}
+ 		if (msta->wcid.idx < MT7615_WTBL_SIZE) {
+ 			__set_bit(msta->wcid.idx, dev->txbf_sta_mask);
++			if (is_mu)
++				__set_bit(msta->wcid.idx, dev->mu_sta_mask);
+ 			dev->txbf_snd_retries = 0;
+-			mt7615_mcu_txbf_sync_sounding(dev);
++			if (!is_mu) {
++				/* 2.4G / 纯 SU-eBF 站点即时同步，保持零延迟 */
++				mt7615_mcu_txbf_sync_sounding(dev);
++			} else if (!READ_ONCE(dev->thermal_removing)) {
++				/* MU 站点延后 20ms 待 rcu_assign_pointer(wcid) 与 mac80211 sta_info_insert 完成后再建组发 GID Action */
++				mod_delayed_work(system_wq, &dev->txbf_work,
++						 msecs_to_jiffies(20));
++			}
+ 		}
+ 	}
+ 
+--- a/mt7615/debugfs.c
++++ b/mt7615/debugfs.c
+@@ -2,6 +2,7 @@
+ 
+ #include <linux/of.h>
+ #include "mt7615.h"
++#include "mcu.h"
+ #include "mac.h"
+ 
+ static int
+@@ -612,15 +613,49 @@
+ 	seq_printf(s, "txbf_sounding_active: %u\n", dev->txbf_sounding_active);
+ 	seq_printf(s, "txbf_sta_count: %u\n",
+ 		   bitmap_weight(dev->txbf_sta_mask, MT7615_WTBL_SIZE));
++	seq_printf(s, "mu_enable: %u\n", dev->mu_enable);
++	seq_printf(s, "mu_groups_active: %u\n", dev->mu_groups_active);
++	seq_printf(s, "mu_group_count: %u\n", dev->mu_group_cnt);
++	seq_printf(s, "mu_sta_count: %u\n",
++		   bitmap_weight(dev->mu_sta_mask, MT7615_WTBL_SIZE));
+ 	seq_printf(s, "txs_total: %lld\n", (long long)atomic64_read(&dev->txs_total));
+ 	seq_printf(s, "txs_ebf: %lld\n", (long long)atomic64_read(&dev->txs_ebf));
+ 	seq_printf(s, "txs_ibf: %lld\n", (long long)atomic64_read(&dev->txs_ibf));
+ 	seq_printf(s, "etbf_tx_cnt_0x2409c: 0x%08x\n", mt76_rr(dev, 0x2409c));
++	seq_printf(s, "mu_mucr0: 0x%08x mu_mucr1: 0x%08x mu_mucr2: 0x%08x\n",
++		   mt76_rr(dev, 0x25000), mt76_rr(dev, 0x25004),
++		   mt76_rr(dev, 0x25008));
++	seq_printf(s, "mib_mubf_tx_0x24890: %u mu_tx_mpdu_0x248c0: %u mu_tx_ok_0x248c4: %u mu_to_su_0x248c8: %u su_tx_ok_0x248cc: %u\n",
++		   mt76_rr(dev, 0x24890) & 0xffff,
++		   mt76_rr(dev, 0x248c0),
++		   mt76_rr(dev, 0x248c4),
++		   mt76_rr(dev, 0x248c8) & 0xffff,
++		   mt76_rr(dev, 0x248cc));
++	for (i = 0; i < 4; i++) {
++		u32 prof = mt76_rr(dev, 0x25780 + i * 4);
++		if (prof)
++			seq_printf(s, "mu_prof[%d]=0x%08x (vld=%u wcid=%u clid=%u ba=0x%x)\n",
++				   i, prof, prof & 1, (prof >> 1) & 0x7f,
++				   (prof >> 8) & 0x1f, (prof >> 13) & 0xf);
++	}
++	for (i = 0; i < 4; i++) {
++		u32 c0 = mt76_rr(dev, 0x25400 + i * 32);
++		u32 c2 = mt76_rr(dev, 0x25400 + i * 32 + 8);
++		if (c0 || c2)
++			seq_printf(s, "mu_clid[%d] mem0=0x%08x pos0=0x%08x\n", i, c0, c2);
++	}
++	for (i = 0; i < 4; i++) {
++		u32 g0 = mt76_rr(dev, 0x26000 + i * 16);
++		u32 g1 = mt76_rr(dev, 0x26000 + i * 16 + 4);
++		if (g0 || g1)
++			seq_printf(s, "mu_grp[%d]=0x%08x 0x%08x\n", i, g0, g1);
++	}
+ 
+ 	for (i = 1; i < MT7615_WTBL_STA; i++) {
+ 		struct mt76_wcid *wcid;
+ 		struct mt7615_sta *msta;
+-		bool sta_ebf;
++		bool sta_ebf, sta_mu;
++		u8 mu_nss = 0;
+ 		u32 addr, dw2;
+ 
+ 		rcu_read_lock();
+@@ -631,12 +666,14 @@
+ 		}
+ 		msta = container_of(wcid, struct mt7615_sta, wcid);
+ 		sta_ebf = msta->ebf;
++		sta_mu = msta->mu;
++		mu_nss = msta->mu_nss;
+ 		rcu_read_unlock();
+ 
+ 		addr = mt7615_mac_wtbl_addr(dev, i);
+ 		dw2 = mt76_rr(dev, addr + 2 * 4);
+-		seq_printf(s, "wcid=%d ebf_req=%u dw2=0x%08x pfmu_idx=%u tebf_vht=%u tebf=%u tibf_vht=%u tibf=%u vht=%u ht=%u\n",
+-			   i, sta_ebf, dw2,
++		seq_printf(s, "wcid=%d ebf_req=%u mu_req=%u mu_nss=%u dw2=0x%08x pfmu_idx=%u tebf_vht=%u tebf=%u tibf_vht=%u tibf=%u vht=%u ht=%u\n",
++			   i, sta_ebf, sta_mu, mu_nss, dw2,
+ 			   (dw2 >> 8) & 0xff,
+ 			   (dw2 >> 28) & 1,
+ 			   (dw2 >> 26) & 1,
+@@ -651,6 +688,53 @@
+ }
+ 
+ static int
++mt7615_mu_enable_set(void *data, u64 val)
++{
++	struct mt7615_dev *dev = data;
++	struct mt7615_phy *ext_phy;
++	bool en = !!val;
++	int ret;
++
++	if (!mt7615_wait_for_mcu_init(dev))
++		return -ENODEV;
++
++	mutex_lock(&dev->ext_phy_lock);
++	mt7615_mutex_acquire(dev);
++
++	if (READ_ONCE(dev->thermal_removing)) {
++		ret = -ENODEV;
++		goto out;
++	}
++
++	ext_phy = mt7615_ext_phy(dev);
++	if (test_bit(MT76_STATE_RUNNING, &dev->mphy.state) ||
++	    (ext_phy && test_bit(MT76_STATE_RUNNING, &ext_phy->mt76->state))) {
++		ret = -EBUSY;
++		goto out;
++	}
++
++	ret = mt7615_mu_configure_locked(dev, en);
++
++out:
++	mt7615_mutex_release(dev);
++	mutex_unlock(&dev->ext_phy_lock);
++
++	return ret;
++}
++
++static int
++mt7615_mu_enable_get(void *data, u64 *val)
++{
++	struct mt7615_dev *dev = data;
++
++	*val = dev->mu_enable ? 1 : 0;
++	return 0;
++}
++
++DEFINE_DEBUGFS_ATTRIBUTE(fops_mu_enable, mt7615_mu_enable_get,
++			 mt7615_mu_enable_set, "%lld\n");
++
++static int
+ mt7615_power_limits_set(void *data, u64 val)
+ {
+ 	struct mt7615_dev *dev = data;
+@@ -815,6 +899,8 @@
+ 	if (is_mt7615(&dev->mt76)) {
+ 		debugfs_create_file("txbf_enable", 0600, dir, dev,
+ 				    &fops_txbf_enable);
++		debugfs_create_file("mu_enable", 0600, dir, dev,
++				    &fops_mu_enable);
+ 		debugfs_create_devm_seqfile(dev->mt76.dev, "txbf_stats", dir,
+ 					    mt7615_txbf_stats_read);
+ 		debugfs_create_u32("dfs_hw_pattern", 0400, dir,
