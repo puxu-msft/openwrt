@@ -1,0 +1,723 @@
+From: homeiot <homeiot@local>
+Subject: [PATCH] wifi: mac80211: minstrel_ht 支持 VHT 160 MHz、EXT_NSS_BW/rx_nss 约束及有界 debugfs 输出
+
+从 homeiot/25.12 跨轨同步至 homeiot/main（backports-7.2）：
+1. 补齐 BW_160（8 组 = 4SS x 2SGI），按 IEEE 802.11ac 160 MHz 468 子载波精确表计算时长并屏蔽 3SS MCS9；
+2. 修正 SGI 门控、遵守 sta->deflink.rx_nss 与 EXT_NSS_BW 半流规则，新增 IEEE80211_HW_VHT_160_HALF_NSS；
+3. 显式校验带宽避免未知 rate_info_bw 污染 BW_20 统计，消除 4SS VHT160 期望吞吐 32 位乘法溢出，debugfs 改用 kvmalloc(65536) + scnprintf 有界写入。
+
+---
+--- a/include/net/mac80211.h
++++ b/include/net/mac80211.h
+@@ -3143,6 +3143,7 @@
+ 	IEEE80211_HW_HANDLES_QUIET_CSA,
+ 	IEEE80211_HW_STRICT,
+ 	IEEE80211_HW_SUPPORTS_NDP_BLOCKACK,
++	IEEE80211_HW_VHT_160_HALF_NSS,
+ 
+ 	/* keep last, obviously */
+ 	NUM_IEEE80211_HW_FLAGS
+--- a/net/mac80211/debugfs.c
++++ b/net/mac80211/debugfs.c
+@@ -483,6 +483,7 @@
+ 	FLAG(HANDLES_QUIET_CSA),
+ 	FLAG(STRICT),
+ 	FLAG(SUPPORTS_NDP_BLOCKACK),
++	FLAG(VHT_160_HALF_NSS),
+ #undef FLAG
+ };
+ 
+--- a/net/mac80211/rc80211_minstrel_ht.h
++++ b/net/mac80211/rc80211_minstrel_ht.h
+@@ -41,7 +41,7 @@
+  */
+ #define MINSTREL_MAX_STREAMS		4
+ #define MINSTREL_HT_STREAM_GROUPS	4 /* BW(=2) * SGI(=2) */
+-#define MINSTREL_VHT_STREAM_GROUPS	6 /* BW(=3) * SGI(=2) */
++#define MINSTREL_VHT_STREAM_GROUPS	8 /* BW(=4) * SGI(=2) */
+ 
+ #define MINSTREL_HT_GROUPS_NB	(MINSTREL_MAX_STREAMS *		\
+ 				 MINSTREL_HT_STREAM_GROUPS)
+--- a/net/mac80211/rc80211_minstrel_ht.c
++++ b/net/mac80211/rc80211_minstrel_ht.c
+@@ -39,6 +39,7 @@
+ #define BW_20			0
+ #define BW_40			1
+ #define BW_80			2
++#define BW_160			3
+ 
+ /*
+  * Define group sort order: HT40 -> SGI -> #streams
+@@ -89,8 +90,8 @@
+ 	 MINSTREL_MAX_STREAMS * (_sgi) +				\
+ 	 (_streams) - 1)
+ 
+-#define BW2VBPS(_bw, r3, r2, r1)					\
+-	(_bw == BW_80 ? r3 : _bw == BW_40 ? r2 : r1)
++#define BW2VBPS(_bw, r4, r3, r2, r1)					\
++	(_bw == BW_160 ? r4 : _bw == BW_80 ? r3 : _bw == BW_40 ? r2 : r1)
+ 
+ #define __VHT_GROUP(_streams, _sgi, _bw, _s)				\
+ 	[VHT_GROUP_IDX(_streams, _sgi, _bw)] = {			\
+@@ -100,35 +101,36 @@
+ 	.flags =							\
+ 		IEEE80211_TX_RC_VHT_MCS |				\
+ 		(_sgi ? IEEE80211_TX_RC_SHORT_GI : 0) |			\
+-		(_bw == BW_80 ? IEEE80211_TX_RC_80_MHZ_WIDTH :		\
++		(_bw == BW_160 ? IEEE80211_TX_RC_160_MHZ_WIDTH :	\
++		 _bw == BW_80 ? IEEE80211_TX_RC_80_MHZ_WIDTH :		\
+ 		 _bw == BW_40 ? IEEE80211_TX_RC_40_MHZ_WIDTH : 0),	\
+ 	.duration = {							\
+ 		MCS_DURATION(_streams, _sgi,				\
+-			     BW2VBPS(_bw,  117,  54,  26)) >> _s,	\
++			     BW2VBPS(_bw,  234,  117,  54,  26)) >> _s,	\
+ 		MCS_DURATION(_streams, _sgi,				\
+-			     BW2VBPS(_bw,  234, 108,  52)) >> _s,	\
++			     BW2VBPS(_bw,  468,  234, 108,  52)) >> _s,	\
+ 		MCS_DURATION(_streams, _sgi,				\
+-			     BW2VBPS(_bw,  351, 162,  78)) >> _s,	\
++			     BW2VBPS(_bw,  702,  351, 162,  78)) >> _s,	\
+ 		MCS_DURATION(_streams, _sgi,				\
+-			     BW2VBPS(_bw,  468, 216, 104)) >> _s,	\
++			     BW2VBPS(_bw,  936,  468, 216, 104)) >> _s,	\
+ 		MCS_DURATION(_streams, _sgi,				\
+-			     BW2VBPS(_bw,  702, 324, 156)) >> _s,	\
++			     BW2VBPS(_bw, 1404,  702, 324, 156)) >> _s,	\
+ 		MCS_DURATION(_streams, _sgi,				\
+-			     BW2VBPS(_bw,  936, 432, 208)) >> _s,	\
++			     BW2VBPS(_bw, 1872,  936, 432, 208)) >> _s,	\
+ 		MCS_DURATION(_streams, _sgi,				\
+-			     BW2VBPS(_bw, 1053, 486, 234)) >> _s,	\
++			     BW2VBPS(_bw, 2106, 1053, 486, 234)) >> _s,	\
+ 		MCS_DURATION(_streams, _sgi,				\
+-			     BW2VBPS(_bw, 1170, 540, 260)) >> _s,	\
++			     BW2VBPS(_bw, 2340, 1170, 540, 260)) >> _s,	\
+ 		MCS_DURATION(_streams, _sgi,				\
+-			     BW2VBPS(_bw, 1404, 648, 312)) >> _s,	\
++			     BW2VBPS(_bw, 2808, 1404, 648, 312)) >> _s,	\
+ 		MCS_DURATION(_streams, _sgi,				\
+-			     BW2VBPS(_bw, 1560, 720, 346)) >> _s	\
++			     BW2VBPS(_bw, 3120, 1560, 720, 346)) >> _s	\
+ 	}								\
+ }
+ 
+ #define VHT_GROUP_SHIFT(_streams, _sgi, _bw)				\
+ 	GROUP_SHIFT(MCS_DURATION(_streams, _sgi,			\
+-				 BW2VBPS(_bw,  117,  54,  26)))
++				 BW2VBPS(_bw,  234,  117,  54,  26)))
+ 
+ #define VHT_GROUP(_streams, _sgi, _bw)					\
+ 	__VHT_GROUP(_streams, _sgi, _bw,				\
+@@ -260,6 +262,16 @@
+ 	VHT_GROUP(2, 1, BW_80),
+ 	VHT_GROUP(3, 1, BW_80),
+ 	VHT_GROUP(4, 1, BW_80),
++
++	VHT_GROUP(1, 0, BW_160),
++	VHT_GROUP(2, 0, BW_160),
++	VHT_GROUP(3, 0, BW_160),
++	VHT_GROUP(4, 0, BW_160),
++
++	VHT_GROUP(1, 1, BW_160),
++	VHT_GROUP(2, 1, BW_160),
++	VHT_GROUP(3, 1, BW_160),
++	VHT_GROUP(4, 1, BW_160),
+ };
+ 
+ const s16 minstrel_cck_bitrates[4] = { 10, 20, 55, 110 };
+@@ -296,6 +308,9 @@
+ 			mask = BIT(6);
+ 		else if (nss == 6)
+ 			mask = BIT(9);
++	} else if (bw == BW_160) {
++		if (nss == 3)
++			mask = BIT(9);
+ 	} else {
+ 		WARN_ON(bw != BW_40);
+ 	}
+@@ -342,16 +357,26 @@
+ {
+ 	return GROUP_IDX((rate->mcs / 8) + 1,
+ 			 !!(rate->flags & RATE_INFO_FLAGS_SHORT_GI),
+-			 !!(rate->bw & RATE_INFO_BW_40));
++			 rate->bw == RATE_INFO_BW_40);
+ }
+ 
+ static int
+ minstrel_vht_get_group_idx(struct ieee80211_tx_rate *rate)
+ {
++	int bw;
++
++	if (rate->flags & IEEE80211_TX_RC_160_MHZ_WIDTH)
++		bw = BW_160;
++	else if (rate->flags & IEEE80211_TX_RC_80_MHZ_WIDTH)
++		bw = BW_80;
++	else if (rate->flags & IEEE80211_TX_RC_40_MHZ_WIDTH)
++		bw = BW_40;
++	else
++		bw = BW_20;
++
+ 	return VHT_GROUP_IDX(ieee80211_rate_get_vht_nss(rate),
+ 			     !!(rate->flags & IEEE80211_TX_RC_SHORT_GI),
+-			     !!(rate->flags & IEEE80211_TX_RC_40_MHZ_WIDTH) +
+-			     2*!!(rate->flags & IEEE80211_TX_RC_80_MHZ_WIDTH));
++			     bw);
+ }
+ 
+ /*
+@@ -360,10 +385,25 @@
+ static int
+ minstrel_vht_ri_get_group_idx(struct rate_info *rate)
+ {
++	int bw;
++
++	switch (rate->bw) {
++	case RATE_INFO_BW_160:
++		bw = BW_160;
++		break;
++	case RATE_INFO_BW_80:
++		bw = BW_80;
++		break;
++	case RATE_INFO_BW_40:
++		bw = BW_40;
++		break;
++	default:
++		bw = BW_20;
++		break;
++	}
++
+ 	return VHT_GROUP_IDX(rate->nss,
+-			     !!(rate->flags & RATE_INFO_FLAGS_SHORT_GI),
+-			     !!(rate->bw & RATE_INFO_BW_40) +
+-			     2*!!(rate->bw & RATE_INFO_BW_80));
++			     !!(rate->flags & RATE_INFO_FLAGS_SHORT_GI), bw);
+ }
+ 
+ static struct minstrel_rate_stats *
+@@ -1203,9 +1243,26 @@
+ 	if (!rate_status->try_count)
+ 		return false;
+ 
+-	if (rate_status->rate_idx.flags & RATE_INFO_FLAGS_MCS ||
+-	    rate_status->rate_idx.flags & RATE_INFO_FLAGS_VHT_MCS)
+-		return true;
++	if (rate_status->rate_idx.flags & RATE_INFO_FLAGS_MCS) {
++		u8 bw = rate_status->rate_idx.bw;
++
++		return bw == RATE_INFO_BW_20 || bw == RATE_INFO_BW_40;
++	}
++
++	if (rate_status->rate_idx.flags & RATE_INFO_FLAGS_VHT_MCS) {
++		u8 bw = rate_status->rate_idx.bw;
++
++		switch (bw) {
++		case RATE_INFO_BW_20:
++		case RATE_INFO_BW_40:
++		case RATE_INFO_BW_80:
++		case RATE_INFO_BW_160:
++			return rate_status->rate_idx.nss >= 1 &&
++			       rate_status->rate_idx.nss <= MINSTREL_MAX_STREAMS;
++		default:
++			return false;
++		}
++	}
+ 
+ 	for (i = 0; i < ARRAY_SIZE(mp->cck_rates); i++) {
+ 		if (rate_status->rate_idx.legacy ==
+@@ -1653,6 +1710,47 @@
+ 	}
+ }
+ 
++static int
++minstrel_vht_max_nss_from_map(__le16 mcs_map)
++{
++	u16 map = le16_to_cpu(mcs_map);
++	int nss;
++
++	for (nss = MINSTREL_MAX_STREAMS; nss > 0; nss--) {
++		if (((map >> (2 * (nss - 1))) & 3) !=
++		    IEEE80211_VHT_MCS_NOT_SUPPORTED)
++			return nss;
++	}
++
++	return 0;
++}
++
++/* IEEE 802.11-2020 Table 9-273: 根据 SUPP_CHAN_WIDTH 与 EXT_NSS_BW 计算 160 MHz 最大流数 */
++static int
++minstrel_vht_max_nss_160(const struct ieee80211_sta_vht_cap *cap, __le16 mcs_map)
++{
++	int max_nss = minstrel_vht_max_nss_from_map(mcs_map);
++	u32 supp_bw = cap->cap & IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_MASK;
++	u32 ext_nss = FIELD_GET(IEEE80211_VHT_CAP_EXT_NSS_BW_MASK, cap->cap);
++
++	if (!max_nss)
++		return 0;
++
++	if (supp_bw == IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_160MHZ ||
++	    supp_bw == IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_160_80PLUS80MHZ)
++		return max_nss;
++
++	if (!(cap->vht_mcs.tx_highest &
++	      cpu_to_le16(IEEE80211_VHT_EXT_NSS_BW_CAPABLE)))
++		return 0;
++
++	if (ext_nss == 1 || ext_nss == 2)
++		return max_t(int, 1, max_nss / 2);
++	if (ext_nss == 3)
++		return max_t(int, 1, (max_nss * 3) / 4);
++	return 0;
++}
++
+ static void
+ minstrel_ht_update_caps(void *priv, struct ieee80211_supported_band *sband,
+ 			struct cfg80211_chan_def *chandef,
+@@ -1669,6 +1767,7 @@
+ 	int use_vht;
+ 	int ack_dur;
+ 	int stbc;
++	int max_nss_160 = MINSTREL_MAX_STREAMS;
+ 	int i;
+ 
+ 	BUILD_BUG_ON(ARRAY_SIZE(minstrel_mcs_groups) != MINSTREL_GROUPS_NB);
+@@ -1714,6 +1813,22 @@
+ 	if (ldpc)
+ 		mi->tx_flags |= IEEE80211_TX_CTL_LDPC;
+ 
++	if (vht_cap->vht_supported && sband->vht_cap.vht_supported) {
++		int local_160 = minstrel_vht_max_nss_160(&sband->vht_cap,
++							 sband->vht_cap.vht_mcs.tx_mcs_map);
++		int peer_160 = minstrel_vht_max_nss_160(vht_cap,
++							vht_cap->vht_mcs.rx_mcs_map);
++
++		if (ieee80211_hw_check(mp->hw, VHT_160_HALF_NSS)) {
++			int local_nss = minstrel_vht_max_nss_from_map(
++						sband->vht_cap.vht_mcs.tx_mcs_map);
++			local_160 = min_t(int, local_160,
++					  max_t(int, 1, local_nss / 2));
++		}
++
++		max_nss_160 = min(local_160, peer_160);
++	}
++
+ 	for (i = 0; i < ARRAY_SIZE(mi->groups); i++) {
+ 		u32 gflags = minstrel_mcs_groups[i].flags;
+ 		int bw, nss;
+@@ -1726,7 +1841,9 @@
+ 			if (gflags & IEEE80211_TX_RC_40_MHZ_WIDTH) {
+ 				if (!(ht_cap & IEEE80211_HT_CAP_SGI_40))
+ 					continue;
+-			} else {
++			} else if (!(gflags & (IEEE80211_TX_RC_80_MHZ_WIDTH |
++					       IEEE80211_TX_RC_160_MHZ_WIDTH))) {
++				/* HT_CAP_SGI_20 仅约束 20 MHz，不应误拦 VHT 80/160 MHz SGI */
+ 				if (!(ht_cap & IEEE80211_HT_CAP_SGI_20))
+ 					continue;
+ 			}
+@@ -1742,6 +1859,10 @@
+ 		if (sta->deflink.smps_mode == IEEE80211_SMPS_STATIC && nss > 1)
+ 			continue;
+ 
++		/* 遵守 VHT Operating Mode Notification 通告的动态 RX NSS 上限 */
++		if (sta->deflink.rx_nss && nss > sta->deflink.rx_nss)
++			continue;
++
+ 		/* HT rate */
+ 		if (gflags & IEEE80211_TX_RC_MCS) {
+ 			if (use_vht && minstrel_vht_only)
+@@ -1753,8 +1874,7 @@
+ 
+ 		/* VHT rate */
+ 		if (!vht_cap->vht_supported ||
+-		    WARN_ON(!(gflags & IEEE80211_TX_RC_VHT_MCS)) ||
+-		    WARN_ON(gflags & IEEE80211_TX_RC_160_MHZ_WIDTH))
++		    WARN_ON(!(gflags & IEEE80211_TX_RC_VHT_MCS)))
+ 			continue;
+ 
+ 		if (gflags & IEEE80211_TX_RC_80_MHZ_WIDTH) {
+@@ -1765,10 +1885,21 @@
+ 			}
+ 		}
+ 
++		if (gflags & IEEE80211_TX_RC_160_MHZ_WIDTH) {
++			if (sta->deflink.bandwidth < IEEE80211_STA_RX_BW_160 ||
++			    nss > max_nss_160 ||
++			    ((gflags & IEEE80211_TX_RC_SHORT_GI) &&
++			     !(vht_cap->cap & IEEE80211_VHT_CAP_SHORT_GI_160))) {
++				continue;
++			}
++		}
++
+ 		if (gflags & IEEE80211_TX_RC_40_MHZ_WIDTH)
+ 			bw = BW_40;
+ 		else if (gflags & IEEE80211_TX_RC_80_MHZ_WIDTH)
+ 			bw = BW_80;
++		else if (gflags & IEEE80211_TX_RC_160_MHZ_WIDTH)
++			bw = BW_160;
+ 		else
+ 			bw = BW_20;
+ 
+@@ -1934,14 +2065,13 @@
+ 
+ 	/* convert tp_avg from pkt per second in kbps */
+ 	tp_avg = minstrel_ht_get_tp_avg(mi, i, j, prob) * 10;
+-	tp_avg = tp_avg * AVG_PKT_SIZE * 8 / 1024;
+-
+-	return tp_avg;
++	return div_u64((u64)tp_avg * AVG_PKT_SIZE * 8, 1024);
+ }
+ 
+ static const struct rate_control_ops mac80211_minstrel_ht = {
+ 	.name = "minstrel_ht",
+-	.capa = RATE_CTRL_CAPA_AMPDU_TRIGGER,
++	.capa = RATE_CTRL_CAPA_AMPDU_TRIGGER |
++		RATE_CTRL_CAPA_VHT_EXT_NSS_BW,
+ 	.tx_status_ext = minstrel_ht_tx_status,
+ 	.get_rate = minstrel_ht_get_rate,
+ 	.rate_init = minstrel_ht_rate_init,
+--- a/net/mac80211/rc80211_minstrel_ht_debugfs.c
++++ b/net/mac80211/rc80211_minstrel_ht_debugfs.c
+@@ -8,9 +8,12 @@
+ #include <linux/debugfs.h>
+ #include <linux/ieee80211.h>
+ #include <linux/export.h>
++#include <linux/mm.h>
+ #include <net/mac80211.h>
+ #include "rc80211_minstrel_ht.h"
+ 
++#define MINSTREL_HT_DEBUGFS_BUF_SIZE	65536
++
+ struct minstrel_debugfs_info {
+ 	size_t len;
+ 	char buf[];
+@@ -28,7 +31,7 @@
+ static int
+ minstrel_stats_release(struct inode *inode, struct file *file)
+ {
+-	kfree(file->private_data);
++	kvfree(file->private_data);
+ 	return 0;
+ }
+ 
+@@ -45,11 +48,11 @@
+ }
+ 
+ static char *
+-minstrel_ht_stats_dump(struct minstrel_ht_sta *mi, int i, char *p)
++minstrel_ht_stats_dump(struct minstrel_ht_sta *mi, int i, char *p, char *end)
+ {
+ 	const struct mcs_group *mg;
+ 	unsigned int j, tp_max, tp_avg, eprob, tx_time;
+-	char htmode = '2';
++	const char *bwstr = "20 ";
+ 	char gimode = 'L';
+ 	u32 gflags;
+ 
+@@ -60,9 +63,11 @@
+ 	gflags = mg->flags;
+ 
+ 	if (gflags & IEEE80211_TX_RC_40_MHZ_WIDTH)
+-		htmode = '4';
++		bwstr = "40 ";
+ 	else if (gflags & IEEE80211_TX_RC_80_MHZ_WIDTH)
+-		htmode = '8';
++		bwstr = "80 ";
++	else if (gflags & IEEE80211_TX_RC_160_MHZ_WIDTH)
++		bwstr = "160";
+ 	if (gflags & IEEE80211_TX_RC_SHORT_GI)
+ 		gimode = 'S';
+ 
+@@ -75,33 +80,34 @@
+ 			continue;
+ 
+ 		if (gflags & IEEE80211_TX_RC_MCS) {
+-			p += sprintf(p, "HT%c0  ", htmode);
+-			p += sprintf(p, "%cGI  ", gimode);
+-			p += sprintf(p, "%d  ", mg->streams);
++			p += scnprintf(p, end - p, "HT%s ", bwstr);
++			p += scnprintf(p, end - p, "%cGI  ", gimode);
++			p += scnprintf(p, end - p, "%d  ", mg->streams);
+ 		} else if (gflags & IEEE80211_TX_RC_VHT_MCS) {
+-			p += sprintf(p, "VHT%c0 ", htmode);
+-			p += sprintf(p, "%cGI ", gimode);
+-			p += sprintf(p, "%d  ", mg->streams);
++			p += scnprintf(p, end - p, "VHT%s ", bwstr);
++			p += scnprintf(p, end - p, "%cGI ", gimode);
++			p += scnprintf(p, end - p, "%d  ", mg->streams);
+ 		} else if (i == MINSTREL_OFDM_GROUP) {
+-			p += sprintf(p, "OFDM       ");
+-			p += sprintf(p, "1 ");
++			p += scnprintf(p, end - p, "OFDM       ");
++			p += scnprintf(p, end - p, "1 ");
+ 		} else {
+-			p += sprintf(p, "CCK    ");
+-			p += sprintf(p, "%cP  ", j < 4 ? 'L' : 'S');
+-			p += sprintf(p, "1 ");
++			p += scnprintf(p, end - p, "CCK    ");
++			p += scnprintf(p, end - p, "%cP  ", j < 4 ? 'L' : 'S');
++			p += scnprintf(p, end - p, "1 ");
+ 		}
+ 
+-		*(p++) = (idx == mi->max_tp_rate[0]) ? 'A' : ' ';
+-		*(p++) = (idx == mi->max_tp_rate[1]) ? 'B' : ' ';
+-		*(p++) = (idx == mi->max_tp_rate[2]) ? 'C' : ' ';
+-		*(p++) = (idx == mi->max_tp_rate[3]) ? 'D' : ' ';
+-		*(p++) = (idx == mi->max_prob_rate) ? 'P' : ' ';
+-		*(p++) = minstrel_ht_is_sample_rate(mi, idx) ? 'S' : ' ';
++		p += scnprintf(p, end - p, "%c%c%c%c%c%c",
++			       (idx == mi->max_tp_rate[0]) ? 'A' : ' ',
++			       (idx == mi->max_tp_rate[1]) ? 'B' : ' ',
++			       (idx == mi->max_tp_rate[2]) ? 'C' : ' ',
++			       (idx == mi->max_tp_rate[3]) ? 'D' : ' ',
++			       (idx == mi->max_prob_rate) ? 'P' : ' ',
++			       minstrel_ht_is_sample_rate(mi, idx) ? 'S' : ' ');
+ 
+ 		if (gflags & IEEE80211_TX_RC_MCS) {
+-			p += sprintf(p, "  MCS%-2u", (mg->streams - 1) * 8 + j);
++			p += scnprintf(p, end - p, "  MCS%-2u", (mg->streams - 1) * 8 + j);
+ 		} else if (gflags & IEEE80211_TX_RC_VHT_MCS) {
+-			p += sprintf(p, "  MCS%-1u/%1u", j, mg->streams);
++			p += scnprintf(p, end - p, "  MCS%-1u/%1u", j, mg->streams);
+ 		} else {
+ 			int r;
+ 
+@@ -110,22 +116,22 @@
+ 			else
+ 				r = minstrel_cck_bitrates[j % 4];
+ 
+-			p += sprintf(p, "   %2u.%1uM", r / 10, r % 10);
++			p += scnprintf(p, end - p, "   %2u.%1uM", r / 10, r % 10);
+ 		}
+ 
+-		p += sprintf(p, "  %3u  ", idx);
++		p += scnprintf(p, end - p, "  %3u  ", idx);
+ 
+ 		/* tx_time[rate(i)] in usec */
+ 		duration = mg->duration[j];
+ 		duration <<= mg->shift;
+ 		tx_time = DIV_ROUND_CLOSEST(duration, 1000);
+-		p += sprintf(p, "%6u  ", tx_time);
++		p += scnprintf(p, end - p, "%6u  ", tx_time);
+ 
+ 		tp_max = minstrel_ht_get_tp_avg(mi, i, j, MINSTREL_FRAC(100, 100));
+ 		tp_avg = minstrel_ht_get_tp_avg(mi, i, j, mrs->prob_avg);
+ 		eprob = MINSTREL_TRUNC(mrs->prob_avg * 1000);
+ 
+-		p += sprintf(p, "%4u.%1u    %4u.%1u     %3u.%1u"
++		p += scnprintf(p, end - p, "%4u.%1u    %4u.%1u     %3u.%1u"
+ 				"     %3u   %3u %-3u   "
+ 				"%9llu   %-9llu\n",
+ 				tp_max / 10, tp_max % 10,
+@@ -147,37 +153,38 @@
+ 	struct minstrel_ht_sta *mi = inode->i_private;
+ 	struct minstrel_debugfs_info *ms;
+ 	unsigned int i;
+-	char *p;
++	char *p, *end;
+ 
+-	ms = kmalloc(32768, GFP_KERNEL);
++	ms = kvmalloc(MINSTREL_HT_DEBUGFS_BUF_SIZE, GFP_KERNEL);
+ 	if (!ms)
+ 		return -ENOMEM;
+ 
+ 	file->private_data = ms;
+ 	p = ms->buf;
++	end = (char *)ms + MINSTREL_HT_DEBUGFS_BUF_SIZE;
+ 
+-	p += sprintf(p, "\n");
+-	p += sprintf(p,
+-		     "              best    ____________rate__________    ____statistics___    _____last____    ______sum-of________\n");
+-	p += sprintf(p,
+-		     "mode guard #  rate   [name   idx airtime  max_tp]  [avg(tp) avg(prob)]  [retry|suc|att]  [#success | #attempts]\n");
++	p += scnprintf(p, end - p, "\n");
++	p += scnprintf(p, end - p,
++		       "              best    ____________rate__________    ____statistics___    _____last____    ______sum-of________\n");
++	p += scnprintf(p, end - p,
++		       "mode guard #  rate   [name   idx airtime  max_tp]  [avg(tp) avg(prob)]  [retry|suc|att]  [#success | #attempts]\n");
+ 
+-	p = minstrel_ht_stats_dump(mi, MINSTREL_CCK_GROUP, p);
++	p = minstrel_ht_stats_dump(mi, MINSTREL_CCK_GROUP, p, end);
+ 	for (i = 0; i < MINSTREL_CCK_GROUP; i++)
+-		p = minstrel_ht_stats_dump(mi, i, p);
++		p = minstrel_ht_stats_dump(mi, i, p, end);
+ 	for (i++; i < ARRAY_SIZE(mi->groups); i++)
+-		p = minstrel_ht_stats_dump(mi, i, p);
++		p = minstrel_ht_stats_dump(mi, i, p, end);
+ 
+-	p += sprintf(p, "\nTotal packet count::    ideal %d      "
+-			"lookaround %d\n",
+-			max(0, (int) mi->total_packets - (int) mi->sample_packets),
+-			mi->sample_packets);
++	p += scnprintf(p, end - p, "\nTotal packet count::    ideal %d      "
++		       "lookaround %d\n",
++		       max(0, (int) mi->total_packets - (int) mi->sample_packets),
++		       mi->sample_packets);
+ 	if (mi->avg_ampdu_len)
+-		p += sprintf(p, "Average # of aggregated frames per A-MPDU: %d.%d\n",
+-			MINSTREL_TRUNC(mi->avg_ampdu_len),
+-			MINSTREL_TRUNC(mi->avg_ampdu_len * 10) % 10);
++		p += scnprintf(p, end - p, "Average # of aggregated frames per A-MPDU: %d.%d\n",
++			       MINSTREL_TRUNC(mi->avg_ampdu_len),
++			       MINSTREL_TRUNC(mi->avg_ampdu_len * 10) % 10);
+ 	ms->len = p - ms->buf;
+-	WARN_ON(ms->len + sizeof(*ms) > 32768);
++	WARN_ON_ONCE(ms->len + sizeof(*ms) >= MINSTREL_HT_DEBUGFS_BUF_SIZE);
+ 
+ 	return nonseekable_open(inode, file);
+ }
+@@ -190,11 +197,11 @@
+ };
+ 
+ static char *
+-minstrel_ht_stats_csv_dump(struct minstrel_ht_sta *mi, int i, char *p)
++minstrel_ht_stats_csv_dump(struct minstrel_ht_sta *mi, int i, char *p, char *end)
+ {
+ 	const struct mcs_group *mg;
+ 	unsigned int j, tp_max, tp_avg, eprob, tx_time;
+-	char htmode = '2';
++	const char *bwstr = "20";
+ 	char gimode = 'L';
+ 	u32 gflags;
+ 
+@@ -205,9 +212,11 @@
+ 	gflags = mg->flags;
+ 
+ 	if (gflags & IEEE80211_TX_RC_40_MHZ_WIDTH)
+-		htmode = '4';
++		bwstr = "40";
+ 	else if (gflags & IEEE80211_TX_RC_80_MHZ_WIDTH)
+-		htmode = '8';
++		bwstr = "80";
++	else if (gflags & IEEE80211_TX_RC_160_MHZ_WIDTH)
++		bwstr = "160";
+ 	if (gflags & IEEE80211_TX_RC_SHORT_GI)
+ 		gimode = 'S';
+ 
+@@ -220,32 +229,32 @@
+ 			continue;
+ 
+ 		if (gflags & IEEE80211_TX_RC_MCS) {
+-			p += sprintf(p, "HT%c0,", htmode);
+-			p += sprintf(p, "%cGI,", gimode);
+-			p += sprintf(p, "%d,", mg->streams);
++			p += scnprintf(p, end - p, "HT%s,", bwstr);
++			p += scnprintf(p, end - p, "%cGI,", gimode);
++			p += scnprintf(p, end - p, "%d,", mg->streams);
+ 		} else if (gflags & IEEE80211_TX_RC_VHT_MCS) {
+-			p += sprintf(p, "VHT%c0,", htmode);
+-			p += sprintf(p, "%cGI,", gimode);
+-			p += sprintf(p, "%d,", mg->streams);
++			p += scnprintf(p, end - p, "VHT%s,", bwstr);
++			p += scnprintf(p, end - p, "%cGI,", gimode);
++			p += scnprintf(p, end - p, "%d,", mg->streams);
+ 		} else if (i == MINSTREL_OFDM_GROUP) {
+-			p += sprintf(p, "OFDM,,1,");
++			p += scnprintf(p, end - p, "OFDM,,1,");
+ 		} else {
+-			p += sprintf(p, "CCK,");
+-			p += sprintf(p, "%cP,", j < 4 ? 'L' : 'S');
+-			p += sprintf(p, "1,");
++			p += scnprintf(p, end - p, "CCK,");
++			p += scnprintf(p, end - p, "%cP,", j < 4 ? 'L' : 'S');
++			p += scnprintf(p, end - p, "1,");
+ 		}
+ 
+-		p += sprintf(p, "%s" ,((idx == mi->max_tp_rate[0]) ? "A" : ""));
+-		p += sprintf(p, "%s" ,((idx == mi->max_tp_rate[1]) ? "B" : ""));
+-		p += sprintf(p, "%s" ,((idx == mi->max_tp_rate[2]) ? "C" : ""));
+-		p += sprintf(p, "%s" ,((idx == mi->max_tp_rate[3]) ? "D" : ""));
+-		p += sprintf(p, "%s" ,((idx == mi->max_prob_rate) ? "P" : ""));
+-		p += sprintf(p, "%s", (minstrel_ht_is_sample_rate(mi, idx) ? "S" : ""));
++		p += scnprintf(p, end - p, "%s", ((idx == mi->max_tp_rate[0]) ? "A" : ""));
++		p += scnprintf(p, end - p, "%s", ((idx == mi->max_tp_rate[1]) ? "B" : ""));
++		p += scnprintf(p, end - p, "%s", ((idx == mi->max_tp_rate[2]) ? "C" : ""));
++		p += scnprintf(p, end - p, "%s", ((idx == mi->max_tp_rate[3]) ? "D" : ""));
++		p += scnprintf(p, end - p, "%s", ((idx == mi->max_prob_rate) ? "P" : ""));
++		p += scnprintf(p, end - p, "%s", (minstrel_ht_is_sample_rate(mi, idx) ? "S" : ""));
+ 
+ 		if (gflags & IEEE80211_TX_RC_MCS) {
+-			p += sprintf(p, ",MCS%-2u,", (mg->streams - 1) * 8 + j);
++			p += scnprintf(p, end - p, ",MCS%-2u,", (mg->streams - 1) * 8 + j);
+ 		} else if (gflags & IEEE80211_TX_RC_VHT_MCS) {
+-			p += sprintf(p, ",MCS%-1u/%1u,", j, mg->streams);
++			p += scnprintf(p, end - p, ",MCS%-1u/%1u,", j, mg->streams);
+ 		} else {
+ 			int r;
+ 
+@@ -254,21 +263,21 @@
+ 			else
+ 				r = minstrel_cck_bitrates[j % 4];
+ 
+-			p += sprintf(p, ",%2u.%1uM,", r / 10, r % 10);
++			p += scnprintf(p, end - p, ",%2u.%1uM,", r / 10, r % 10);
+ 		}
+ 
+-		p += sprintf(p, "%u,", idx);
++		p += scnprintf(p, end - p, "%u,", idx);
+ 
+ 		duration = mg->duration[j];
+ 		duration <<= mg->shift;
+ 		tx_time = DIV_ROUND_CLOSEST(duration, 1000);
+-		p += sprintf(p, "%u,", tx_time);
++		p += scnprintf(p, end - p, "%u,", tx_time);
+ 
+ 		tp_max = minstrel_ht_get_tp_avg(mi, i, j, MINSTREL_FRAC(100, 100));
+ 		tp_avg = minstrel_ht_get_tp_avg(mi, i, j, mrs->prob_avg);
+ 		eprob = MINSTREL_TRUNC(mrs->prob_avg * 1000);
+ 
+-		p += sprintf(p, "%u.%u,%u.%u,%u.%u,%u,%u,"
++		p += scnprintf(p, end - p, "%u.%u,%u.%u,%u.%u,%u,%u,"
+ 				"%u,%llu,%llu,",
+ 				tp_max / 10, tp_max % 10,
+ 				tp_avg / 10, tp_avg % 10,
+@@ -278,12 +287,12 @@
+ 				mrs->last_attempts,
+ 				(unsigned long long)mrs->succ_hist,
+ 				(unsigned long long)mrs->att_hist);
+-		p += sprintf(p, "%d,%d,%d.%d\n",
+-				max(0, (int) mi->total_packets -
+-				(int) mi->sample_packets),
+-				mi->sample_packets,
+-				MINSTREL_TRUNC(mi->avg_ampdu_len),
+-				MINSTREL_TRUNC(mi->avg_ampdu_len * 10) % 10);
++		p += scnprintf(p, end - p, "%d,%d,%d.%d\n",
++			       max(0, (int) mi->total_packets -
++			       (int) mi->sample_packets),
++			       mi->sample_packets,
++			       MINSTREL_TRUNC(mi->avg_ampdu_len),
++			       MINSTREL_TRUNC(mi->avg_ampdu_len * 10) % 10);
+ 	}
+ 
+ 	return p;
+@@ -295,24 +304,25 @@
+ 	struct minstrel_ht_sta *mi = inode->i_private;
+ 	struct minstrel_debugfs_info *ms;
+ 	unsigned int i;
+-	char *p;
++	char *p, *end;
+ 
+-	ms = kmalloc(32768, GFP_KERNEL);
++	ms = kvmalloc(MINSTREL_HT_DEBUGFS_BUF_SIZE, GFP_KERNEL);
+ 	if (!ms)
+ 		return -ENOMEM;
+ 
+ 	file->private_data = ms;
+ 
+ 	p = ms->buf;
++	end = (char *)ms + MINSTREL_HT_DEBUGFS_BUF_SIZE;
+ 
+-	p = minstrel_ht_stats_csv_dump(mi, MINSTREL_CCK_GROUP, p);
++	p = minstrel_ht_stats_csv_dump(mi, MINSTREL_CCK_GROUP, p, end);
+ 	for (i = 0; i < MINSTREL_CCK_GROUP; i++)
+-		p = minstrel_ht_stats_csv_dump(mi, i, p);
++		p = minstrel_ht_stats_csv_dump(mi, i, p, end);
+ 	for (i++; i < ARRAY_SIZE(mi->groups); i++)
+-		p = minstrel_ht_stats_csv_dump(mi, i, p);
++		p = minstrel_ht_stats_csv_dump(mi, i, p, end);
+ 
+ 	ms->len = p - ms->buf;
+-	WARN_ON(ms->len + sizeof(*ms) > 32768);
++	WARN_ON_ONCE(ms->len + sizeof(*ms) >= MINSTREL_HT_DEBUGFS_BUF_SIZE);
+ 
+ 	return nonseekable_open(inode, file);
+ }
