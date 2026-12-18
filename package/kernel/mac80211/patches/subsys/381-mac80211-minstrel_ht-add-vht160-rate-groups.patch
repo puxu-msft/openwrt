@@ -300,7 +300,7 @@ minstrel_ht_update_caps() 中拒绝 IEEE80211_TX_RC_160_MHZ_WIDTH。本补丁：
 +		int local_160 = minstrel_vht_max_nss_160(&sband->vht_cap,
 +							 sband->vht_cap.vht_mcs.tx_mcs_map);
 +		int peer_160 = minstrel_vht_max_nss_160(vht_cap,
-+							vht_cap->vht_mcs.tx_mcs_map);
++							vht_cap->vht_mcs.rx_mcs_map);
 +
 +		if (ieee80211_hw_check(mp->hw, VHT_160_HALF_NSS)) {
 +			int local_nss = minstrel_vht_max_nss_from_map(
