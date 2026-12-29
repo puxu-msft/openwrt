@@ -189,16 +189,6 @@
 		reg = <0x0000 0 0 0 0>;
 		nvmem-cells = <&macaddr_bl 2>;
 		nvmem-cell-names = "mac-address";
-		/*
-		 * [11-08 硬编码] nvmem 在 mtd0（bootloader 分区 +0x3fe48），
-		 * NAND 因 SFC strap 问题内核期不可见 → of_get_mac_address()
-		 * 对缺失 nvmem provider 返回 -EPROBE_DEFER → 整棵 probe 挂起
-		 * （ethernet/switch/两颗 wifi 全部 defer，devices_deferred 实证）。
-		 * mac-base 布局语义 = 基址 + index：基址 b4:ba:12:5c:41:a0
-		 * （mtd0+0x3fe48 实测 dump），index2 → …a2。
-		 * mac-address 属性优先于 nvmem，NAND 恢复后两者取值一致。
-		 */
-		mac-address = [b4 ba 12 5c 41 a2];
 		ieee80211-freq-limit = <5000000 6000000>;
 		/*
 		 * [11-11 5G 校准] 原厂运行期 eeprom（1536B，magic 0x7663）：
@@ -207,8 +197,8 @@
 		 * mt76 的 MT7663 eeprom 尺寸即 1536B（MT7663_EEPROM_SIZE）；
 		 * mediatek,eeprom-data 经 mt76_get_of_eeprom_data() 读入，
 		 * 允许 size <= MT7615_EEPROM_FULL_SIZE，无需额外 MTD 分区。
-		 * eeprom 内 MAC 为 00:0c:43:26:60:00；上面的 mac-address 在
-		 * mt76_eeprom_override() 中优先，本机 MAC 仍为 b4:ba:12:5c:41:a2。
+		 * eeprom 内 MAC 为 00:0c:43:26:60:00；本机 MAC 从设备树 nvmem
+		 * 取得，为 b4:ba:12:5c:41:a2，不使用 eeprom 内嵌地址。
 		 * 2.4G 仍走 eFuse/默认值（当前 20 dBm），不在本条数据范围内。
 		 */
 		mediatek,eeprom-data = [
@@ -325,8 +315,6 @@
 		reg = <0x0000 0 0 0 0>;
 		nvmem-cells = <&macaddr_bl 3>;
 		nvmem-cell-names = "mac-address";
-		/* [11-08 硬编码] 同 slot0：基址+index3 → …a3 */
-		mac-address = [b4 ba 12 5c 41 a3];
 		ieee80211-freq-limit = <2400000 2500000>;
 		/*
 		 * [11-11 2.4G 校准] 原厂运行期 eeprom（512B，magic 0x7592）载荷；
@@ -335,8 +323,8 @@
 		 * 源：firmware/runtime-config/tmp/etc/RT30xxEEPROM.bin
 		 * 源 sha256 e8fd5884cfabfb5d2d4cfaa927307d6cb6317da7372c2493045865dd5a0e38b8
 		 * 转换后 1024B sha256 49010abcada5a92e42f1a0aeb782e6ff6060c71d066b1ee3ae282319627b50a9
-		 * 所有 mt7603 消费字段 <0x13e，上半 512B 不被读取；DT
-		 * mac-address 仍覆盖 eeprom 内 MAC（00:0c:43:26:60:40）。
+		 * 所有 mt7603 消费字段 <0x13e，上半 512B 不被读取；本机 MAC
+		 * 从设备树 nvmem 取得，覆盖 eeprom 内嵌地址（00:0c:43:26:60:40）。
 		 */
 		mediatek,eeprom-data = [
 			03 76 0f 00 00 0c 43 26 60 40 03 76 c3 14 ff ff
@@ -409,15 +397,8 @@
 
 &gmac0 {
 	status = "okay";
-	nvmem-cells = <&macaddr_bl 1>;
+	nvmem-cells = <&macaddr_bl 0>;
 	nvmem-cell-names = "mac-address";
-	/*
-	 * [11-08 硬编码] 原厂 eth0 实测 MAC = 基址本身 b4:ba:12:5c:41:a0
-	 * （stock bootlog: "eth0: FE MAC Ethernet address: B4:BA:12:5C:41:A0"），
-	 * 故此处不用 macaddr_bl 1（基址+1=…a1）。理由同 slot0 注释：
-	 * 属性优先于 nvmem，绕开 NAND 不可见导致的 probe defer。
-	 */
-	mac-address = [b4 ba 12 5c 41 a0];
 };
 
 &switch {
@@ -428,6 +409,8 @@
 &gsw_port1 {
 	label = "lan4";
 	status = "okay";
+	nvmem-cells = <&macaddr_bl 1>;
+	nvmem-cell-names = "mac-address";
 };
 
 &gsw_port2 {
