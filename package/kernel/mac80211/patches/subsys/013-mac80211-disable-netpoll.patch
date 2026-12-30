@@ -1,0 +1,18 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] mac80211: 标记虚拟接口不支持 netpoll
+
+mac80211 的发送入队路径会取得 spin_lock_bh，不能作为 netpoll 的发包端口。所有由 ieee80211_if_setup() 初始化的 net_device（包括 AP、STA、Mesh、Monitor 等接口）统一设置 IFF_DISABLE_NETPOLL，让网桥在 netpoll 转发时跳过这些无线端口。
+
+修法类别：长远可用方案。根因归属：mac80211 接口未声明其发送路径不支持 netpoll。适用范围：通用（OpenWrt backports-7.2 mac80211）。验证层级：源码核对与 EN7528 定向包编译；未做真机验证。
+
+--- a/net/mac80211/iface.c
++++ b/net/mac80211/iface.c
+@@ -1618,7 +1618,7 @@ static void ieee80211_if_setup(struct net_device *dev)
+ {
+ 	ether_setup(dev);
+ 	dev->priv_flags &= ~IFF_TX_SKB_SHARING;
+-	dev->priv_flags |= IFF_NO_QUEUE;
++	dev->priv_flags |= IFF_NO_QUEUE | IFF_DISABLE_NETPOLL;
+ 	dev->netdev_ops = &ieee80211_dataif_ops;
+ 	dev->needs_free_netdev = true;
+ }

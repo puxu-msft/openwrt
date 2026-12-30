@@ -1,0 +1,23 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] bridge: 跳过显式禁用 netpoll 的端口
+
+网桥的 netpoll 初始化会逐口建立 netpoll；其中任一端口设有 IFF_DISABLE_NETPOLL 时，__netpoll_setup() 会返回错误并连带使整个网桥初始化或后续端口加入失败。
+
+只对显式声明不支持 netpoll 的端口跳过初始化并记录一条信息，其它初始化错误仍按原样返回。桥接 netpoll 的发包路径会把该端口交给 netpoll_send_skb(NULL)，由 netpoll 释放并丢弃帧，不会退回 dev_queue_xmit()。
+
+修法类别：长远可用方案。根因归属：通用 bridge netpoll 未处理明确声明不支持 netpoll 的端口。适用范围：通用（Linux bridge netpoll）。验证层级：主机源码核对与目标交叉编译；未做真机验证。
+
+--- a/net/bridge/br_device.c
++++ b/net/bridge/br_device.c
+@@ -308,6 +308,11 @@ static int __br_netpoll_enable(struct net_bridge_port *p)
+ 	struct netpoll *np;
+ 	int err;
+ 
++	if (p->dev->priv_flags & IFF_DISABLE_NETPOLL) {
++		netdev_info(p->dev, "bridge: skipping netpoll on disabled port\n");
++		return 0;
++	}
++
+ 	np = kzalloc(sizeof(*p->np), GFP_KERNEL);
+ 	if (!np)
+ 		return -ENOMEM;
