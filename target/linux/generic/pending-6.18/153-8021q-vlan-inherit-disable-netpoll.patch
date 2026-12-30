@@ -1,0 +1,20 @@
+From: xp <a.xp@live.com>
+Subject: [PATCH] 8021q: VLAN 继承底层 netpoll 禁用标志
+
+vlan_dev_netpoll_setup() 将 netpoll 委托给 real_dev。若 real_dev 标记 IFF_DISABLE_NETPOLL，而 VLAN net_device 不继承该位，bridge 会先把 VLAN 误判为可 netpoll 端口，之后 setup 失败并使整个 bridge netpoll setup 或加口失败。
+
+在 vlan_dev_init() 中仅继承 real_dev 的 IFF_DISABLE_NETPOLL，使 0213 的 bridge 跳过逻辑能在 VLAN 端口初始化时生效；不复制其它 priv_flags，正常 VLAN 转发保持不变。
+
+修法类别：长远可用方案。根因归属：802.1Q VLAN 层未传播底层 netpoll 禁用约束。适用范围：通用 Linux 802.1Q VLAN 设备。验证层级：Linux 6.18.60 源码核对、补丁无 fuzz 回放、EN7528 定向交叉编译；未做真机验证。
+
+--- a/net/8021q/vlan_dev.c
++++ b/net/8021q/vlan_dev.c
+@@ -517,6 +517,8 @@ static int vlan_dev_init(struct net_device *dev)
+ 	dev->state  = (real_dev->state & ((1<<__LINK_STATE_NOCARRIER) |
+ 					  (1<<__LINK_STATE_DORMANT))) |
+ 		      (1<<__LINK_STATE_PRESENT);
++
++	dev->priv_flags |= real_dev->priv_flags & IFF_DISABLE_NETPOLL;
+ 
+ 	if (vlan->flags & VLAN_FLAG_BRIDGE_BINDING)
+ 		dev->state |= (1 << __LINK_STATE_NOCARRIER);
